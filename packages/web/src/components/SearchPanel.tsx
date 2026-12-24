@@ -213,12 +213,24 @@ export function SearchPanel({
 
   const renderHighlightedLine = (m: SearchMatch): JSX.Element => {
     const raw = m.lineText;
-    const start = Math.max(0, m.column - 1);
-    const len = Math.max(1, m.matchLength || m.matchText.length);
     const trimOffset = raw.length - raw.trimStart().length;
     const trimmed = raw.trimStart();
-    const adjStart = Math.max(0, start - trimOffset);
-    const adjEnd = Math.min(trimmed.length, adjStart + len);
+    const firstLineNeedle = (m.matchText.includes('\n') ? m.matchText.split('\n')[0] : m.matchText) || '';
+    const start = Math.max(0, m.column - 1);
+    const len = Math.max(1, m.matchLength || firstLineNeedle.length);
+    let adjStart = Math.max(0, start - trimOffset);
+    let adjEnd = Math.min(trimmed.length, adjStart + len);
+    // If lineText was centered around a deep column (e.g. minified JS with leading '…'), locate match directly
+    if (
+      firstLineNeedle &&
+      trimmed.slice(adjStart, adjEnd).toLowerCase() !== firstLineNeedle.toLowerCase()
+    ) {
+      const idx = trimmed.toLowerCase().indexOf(firstLineNeedle.toLowerCase());
+      if (idx >= 0) {
+        adjStart = idx;
+        adjEnd = Math.min(trimmed.length, idx + firstLineNeedle.length);
+      }
+    }
     return (
       <span class="tree-row-label">
         {trimmed.slice(0, adjStart)}
@@ -276,7 +288,7 @@ export function SearchPanel({
           </button>
 
           <div class="search-inputs-col">
-            <div class={`search-input-wrap ${loading ? 'border-beam' : ''}`}>
+            <div class={`search-input-wrap search-query-wrap ${loading ? 'border-beam' : ''}`}>
               <textarea
                 ref={queryRef}
                 class="search-textarea"
@@ -376,8 +388,8 @@ export function SearchPanel({
           </div>
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingLeft: '22px' }}>
-          <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+        <div class="search-meta-row">
+          <span class="search-meta-text">
             {loading
               ? '正在搜索...'
               : result
@@ -395,7 +407,7 @@ export function SearchPanel({
         </div>
 
         {showDetails && (
-          <div style={{ paddingLeft: '22px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div class="search-details-wrap">
             <div>
               <div class="search-field-label">{t(locale, 'includeFilesLabel')}</div>
               <div class="search-input-wrap">

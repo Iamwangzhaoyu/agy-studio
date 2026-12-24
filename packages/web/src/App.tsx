@@ -193,14 +193,18 @@ export function App(): JSX.Element {
     }
   };
 
-  // Seamless boot progress timer carrying over from app.html frame-0 splash
+  // Sync boot stages into persistent frame-0 glass overlay and smoothly dismiss once ready
   useEffect(() => {
     const win = window as unknown as {
       __AGY_BOOT_T0__?: number;
-      __AGY_BOOT_STOP__?: () => void;
+      __AGY_BOOT_UPDATE__?: (label: string, pct: number, step: number) => void;
+      __AGY_BOOT_DISMISS__?: () => void;
     };
-    win.__AGY_BOOT_STOP__?.();
-    if (!booting) return;
+    if (!booting) {
+      win.__AGY_BOOT_DISMISS__?.();
+      return;
+    }
+    win.__AGY_BOOT_UPDATE__?.(bootStage.label, bootStage.percent, bootStage.step);
     const t0 =
       typeof win.__AGY_BOOT_T0__ === 'number'
         ? win.__AGY_BOOT_T0__
@@ -214,7 +218,7 @@ export function App(): JSX.Element {
     tick();
     const timer = window.setInterval(tick, 100);
     return () => window.clearInterval(timer);
-  }, [booting]);
+  }, [booting, bootStage]);
 
   // Bootstrap MCP App connection cleanly with instant state hydration
   useEffect(() => {

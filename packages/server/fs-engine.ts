@@ -912,7 +912,7 @@ export class FsEngine {
         )
       : null;
 
-    const MAX_SEARCH_FILE_BYTES = 1.5 * 1024 * 1024;
+    const MAX_SEARCH_FILE_BYTES = 10 * 1024 * 1024; // 10 MB (covers large data/JS/JSON files like mcpData.js)
     const scannedPaths = new Set<string>();
 
     const scanFile = (
@@ -970,9 +970,21 @@ export class FsEngine {
           const lineIdx = Math.max(0, hi);
           const lineStart = lineStarts[lineIdx];
           const lineEnd = lineIdx + 1 < lineStarts.length ? lineStarts[lineIdx + 1] - 1 : content.length;
-          const lineText = content.slice(lineStart, lineEnd).replace(/\r$/, '');
+          const rawLineText = content.slice(lineStart, lineEnd).replace(/\r$/, '');
           const column = offset - lineStart + 1;
           const firstLineMatchLen = m[0].includes('\n') ? m[0].split('\n')[0].length : m[0].length;
+          // For minified / very long lines, center snippet around the match so UI highlights stay visible
+          let previewLine = rawLineText;
+          if (rawLineText.length > 320) {
+            const matchIdxInLine = Math.max(0, column - 1);
+            if (matchIdxInLine > 220) {
+              const winStart = Math.max(0, matchIdxInLine - 64);
+              const winEnd = Math.min(rawLineText.length, winStart + 318);
+              previewLine = `…${rawLineText.slice(winStart, winEnd)}`;
+            } else {
+              previewLine = rawLineText.slice(0, 320);
+            }
+          }
 
           fileSet.add(absPath);
           matches.push({
@@ -984,7 +996,7 @@ export class FsEngine {
             line: lineIdx + 1,
             column,
             matchLength: firstLineMatchLen,
-            lineText: lineText.slice(0, 320),
+            lineText: previewLine,
             matchText: m[0],
           });
 

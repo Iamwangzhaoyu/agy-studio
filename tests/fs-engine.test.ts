@@ -179,4 +179,29 @@ describe('FsEngine, shadow drafts & VS Code-grade search', () => {
     fsEngine.deleteEntry(renamedDir.absPath);
     expect(state.getDraft(movedBtnPath)).toBeNull();
   });
+
+  it('searches large >2MB JS data files and minified long lines with ./folder includePattern', async () => {
+    const subDir = path.join(projectDir, 'qa-platform-frontend', 'src', 'data');
+    fs.mkdirSync(subDir, { recursive: true });
+    // Build a ~2.1 MB JS file (previously silently skipped by 1.5 MB limit)
+    const filler = 'export const pad = "' + 'a'.repeat(1000) + '";\n';
+    const bigContent = filler.repeat(2100) + 'export const title = "# 企业微信配置";\n';
+    fs.writeFileSync(path.join(subDir, 'mcpData.js'), bigContent);
+
+    // Also test a minified single-line file where the match is past column 5000
+    const minified = 'const x="' + 'b'.repeat(6000) + '";const y="企业微信配置";';
+    fs.writeFileSync(path.join(subDir, 'bundle.min.js'), minified);
+
+    const proj = state.getState().projects[0];
+    const res = await fsEngine.searchInProject({
+      project: proj,
+      query: '企业微信配置',
+      includePattern: './qa-platform-frontend',
+    });
+    expect(res.matches.length).toBe(2);
+    expect(res.matches.some((m) => m.relPath.endsWith('mcpData.js'))).toBe(true);
+    const minHit = res.matches.find((m) => m.relPath.endsWith('bundle.min.js'));
+    expect(minHit).toBeTruthy();
+    expect(minHit!.lineText).toContain('企业微信配置');
+  });
 });

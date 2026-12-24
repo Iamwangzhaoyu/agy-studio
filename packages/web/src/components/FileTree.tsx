@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot } from '@shared/types';
@@ -309,9 +310,11 @@ export function FileTree({
   const openMenu = (e: MouseEvent, info: Omit<ContextMenuState, 'x' | 'y'>) => {
     e.preventDefault();
     e.stopPropagation();
-    const x = Math.min(e.clientX, Math.max(6, window.innerWidth - 210));
-    const y = Math.min(e.clientY, Math.max(6, window.innerHeight - 330));
-    setCtxMenu({ ...info, x: Math.max(6, x), y: Math.max(6, y) });
+    const menuW = 230;
+    const menuH = info.isDir ? 340 : 310;
+    const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+    const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+    setCtxMenu({ ...info, x: Math.max(8, x), y: Math.max(8, y) });
   };
 
   const handleCreateSubmit = async (e: Event, repoPath?: string, repoColor?: string) => {
@@ -692,13 +695,15 @@ export function FileTree({
         )}
       </div>
 
-      {/* Right-click Context Menu */}
-      {ctxMenu && (
-        <div
-          class="context-menu"
-          style={{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }}
-          onClick={(e) => e.stopPropagation()}
-        >
+      {/* Right-click Context Menu (Portaled to document.body so sidebar backdrop-filter/overflow never clips it) */}
+      {ctxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
           {ctxMenu.isDir ? (
             <>
               <button
@@ -885,8 +890,9 @@ export function FileTree({
               </button>
             </>
           )}
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

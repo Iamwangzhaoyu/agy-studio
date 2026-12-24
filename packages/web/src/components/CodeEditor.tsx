@@ -9,6 +9,7 @@ import {
   keymap,
   lineNumbers,
 } from '@codemirror/view';
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type {
@@ -20,7 +21,7 @@ import type {
   GitBlameLineInfo,
   Locale,
 } from '@shared/types';
-import { bridge } from '../api';
+import { bridge, copyToClipboard } from '../api';
 import {
   buildCursorExtras,
   buildErrorLensExtension,
@@ -37,7 +38,7 @@ import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import { renderMarkdownSafe } from '../utils/markdown';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { DiffIcon, ExternalIcon, FormatIcon } from './Icons';
+import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -118,6 +119,18 @@ export function CodeEditor({
   const [imgNatural, setImgNatural] = useState<{ w: number; h: number } | null>(null);
   const [imgLightBg, setImgLightBg] = useState(false);
   const imgDragStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
+
+  // Floating selection action bar (Cursor-style "Add to Chat ⌘L") & editor context menu
+  const [selectionBubble, setSelectionBubble] = useState<{
+    x: number;
+    y: number;
+    startLine: number;
+    endLine: number;
+    text: string;
+  } | null>(null);
+  const [editorCtxMenu, setEditorCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const quoteSelectionRef = useRef<() => Promise<void>>(async () => {});
+  const sendSelectionRef = useRef<() => Promise<void>>(async () => {});
 
   const fileName = relPath.split('/').pop() || absPath.split('/').pop() || '';
   const isMarkdown = fileInfo?.language === 'markdown';
@@ -323,22 +336,94 @@ export function CodeEditor({
     }
   };
 
-  const handleQuoteSelection = async () => {
+  const getSelectionPayload = () => {
     const view = viewRef.current;
-    if (!view) return;
+    if (!view) return null;
     const sel = view.state.selection.main;
     const startLine = view.state.doc.lineAt(sel.from).number;
     const endLine = view.state.doc.lineAt(sel.to).number;
-    const selectedText =
-      sel.from !== sel.to
-        ? view.state.sliceDoc(sel.from, sel.to)
-        : view.state.doc.lineAt(sel.head).text;
-
-    const label = `${fileName}:${startLine}${endLine > startLine ? `-${endLine}` : ''}`;
-    const payload = `File: ${absPath} (lines ${startLine}-${endLine})\n\`\`\`${fileInfo?.language || ''}\n${selectedText}\n\`\`\``;
-    const status = await bridge.attachContextPill(label, payload);
-    onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
+    const hasSel = sel.from !== sel.to;
+    const selectedText = hasSel
+      ? view.state.sliceDoc(sel.from, sel.to)
+      : view.state.doc.lineAt(sel.head).text;
+    const lineRange = endLine > startLine ? `${startLine}-${endLine}` : `${startLine}`;
+    const label = `${fileName}:${lineRange}`;
+    const lang = fileInfo?.language || '';
+    const payload = `File: ${absPath} (lines ${lineRange})\n\`\`\`${lang}\n${selectedText}\n\`\`\``;
+    return { startLine, endLine, lineRange, label, selectedText, payload, hasSel };
   };
+
+  const handleQuoteSelection = async () => {
+    const info = getSelectionPayload();
+    if (!info) return;
+    // Always mirror into clipboard as well so user can also Cmd+V anywhere
+    void copyToClipboard(info.payload);
+    const status = await bridge.attachContextPill(info.label, info.payload);
+    if (status === 'attached') {
+      onToast(
+        locale === 'zh-CN'
+          ? `已引用到 Antigravity 对话上下文：${info.label}（已同步剪贴板）`
+          : `Attached to Antigravity context: ${info.label}`,
+        'success',
+      );
+    } else {
+      onToast(
+        locale === 'zh-CN'
+          ? `已复制代码引用 ${info.label}，请直接 ⌘V 粘贴到对话输入框`
+          : `Copied ${info.label} to clipboard (paste into chat)`,
+        'info',
+      );
+    }
+    setSelectionBubble(null);
+  };
+
+  const handleSendSelectionToAI = async () => {
+    const info = getSelectionPayload();
+    if (!info) return;
+    const prompt =
+      locale === 'zh-CN'
+        ? `请查看并分析以下代码片段：\n\n${info.payload}`
+        : `Please inspect and analyze this code snippet:\n\n${info.payload}`;
+    const status = await bridge.sendMessageToAI(prompt, false);
+    if (status === 'sent') {
+      onToast(
+        locale === 'zh-CN' ? `已发送 ${info.label} 到当前对话` : `Sent ${info.label} to chat`,
+        'success',
+      );
+    } else {
+      onToast(
+        locale === 'zh-CN'
+          ? `当前为全局视图，已复制代码片段 ${info.label}，可直接粘贴提问`
+          : `Copied ${info.label} to clipboard`,
+        'info',
+      );
+    }
+    setSelectionBubble(null);
+  };
+
+  quoteSelectionRef.current = handleQuoteSelection;
+  sendSelectionRef.current = handleSendSelectionToAI;
+
+  // Close editor context menu on outside click / Escape
+  useEffect(() => {
+    if (!editorCtxMenu) return;
+    const close = () => setEditorCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [editorCtxMenu]);
+
+  // Reset floating overlays when switching file
+  useEffect(() => {
+    setSelectionBubble(null);
+    setEditorCtxMenu(null);
+  }, [absPath]);
 
   // Mount CodeMirror instance ONCE per file load (settings updates reconfigure compartments without rebuilding!)
   useEffect(() => {
@@ -371,7 +456,7 @@ export function CodeEditor({
         {
           key: 'Mod-l',
           run: () => {
-            void handleQuoteSelection();
+            void quoteSelectionRef.current();
             return true;
           },
         },
@@ -431,9 +516,30 @@ export function CodeEditor({
           keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
           EditorView.updateListener.of((update) => {
             if (update.selectionSet || update.docChanged) {
-              const head = update.state.selection.main.head;
+              const sel = update.state.selection.main;
+              const head = sel.head;
               const line = update.state.doc.lineAt(head);
               onCursorChange(line.number, head - line.from + 1, fileInfo.language);
+
+              if (sel.from !== sel.to) {
+                const selectedText = update.state.sliceDoc(sel.from, sel.to);
+                if (selectedText.trim().length > 0) {
+                  const startLine = update.state.doc.lineAt(sel.from).number;
+                  const endLine = update.state.doc.lineAt(sel.to).number;
+                  const coords = update.view.coordsAtPos(sel.from) || update.view.coordsAtPos(sel.to);
+                  if (coords) {
+                    const vw = window.innerWidth || 960;
+                    const bubbleW = 248;
+                    const x = Math.max(10, Math.min(coords.left, vw - bubbleW - 10));
+                    const y = coords.top > 56 ? coords.top - 38 : coords.bottom + 8;
+                    setSelectionBubble({ x, y, startLine, endLine, text: selectedText });
+                  }
+                } else {
+                  setSelectionBubble(null);
+                }
+              } else {
+                setSelectionBubble(null);
+              }
             }
             if (update.docChanged) {
               const text = update.state.doc.toString();
@@ -699,7 +805,8 @@ export function CodeEditor({
                 disabled={!dirty || saving}
                 onClick={() => void handleSave(false)}
               >
-                {saving ? t(locale, 'saving') : `${t(locale, 'save')} (⌘S)`}
+                <span>{saving ? t(locale, 'saving') : t(locale, 'save')}</span>
+                <span class="ed-btn-kbd">(⌘S)</span>
               </button>
               <button
                 class="btn-secondary"
@@ -711,17 +818,19 @@ export function CodeEditor({
                 <FormatIcon size={12} />
               </button>
               <button
-                class="btn-secondary"
+                class="btn-secondary ed-quote-btn"
                 style={{ height: '22px', fontSize: '11px' }}
                 data-tip={t(locale, 'quoteSelection')}
                 onClick={() => void handleQuoteSelection()}
               >
-                @ ⌘L
+                <span>@</span>
+                <span class="ed-btn-label">引用</span>
+                <span class="ed-btn-kbd">⌘L</span>
               </button>
               {settings.turboConsoleLog && (
                 <>
                   <button
-                    class="btn-secondary"
+                    class="btn-secondary ed-extra-btn"
                     style={{ height: '22px', fontSize: '11px' }}
                     data-tip={t(locale, 'turboLog')}
                     onClick={() => {
@@ -733,7 +842,7 @@ export function CodeEditor({
                     Log
                   </button>
                   <button
-                    class="btn-secondary"
+                    class="btn-secondary ed-extra-btn"
                     style={{ height: '22px', fontSize: '11px' }}
                     data-tip={t(locale, 'cleanTurboLogs')}
                     onClick={() => {
@@ -767,7 +876,7 @@ export function CodeEditor({
               onClick={onOpenDiff}
             >
               <DiffIcon size={12} />
-              <span>{t(locale, 'viewDiff')}</span>
+              <span class="ed-btn-label">{t(locale, 'viewDiff')}</span>
             </button>
           )}
           <button
@@ -927,7 +1036,18 @@ export function CodeEditor({
       ) : fileInfo.isBinary ? (
         <div class="empty-editor">{t(locale, 'readOnlyBinary')}</div>
       ) : (
-        <div class="editor-stage">
+        <div
+          class="editor-stage"
+          onContextMenu={(e) => {
+            if (previewMode && isMarkdown) return;
+            e.preventDefault();
+            const menuW = 225;
+            const menuH = 190;
+            const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+            const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+            setEditorCtxMenu({ x, y });
+          }}
+        >
           <div
             ref={hostRef}
             class="cm-host-wrap"
@@ -940,6 +1060,126 @@ export function CodeEditor({
           )}
         </div>
       )}
+
+      {/* Floating Cursor-style Selection Quote Bubble (Portaled to body so never clipped) */}
+      {selectionBubble &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="ed-selection-pill"
+            style={{ left: `${selectionBubble.x}px`, top: `${selectionBubble.y}px` }}
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            <span class="ed-sel-lines">
+              L{selectionBubble.startLine}
+              {selectionBubble.endLine > selectionBubble.startLine ? `-${selectionBubble.endLine}` : ''}
+            </span>
+            <button
+              type="button"
+              class="ed-sel-btn primary"
+              data-tip="将选中代码作为上下文引用附着到 Antigravity 对话 (⌘L)"
+              onClick={() => void handleQuoteSelection()}
+            >
+              <span>@ 引用到对话</span>
+              <span class="kbd">⌘L</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn"
+              data-tip="将选中代码直接发送到 Antigravity 对话提问"
+              onClick={() => void handleSendSelectionToAI()}
+            >
+              <SparklesIcon size={11} />
+              <span>提问</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn icon-only"
+              data-tip="复制选中代码"
+              onClick={async () => {
+                await copyToClipboard(selectionBubble.text);
+                onToast('已复制选中代码', 'success');
+                setSelectionBubble(null);
+              }}
+            >
+              <CopyIcon size={11} />
+            </button>
+          </div>,
+          document.body,
+        )}
+
+      {/* Editor Context Menu (Portaled to body so never clipped) */}
+      {editorCtxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${editorCtxMenu.x}px`, top: `${editorCtxMenu.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleQuoteSelection();
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
+              <span>引用选中代码到对话 (⌘L)</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleSendSelectionToAI();
+              }}
+            >
+              <SparklesIcon size={13} />
+              <span>发送选中代码给 AI 分析</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={async () => {
+                const info = getSelectionPayload();
+                setEditorCtxMenu(null);
+                if (info) {
+                  const refStr = `@${relPath}#L${info.lineRange}`;
+                  await copyToClipboard(refStr);
+                  onToast(`已复制引用坐标：${refStr}`, 'success');
+                }
+              }}
+            >
+              <CopyIcon size={13} />
+              <span>复制路径与行号引用</span>
+            </button>
+            <div class="context-menu-sep" />
+            <button
+              class="context-menu-item"
+              onClick={async () => {
+                const info = getSelectionPayload();
+                setEditorCtxMenu(null);
+                if (info) {
+                  await copyToClipboard(info.selectedText);
+                  onToast('已复制代码', 'success');
+                }
+              }}
+            >
+              <CopyIcon size={13} />
+              <span>复制代码</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleFormat(false);
+              }}
+            >
+              <FormatIcon size={13} />
+              <span>格式化文档 (⇧⌥F)</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

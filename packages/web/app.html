@@ -11,15 +11,42 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #0d1117;
-        color: #e6edf3;
-        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+        background: #080c15;
+        color: #eef2f7;
+        font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', system-ui, sans-serif;
       }
       @media (prefers-color-scheme: light) {
         html:not([data-theme='dark']), html:not([data-theme='dark']) body, html:not([data-theme='dark']) #root {
-          background: #f6f8fb;
-          color: #1f2328;
+          background: #e9eff8;
+          color: #1d1d1f;
         }
+      }
+      #agy-splash-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        box-sizing: border-box;
+        background:
+          radial-gradient(ellipse 68% 55% at 18% 16%, rgba(56, 152, 255, 0.28), transparent 62%),
+          radial-gradient(ellipse 56% 50% at 84% 24%, rgba(168, 85, 247, 0.22), transparent 60%),
+          radial-gradient(ellipse 60% 48% at 50% 92%, rgba(20, 184, 166, 0.16), transparent 62%),
+          #080c15;
+        transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      #agy-splash-overlay.dismissing {
+        opacity: 0;
+        transform: scale(1.018);
+        pointer-events: none;
+      }
+      [data-theme='light'] #agy-splash-overlay {
+        background:
+          radial-gradient(ellipse 68% 55% at 18% 16%, rgba(0, 122, 255, 0.18), transparent 62%),
+          radial-gradient(ellipse 56% 50% at 84% 24%, rgba(168, 85, 247, 0.14), transparent 60%),
+          #e9eff8;
       }
       .agy-boot-splash {
         width: 100%;
@@ -29,19 +56,16 @@
         justify-content: center;
         padding: 20px;
         box-sizing: border-box;
-        background:
-          radial-gradient(ellipse 68% 48% at 50% 24%, rgba(10, 132, 255, 0.14), transparent 62%),
-          radial-gradient(ellipse 50% 40% at 78% 78%, rgba(191, 90, 242, 0.09), transparent 60%);
       }
       .agy-boot-card {
         width: min(370px, 100%);
         padding: 24px 24px 20px;
-        border-radius: 16px;
-        background: rgba(24, 29, 40, 0.78);
-        backdrop-filter: blur(26px) saturate(175%);
-        -webkit-backdrop-filter: blur(26px) saturate(175%);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        box-shadow: 0 22px 58px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        border-radius: 18px;
+        background: rgba(20, 27, 42, 0.62);
+        backdrop-filter: blur(30px) saturate(200%);
+        -webkit-backdrop-filter: blur(30px) saturate(200%);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.18);
         display: flex;
         flex-direction: column;
         gap: 15px;
@@ -49,9 +73,9 @@
         overflow: hidden;
       }
       [data-theme='light'] .agy-boot-card {
-        background: rgba(255, 255, 255, 0.84);
-        border-color: rgba(15, 23, 42, 0.1);
-        box-shadow: 0 18px 46px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+        background: rgba(255, 255, 255, 0.68);
+        border-color: rgba(255, 255, 255, 0.78);
+        box-shadow: 0 18px 48px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95);
       }
       .agy-boot-head {
         display: flex;
@@ -187,29 +211,28 @@
     </style>
   </head>
   <body>
-    <div id="root">
-      <div class="agy-boot-splash">
-        <div class="agy-boot-card">
-          <div class="agy-boot-head">
-            <div class="agy-boot-logo"><div class="agy-boot-spinner"></div></div>
-            <div>
-              <div class="agy-boot-title">AGY Studio</div>
-              <div class="agy-boot-sub">轻量多项目 IDE · Git 工作台 · 真终端</div>
-            </div>
+    <div id="root"></div>
+    <div id="agy-splash-overlay" role="status" aria-live="polite">
+      <div class="agy-boot-card">
+        <div class="agy-boot-head">
+          <div class="agy-boot-logo"><div class="agy-boot-spinner"></div></div>
+          <div>
+            <div class="agy-boot-title">AGY Studio</div>
+            <div class="agy-boot-sub">轻量多项目 IDE · Git 工作台 · 真终端</div>
           </div>
-          <div class="agy-boot-bar-wrap">
-            <div class="agy-boot-meta">
-              <span class="agy-boot-stage-text" id="agy-boot-stage">正在加载界面运行引擎...</span>
-              <span class="agy-boot-nums"><span id="agy-boot-pct">12%</span> · <span id="agy-boot-sec">0.0s</span></span>
-            </div>
-            <div class="agy-boot-track"><div class="agy-boot-fill" id="agy-boot-fill"></div></div>
+        </div>
+        <div class="agy-boot-bar-wrap">
+          <div class="agy-boot-meta">
+            <span class="agy-boot-stage-text" id="agy-boot-stage">正在加载界面运行引擎...</span>
+            <span class="agy-boot-nums"><span id="agy-boot-pct">14%</span> · <span id="agy-boot-sec">0.0s</span></span>
           </div>
-          <div class="agy-boot-steps">
-            <div class="agy-boot-step active"><span class="agy-boot-dot"></span><span>加载运行引擎</span></div>
-            <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>连接宿主通道</span></div>
-            <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>探测当前项目</span></div>
-            <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>同步目录与 Git</span></div>
-          </div>
+          <div class="agy-boot-track"><div class="agy-boot-fill" id="agy-boot-fill"></div></div>
+        </div>
+        <div class="agy-boot-steps" id="agy-boot-steps">
+          <div class="agy-boot-step active"><span class="agy-boot-dot"></span><span>加载运行引擎</span></div>
+          <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>连接宿主通道</span></div>
+          <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>探测当前项目</span></div>
+          <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>同步目录与 Git</span></div>
         </div>
       </div>
     </div>
@@ -217,20 +240,60 @@
       (function () {
         var t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         window.__AGY_BOOT_T0__ = t0;
-        var pct = 12;
+        var pct = 14;
+        var dismissed = false;
+        var updateSteps = function (stepIdx) {
+          var box = document.getElementById('agy-boot-steps');
+          if (!box) return;
+          var nodes = box.children;
+          for (var i = 0; i < nodes.length; i++) {
+            nodes[i].className = 'agy-boot-step' + (i < stepIdx ? ' done' : i === stepIdx ? ' active' : '');
+          }
+        };
         var timer = setInterval(function () {
           var fill = document.getElementById('agy-boot-fill');
-          if (!fill) { clearInterval(timer); return; }
+          if (!fill || dismissed) { clearInterval(timer); return; }
           var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
           var sec = ((now - t0) / 1000).toFixed(1);
-          pct = Math.min(34, pct + (pct < 24 ? 3 : 1));
-          fill.style.width = pct + '%';
+          pct = Math.min(88, pct + (pct < 38 ? 3 : 0.6));
+          fill.style.width = Math.round(pct) + '%';
           var pEl = document.getElementById('agy-boot-pct');
           var sEl = document.getElementById('agy-boot-sec');
-          if (pEl) pEl.textContent = pct + '%';
+          if (pEl) pEl.textContent = Math.round(pct) + '%';
           if (sEl) sEl.textContent = sec + 's';
         }, 120);
+        window.__AGY_BOOT_UPDATE__ = function (label, nextPct, stepIdx) {
+          if (dismissed) return;
+          if (typeof nextPct === 'number' && nextPct > pct) pct = Math.min(100, nextPct);
+          var st = document.getElementById('agy-boot-stage');
+          var fill = document.getElementById('agy-boot-fill');
+          var pEl = document.getElementById('agy-boot-pct');
+          if (st && label) st.textContent = label;
+          if (fill) fill.style.width = Math.round(pct) + '%';
+          if (pEl) pEl.textContent = Math.round(pct) + '%';
+          if (typeof stepIdx === 'number') updateSteps(stepIdx);
+        };
         window.__AGY_BOOT_STOP__ = function () { clearInterval(timer); };
+        window.__AGY_BOOT_DISMISS__ = function () {
+          if (dismissed) return;
+          dismissed = true;
+          clearInterval(timer);
+          var fill = document.getElementById('agy-boot-fill');
+          var pEl = document.getElementById('agy-boot-pct');
+          var st = document.getElementById('agy-boot-stage');
+          if (st) st.textContent = 'AGY Studio 已就绪';
+          if (fill) fill.style.width = '100%';
+          if (pEl) pEl.textContent = '100%';
+          updateSteps(4);
+          var overlay = document.getElementById('agy-splash-overlay');
+          if (!overlay) return;
+          setTimeout(function () {
+            overlay.classList.add('dismissing');
+            setTimeout(function () {
+              if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+            }, 300);
+          }, 180);
+        };
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

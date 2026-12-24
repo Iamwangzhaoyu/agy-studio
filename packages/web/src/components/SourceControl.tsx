@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type {
@@ -695,25 +696,25 @@ export function SourceControl({
           placeholder={t(locale, 'filterFiles')}
         />
 
-        <div class="sc-toolbar-row">
+        <div class="sc-toolbar-row sc-mode-row">
           <button
-            class={`btn-secondary ${compareMode === 'working' ? 'active' : ''}`}
-            style={{ flex: 1 }}
+            class={`btn-secondary sc-mode-btn ${compareMode === 'working' ? 'active' : ''}`}
             data-tip="查看当前工作区与暂存区的未提交更改"
             onClick={() => setCompareMode('working')}
           >
-            {t(locale, 'compareWorking')}
+            <ListIcon size={12} />
+            <span class="sc-btn-label">{t(locale, 'compareWorking')}</span>
           </button>
           <button
-            class={`btn-secondary ${compareMode === 'branch' ? 'active' : ''}`}
-            style={{ flex: 1 }}
+            class={`btn-secondary sc-mode-btn ${compareMode === 'branch' ? 'active' : ''}`}
             data-tip="将当前分支与 main 或任意目标分支做差异对比"
             onClick={() => {
               setCompareMode('branch');
               void runBranchCompare(compareRef);
             }}
           >
-            {t(locale, 'compareBranch')}
+            <GitBranchIcon size={12} />
+            <span class="sc-btn-label">{t(locale, 'compareBranch')}</span>
           </button>
         </div>
 
@@ -735,33 +736,33 @@ export function SourceControl({
         )}
 
         {repos.length > 1 && (
-          <div class="sc-toolbar-row">
+          <div class="sc-toolbar-row sc-batch-row">
             <button
-              class="btn-secondary"
-              style={{ flex: 1 }}
-              data-tip="对当前项目下所有 Git 子仓库一键执行 git fetch --all --prune"
+              class="btn-secondary sc-batch-btn"
+              data-tip="全仓 Fetch：对当前项目下所有 Git 子仓库一键执行 git fetch --all --prune"
               disabled={busyRepo !== null}
               onClick={() => void handleBatch('fetch')}
             >
-              {t(locale, 'batchFetch')}
+              <RefreshIcon size={12} />
+              <span class="sc-batch-label">{t(locale, 'batchFetch')}</span>
             </button>
             <button
-              class="btn-secondary"
-              style={{ flex: 1 }}
-              data-tip="对当前项目下所有 Git 子仓库一键执行 git pull"
+              class="btn-secondary sc-batch-btn"
+              data-tip="全仓 Pull：对当前项目下所有 Git 子仓库一键执行 git pull"
               disabled={busyRepo !== null}
               onClick={() => void handleBatch('pull')}
             >
-              {t(locale, 'batchPull')}
+              <ArrowDownIcon size={12} />
+              <span class="sc-batch-label">{t(locale, 'batchPull')}</span>
             </button>
             <button
-              class="btn-secondary"
-              style={{ flex: 1 }}
-              data-tip="将当前项目下所有 Git 子仓库批量切换或新建同名分支"
+              class="btn-secondary sc-batch-btn"
+              data-tip="全仓切分支：将当前项目下所有 Git 子仓库批量切换或新建同名分支"
               disabled={busyRepo !== null}
               onClick={() => setBatchCheckoutOpen(true)}
             >
-              {t(locale, 'batchCheckout')}
+              <GitBranchIcon size={12} />
+              <span class="sc-batch-label">{t(locale, 'batchCheckout')}</span>
             </button>
           </div>
         )}
@@ -794,38 +795,39 @@ export function SourceControl({
                     setCollapsedRepos((prev) => ({ ...prev, [r.repo.path]: !prev[r.repo.path] }))
                   }
                 >
-                  <ChevronIcon open={!collapsed} />
-                  <span class="repo-dot" style={{ background: r.repo.color }} />
-                  <span class="repo-name" data-tip={r.repo.path}>
-                    {r.repo.name}
-                  </span>
-                  <button
-                    class="repo-branch-pill"
-                    data-tip={t(locale, 'branchSwitch')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void openBranchModal(r.repo.path);
-                    }}
-                  >
-                    <GitBranchIcon size={11} />
-                    <span>{r.repo.branch}</span>
-                  </button>
-                  {(r.repo.ahead > 0 || r.repo.behind > 0) && (
-                    <span class="repo-sync-counts" data-tip={`领先远程 ${r.repo.ahead} 个提交，落后 ${r.repo.behind} 个提交`}>
-                      {r.repo.ahead > 0 ? `↑${r.repo.ahead}` : ''}
-                      {r.repo.behind > 0 ? `↓${r.repo.behind}` : ''}
+                  <div class="repo-card-main">
+                    <ChevronIcon open={!collapsed} />
+                    <span class="repo-dot" style={{ background: r.repo.color }} />
+                    <span class="repo-name" data-tip={r.repo.path}>
+                      {r.repo.name}
                     </span>
-                  )}
-                  <div style={{ marginLeft: 'auto', display: 'flex', gap: '2px' }} onClick={(e) => e.stopPropagation()}>
-                    <button class="tab-icon-btn" data-tip={t(locale, 'fetch')} disabled={isBusy} onClick={() => void handleFetch(r.repo.path)}>
-                      <RefreshIcon size={12} />
+                  </div>
+                  <div class="repo-card-meta" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      class="repo-branch-pill"
+                      data-tip={`${t(locale, 'branchSwitch')} (${r.repo.branch})`}
+                      onClick={() => void openBranchModal(r.repo.path)}
+                    >
+                      <GitBranchIcon size={11} />
+                      <span>{r.repo.branch}</span>
                     </button>
-                    <button class="tab-icon-btn" data-tip={t(locale, 'pull')} disabled={isBusy} onClick={() => void handlePull(r.repo.path)}>
-                      <ArrowDownIcon size={12} />
-                    </button>
-                    <button class="tab-icon-btn" data-tip={t(locale, 'push')} disabled={isBusy} onClick={() => void handlePush(r.repo.path)}>
-                      <ArrowUpIcon size={12} />
-                    </button>
+                    {(r.repo.ahead > 0 || r.repo.behind > 0) && (
+                      <span class="repo-sync-counts" data-tip={`领先远程 ${r.repo.ahead} 个提交，落后 ${r.repo.behind} 个提交`}>
+                        {r.repo.ahead > 0 ? `↑${r.repo.ahead}` : ''}
+                        {r.repo.behind > 0 ? `↓${r.repo.behind}` : ''}
+                      </span>
+                    )}
+                    <div class="repo-card-sync-btns">
+                      <button class="tab-icon-btn" data-tip={t(locale, 'fetch')} disabled={isBusy} onClick={() => void handleFetch(r.repo.path)}>
+                        <RefreshIcon size={12} />
+                      </button>
+                      <button class="tab-icon-btn" data-tip={t(locale, 'pull')} disabled={isBusy} onClick={() => void handlePull(r.repo.path)}>
+                        <ArrowDownIcon size={12} />
+                      </button>
+                      <button class="tab-icon-btn" data-tip={t(locale, 'push')} disabled={isBusy} onClick={() => void handlePush(r.repo.path)}>
+                        <ArrowUpIcon size={12} />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -999,19 +1001,18 @@ export function SourceControl({
                             placeholder={t(locale, 'commitPlaceholder')}
                           />
 
-                          <div style={{ display: 'flex', gap: '4px' }}>
+                          <div class="sc-commit-actions">
                             <button
-                              class="btn-success"
-                              style={{ flex: 1 }}
+                              class="btn-success sc-commit-btn"
                               data-tip="提交已暂存更改（若未暂存则自动暂存全部，⌘+Enter）"
                               disabled={isBusy || !msg.trim()}
                               onClick={() => void executeCommit(r.repo.path, msg)}
                             >
                               <CheckIcon size={13} />
-                              <span>{t(locale, 'commit')}</span>
+                              <span class="sc-commit-label">{t(locale, 'commit')}</span>
                             </button>
                             <button
-                              class="btn-secondary"
+                              class="btn-secondary sc-icon-action"
                               data-tip={t(locale, 'commitAndPush')}
                               disabled={isBusy || !msg.trim()}
                               onClick={() => void executeCommit(r.repo.path, msg, { pushAfter: true })}
@@ -1019,7 +1020,7 @@ export function SourceControl({
                               <ArrowUpIcon size={12} />
                             </button>
                             <button
-                              class="btn-secondary"
+                              class="btn-secondary sc-icon-action"
                               data-tip={t(locale, 'amend')}
                               disabled={isBusy}
                               onClick={() =>
@@ -1035,7 +1036,7 @@ export function SourceControl({
                               <PencilIcon size={12} />
                             </button>
                             <button
-                              class="btn-secondary"
+                              class="btn-secondary sc-icon-action"
                               data-tip={t(locale, 'undoCommit')}
                               disabled={isBusy}
                               onClick={() => requestUndoCommit(r.repo.path, r.repo.name)}
@@ -1044,26 +1045,24 @@ export function SourceControl({
                             </button>
                           </div>
 
-                          <div style={{ display: 'flex', gap: '4px' }}>
+                          <div class="sc-ai-actions">
                             <button
-                              class={`btn-secondary ${isAiBusy ? 'border-beam' : ''}`}
-                              style={{ flex: 1, fontSize: '11px' }}
-                              data-tip="将当前仓库 Diff 发送给 Antigravity 自动生成规范 Commit 消息"
+                              class={`btn-secondary sc-ai-btn ${isAiBusy ? 'border-beam' : ''}`}
+                              data-tip="AI 写 Commit：将当前仓库 Diff 发送给 Antigravity 自动生成规范 Commit 消息"
                               disabled={totalCount === 0 || isAiBusy}
                               onClick={() => void handleAIWriteCommit(r)}
                             >
                               <SparklesIcon size={12} />
-                              <span>AI 写 Commit</span>
+                              <span class="sc-ai-label">AI 写 Commit</span>
                             </button>
                             <button
-                              class={`btn-secondary ${isAiBusy ? 'border-beam' : ''}`}
-                              style={{ fontSize: '11px' }}
+                              class={`btn-secondary sc-ai-btn ${isAiBusy ? 'border-beam' : ''}`}
                               data-tip={t(locale, 'aiReviewNewChat')}
                               disabled={totalCount === 0 || isAiBusy}
                               onClick={() => void handleAIReviewRepo(r, true)}
                             >
                               <SparklesIcon size={12} />
-                              <span>Review</span>
+                              <span class="sc-ai-label">Review</span>
                             </button>
                           </div>
                         </div>
@@ -1139,9 +1138,11 @@ export function SourceControl({
         )}
       </div>
 
-      {/* Branch Switcher Modal */}
-      {branchModalRepo && (
-        <div class="modal-backdrop" onClick={() => setBranchModalRepo(null)}>
+      {/* Branch Switcher Modal (Portaled to document.body) */}
+      {branchModalRepo &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setBranchModalRepo(null)}>
           <div class="modal-box" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <span>{t(locale, 'branchSwitch')}</span>
@@ -1205,12 +1206,15 @@ export function SourceControl({
               </div>
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body,
+        )}
 
-      {/* Batch Checkout Modal */}
-      {batchCheckoutOpen && (
-        <div class="modal-backdrop" onClick={() => setBatchCheckoutOpen(false)}>
+      {/* Batch Checkout Modal (Portaled to document.body) */}
+      {batchCheckoutOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setBatchCheckoutOpen(false)}>
           <div class="modal-box" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <span>{t(locale, 'batchCheckout')}</span>
@@ -1252,12 +1256,15 @@ export function SourceControl({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body,
+        )}
 
-      {/* Pre-Commit Hygiene Guard Modal */}
-      {pendingHygiene && (
-        <div class="modal-backdrop" onClick={() => setPendingHygiene(null)}>
+      {/* Pre-Commit Hygiene Guard Modal (Portaled to document.body) */}
+      {pendingHygiene &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setPendingHygiene(null)}>
           <div class="modal-box" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header" style={{ color: 'var(--warning)' }}>
               <span>{t(locale, 'hygieneTitle')}</span>
@@ -1309,8 +1316,9 @@ export function SourceControl({
               </button>
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body,
+        )}
     </>
   );
 }
