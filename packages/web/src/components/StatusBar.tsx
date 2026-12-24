@@ -8,6 +8,9 @@ interface Props {
   totalRepos: number;
   cursorLine: number;
   cursorCol: number;
+  selectionChars?: number;
+  selectionCount?: number;
+  lineEnding?: 'LF' | 'CRLF';
   language: string;
   connected: boolean;
   tabSize?: number;
@@ -16,6 +19,7 @@ interface Props {
   onJumpLine?: () => void;
   onToggleTabSize?: () => void;
   onToggleWrap?: () => void;
+  onToggleLineEnding?: () => void;
   onRemovePill?: (label: string) => void;
   onClearPills?: () => void;
 }
@@ -25,6 +29,9 @@ export function StatusBar({
   totalRepos,
   cursorLine,
   cursorCol,
+  selectionChars = 0,
+  selectionCount = 1,
+  lineEnding = 'LF',
   language,
   connected,
   tabSize = 2,
@@ -33,6 +40,7 @@ export function StatusBar({
   onJumpLine,
   onToggleTabSize,
   onToggleWrap,
+  onToggleLineEnding,
   onRemovePill,
   onClearPills,
 }: Props): JSX.Element {
@@ -105,7 +113,14 @@ export function StatusBar({
         {language && <span class="status-secondary" style={{ textTransform: 'uppercase' }}>{language}</span>}
         <span class="status-btn" onClick={onJumpLine} data-tip="点击跳行 (⌃G)">
           Ln {cursorLine}, Col {cursorCol}
+          {selectionChars > 0 ? ` (${selectionChars} 选中)` : ''}
+          {selectionCount > 1 ? ` · ${selectionCount} 光标` : ''}
         </span>
+        {onToggleLineEnding && (
+          <span class="status-btn status-secondary" onClick={onToggleLineEnding} data-tip="切换换行符 LF / CRLF">
+            {lineEnding}
+          </span>
+        )}
         <span class="status-btn status-secondary" onClick={onToggleTabSize} data-tip="切换缩进 2 / 4 空格">
           Spaces: {tabSize}
         </span>

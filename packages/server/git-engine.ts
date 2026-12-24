@@ -1200,6 +1200,173 @@ export class GitEngine {
     }
     return out;
   }
+
+  /**
+   * List recent commits in a repository (newest first).
+   */
+  async getCommitLog(repoPath: string, limit = 25): Promise<Array<{
+    hash: string;
+    shortHash: string;
+    subject: string;
+    author: string;
+    date: string;
+    timestamp: number;
+  }>> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const SEP = '\x1f';
+    const res = await execGit({
+      cwd: realRepo,
+      args: ['log', `-n`, String(safeLimit), `--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at`],
+    });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+    return res.stdout
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const [hash, shortHash, subject, author, date, ts] = line.split(SEP);
+        return {
+          hash: hash || '',
+          shortHash: shortHash || (hash || '').slice(0, 7),
+          subject: subject || '',
+          author: author || '',
+          date: date || '',
+          timestamp: Number(ts) || 0,
+        };
+      })
+      .filter((c) => Boolean(c.hash));
+  }
+
+  /**
+   * List files changed in a specific commit.
+   */
+  async getCommitFiles(repoPath: string, commitHash: string): Promise<Array<{
+    status: string;
+    relPath: string;
+    origPath?: string;
+  }>> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    if (!/^[0-9a-fA-F]{4,64}$/.test(commitHash)) {
+      throw new Error('Invalid commit hash');
+    }
+    const res = await execGit({
+      cwd: realRepo,
+      args: ['-c', 'core.quotepath=false', 'diff-tree', '--no-commit-id', '--name-status', '-r', '-m', '--first-parent', '--root', commitHash],
+    });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+    const out: Array<{ status: string; relPath: string; origPath?: string }> = [];
+    for (const line of res.stdout.trim().split('\n')) {
+      const parts = line.split('\t');
+      if (parts.length < 2) continue;
+      const status = parts[0].trim().slice(0, 1) || 'M';
+      if (status === 'R' || status === 'C') {
+        out.push({ status, origPath: parts[1], relPath: parts[2] || parts[1] });
+      } else {
+        out.push({ status, relPath: parts[1] });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Read-only diff for a single file in a specific commit (commit~1 vs commit).
+   */
+  async getCommitFileDiff(repoPath: string, commitHash: string, relPath: string): Promise<DiffResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    if (!/^[0-9a-fA-F]{4,64}$/.test(commitHash)) {
+      throw new Error('Invalid commit hash');
+    }
+    const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.split('/').some((seg) => seg === '..')) {
+      throw new Error('Invalid relative path');
+    }
+    const absPath = path.resolve(realRepo, cleanRel);
+    if (!absPath.startsWith(realRepo + path.sep) && absPath !== realRepo) {
+      throw new Error('Path escapes repository root');
+    }
+    const parentCheck = await execGit({ cwd: realRepo, args: ['rev-parse', '--verify', '--quiet', `${commitHash}~1`] });
+    const hasParent = parentCheck.code === 0;
+    const baseRef = hasParent ? `${commitHash.slice(0, 7)}~1` : 'empty';
+    const baseObj = hasParent
+      ? await this.readGitObjectSafe(realRepo, `${commitHash}~1:${relPath}`)
+      : { content: '', isBinary: false, exists: false, tooLarge: false, largeFileMode: false, superLongLine: false };
+    const modObj = await this.readGitObjectSafe(realRepo, `${commitHash}:${relPath}`);
+    const diffRes = hasParent
+      ? await execGit({ cwd: realRepo, args: ['diff', '--unified=3', '--no-color', `${commitHash}~1`, commitHash, '--', relPath] })
+      : await execGit({ cwd: realRepo, args: ['show', '--format=', '--unified=3', '--no-color', commitHash, '--', relPath] });
+    const hunks = parseUnifiedDiffHunks(diffRes.stdout || '');
+    const sha256 = crypto.createHash('sha256').update(modObj.content).digest('hex');
+    return {
+      repoPath: realRepo,
+      relPath,
+      absPath,
+      mode: 'branch',
+      baseRef: `${baseRef} → ${commitHash.slice(0, 7)}`,
+      baseContent: baseObj.content,
+      modifiedContent: modObj.content,
+      sha256,
+      mtimeMs: safeMtime(absPath),
+      language: detectLanguage(relPath),
+      isBinary: baseObj.isBinary || modObj.isBinary,
+      tooLarge: baseObj.tooLarge || modObj.tooLarge || modObj.content.length > HARD_LARGE_BYTES || baseObj.content.length > HARD_LARGE_BYTES,
+      isUntracked: !baseObj.exists && modObj.exists,
+      isDeleted: baseObj.exists && !modObj.exists,
+      conflicted: false,
+      conflicts: [],
+      hunks,
+      editable: false,
+      draft: null,
+    };
+  }
+
+  /**
+   * List Git stashes in a repository.
+   */
+  async listStashes(repoPath: string): Promise<Array<{ index: number; ref: string; message: string }>> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const res = await execGit({ cwd: realRepo, args: ['stash', 'list', '--format=%gd\x1f%gs'] });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+    return res.stdout
+      .trim()
+      .split('\n')
+      .map((line, i) => {
+        const [ref, message] = line.split('\x1f');
+        return { index: i, ref: ref || `stash@{${i}}`, message: message || '' };
+      });
+  }
+
+  async stashPush(repoPath: string, message?: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const args = ['stash', 'push', '-u'];
+      if (message && message.trim()) args.push('-m', message.trim());
+      return toActionResult(await execGit({ cwd: realRepo, args }));
+    });
+  }
+
+  async stashApply(repoPath: string, index = 0): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const safeIdx = Math.max(0, Math.floor(index));
+      return toActionResult(await execGit({ cwd: realRepo, args: ['stash', 'apply', `stash@{${safeIdx}}`] }));
+    });
+  }
+
+  async stashPop(repoPath: string, index = 0): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const safeIdx = Math.max(0, Math.floor(index));
+      return toActionResult(await execGit({ cwd: realRepo, args: ['stash', 'pop', `stash@{${safeIdx}}`] }));
+    });
+  }
+
+  async stashDrop(repoPath: string, index = 0): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const safeIdx = Math.max(0, Math.floor(index));
+      return toActionResult(await execGit({ cwd: realRepo, args: ['stash', 'drop', `stash@{${safeIdx}}`] }));
+    });
+  }
 }
 
 export function parseUnifiedDiffHunks(diffText: string): DiffHunk[] {

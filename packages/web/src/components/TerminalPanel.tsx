@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import { Terminal, type ITheme } from '@xterm/xterm';
@@ -43,6 +44,7 @@ interface Props {
   onOpenExternal: (cwd?: string) => void;
   onUpdatePane: (sessionId: string, updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
+  onOpenFile?: (absPath: string, line?: number, col?: number) => void;
   onCommandFinished: () => void;
   onHidePanel: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
@@ -107,6 +109,7 @@ function XtermPane({
   onFocus,
   onUpdatePane,
   onAttachText,
+  onOpenFile,
   onCommandFinished,
   onToast,
 }: {
@@ -119,6 +122,7 @@ function XtermPane({
   onFocus: () => void;
   onUpdatePane: (updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
+  onOpenFile?: (absPath: string, line?: number, col?: number) => void;
   onCommandFinished: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }): JSX.Element {
@@ -140,7 +144,72 @@ function XtermPane({
   paneCwdRef.current = pane.cwd;
   const onAttachTextRef = useRef(onAttachText);
   onAttachTextRef.current = onAttachText;
+  const onOpenFileRef = useRef(onOpenFile);
+  onOpenFileRef.current = onOpenFile;
   const [selectedText, setSelectedText] = useState('');
+  const [termCtxMenu, setTermCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatches, setSearchMatches] = useState<Array<{ row: number; col: number; len: number }>>([]);
+  const [searchIdx, setSearchIdx] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!termCtxMenu) return;
+    const close = () => setTermCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [termCtxMenu]);
+
+  const runBufferSearch = (q: string, step?: 1 | -1) => {
+    const term = termRef.current;
+    if (!term || !q) {
+      setSearchMatches([]);
+      setSearchIdx(0);
+      return;
+    }
+    const buf = term.buffer.active;
+    const needle = q.toLowerCase();
+    const hits: Array<{ row: number; col: number; len: number }> = [];
+    for (let r = 0; r < buf.length && hits.length < 500; r++) {
+      const line = buf.getLine(r)?.translateToString(true) || '';
+      const lower = line.toLowerCase();
+      let from = 0;
+      let idx = lower.indexOf(needle, from);
+      while (idx !== -1 && hits.length < 500) {
+        hits.push({ row: r, col: idx, len: q.length });
+        from = idx + Math.max(1, q.length);
+        idx = lower.indexOf(needle, from);
+      }
+    }
+    setSearchMatches(hits);
+    if (hits.length === 0) {
+      setSearchIdx(0);
+      return;
+    }
+    const nextIdx = step ? (searchIdx + step + hits.length) % hits.length : hits.length - 1;
+    setSearchIdx(nextIdx);
+    const target = hits[nextIdx];
+    term.select(target.col, target.row, target.len);
+    term.scrollToLine(Math.max(0, target.row - Math.floor(term.rows / 2)));
+  };
+
+  const readAllBufferText = (): string => {
+    const term = termRef.current;
+    if (!term) return '';
+    const buf = term.buffer.active;
+    const lines: string[] = [];
+    for (let r = 0; r < buf.length; r++) {
+      lines.push(buf.getLine(r)?.translateToString(true) || '');
+    }
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
+    return lines.join('\n');
+  };
 
   // Serialized flush so rapid keystrokes never arrive out-of-order (#18)
   const flushInput = async () => {
@@ -297,11 +366,72 @@ function XtermPane({
       setSelectedText(sel);
     });
 
+    const linkDisp = term.registerLinkProvider({
+      provideLinks: (bufferLineNumber, callback) => {
+        const line = term.buffer.active.getLine(bufferLineNumber - 1)?.translateToString(true) || '';
+        const links: Array<{
+          range: { start: { x: number; y: number }; end: { x: number; y: number } };
+          text: string;
+          activate: () => void;
+        }> = [];
+        const urlRe = /https?:\/\/[^\s"'`<>()]+/g;
+        let um: RegExpExecArray | null;
+        while ((um = urlRe.exec(line)) !== null) {
+          const url = um[0].replace(/[.,;:!?]+$/, '');
+          links.push({
+            range: {
+              start: { x: um.index + 1, y: bufferLineNumber },
+              end: { x: um.index + url.length, y: bufferLineNumber },
+            },
+            text: url,
+            activate: () => {
+              window.open(url, '_blank', 'noopener,noreferrer');
+            },
+          });
+        }
+        const pathRe = /(?:^|[\s("'`])((?:\/|\.\.?\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._\/\-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
+        let pm: RegExpExecArray | null;
+        while ((pm = pathRe.exec(line)) !== null) {
+          const rawPath = pm[1];
+          const lineNum = Number(pm[2]);
+          const colNum = pm[3] ? Number(pm[3]) : undefined;
+          const matchStart = pm.index + pm[0].indexOf(rawPath);
+          const fullText = `${rawPath}:${pm[2]}${pm[3] ? `:${pm[3]}` : ''}`;
+          links.push({
+            range: {
+              start: { x: matchStart + 1, y: bufferLineNumber },
+              end: { x: matchStart + fullText.length, y: bufferLineNumber },
+            },
+            text: fullText,
+            activate: () => {
+              if (!onOpenFileRef.current) return;
+              const resolved = rawPath.startsWith('/')
+                ? rawPath
+                : `${paneCwdRef.current.replace(/[\\/]+$/, '')}/${rawPath.replace(/^\.\//, '')}`;
+              onOpenFileRef.current(resolved, lineNum, colNum);
+            },
+          });
+        }
+        callback(links.length > 0 ? links : undefined);
+      },
+    });
+
     term.attachCustomKeyEventHandler((e) => {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
       if (e.metaKey && (key === 'j' || key === 'b' || key === 'p' || key === 'w')) {
+        return false;
+      }
+
+      if (mod && key === 'f' && !e.shiftKey) {
+        if (e.type === 'keydown') {
+          setSearchOpen(true);
+          window.setTimeout(() => {
+            searchInputRef.current?.focus();
+            searchInputRef.current?.select();
+          }, 20);
+        }
         return false;
       }
 
@@ -353,6 +483,7 @@ function XtermPane({
       if (writeFlushTimerRef.current) window.clearTimeout(writeFlushTimerRef.current);
       if (gitRefreshTimerRef.current) window.clearTimeout(gitRefreshTimerRef.current);
       ro.disconnect();
+      linkDisp.dispose();
       onDataDisp.dispose();
       onSelDisp.dispose();
       term.dispose();
@@ -459,8 +590,48 @@ function XtermPane({
         onFocus();
       }}
     >
-      <div class="term-xterm-wrap" onClick={() => termRef.current?.focus()}>
+      <div
+        class="term-xterm-wrap"
+        onClick={() => termRef.current?.focus()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 180));
+          const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 160));
+          setTermCtxMenu({ x, y });
+        }}
+      >
         <div ref={hostRef} class="term-xterm-host" />
+        {searchOpen && (
+          <div class="term-search-bar" onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
+            <input
+              ref={searchInputRef}
+              class="term-search-input"
+              value={searchQuery}
+              placeholder="搜索终端输出..."
+              onInput={(e) => {
+                const v = (e.target as HTMLInputElement).value;
+                setSearchQuery(v);
+                runBufferSearch(v);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  runBufferSearch(searchQuery, e.shiftKey ? -1 : 1);
+                } else if (e.key === 'Escape') {
+                  setSearchOpen(false);
+                  termRef.current?.focus();
+                }
+              }}
+            />
+            <span style={{ fontSize: '10px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+              {searchMatches.length > 0 ? `${searchIdx + 1}/${searchMatches.length}` : '0'}
+            </span>
+            <button class="tab-icon-btn" onClick={() => runBufferSearch(searchQuery, -1)}>↑</button>
+            <button class="tab-icon-btn" onClick={() => runBufferSearch(searchQuery, 1)}>↓</button>
+            <button class="tab-icon-btn" onClick={() => { setSearchOpen(false); termRef.current?.focus(); }}>×</button>
+          </div>
+        )}
         {selectedText && (
           <button
             class="term-add-chat-btn"
@@ -478,6 +649,65 @@ function XtermPane({
           </button>
         )}
       </div>
+      {termCtxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${termCtxMenu.x}px`, top: `${termCtxMenu.y}px`, minWidth: '160px' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                const sel = termRef.current?.getSelection() || '';
+                if (sel) {
+                  void copyToClipboard(sel);
+                  onToast('已复制选中输出', 'success');
+                }
+              }}
+            >
+              复制
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                void navigator.clipboard?.readText?.().then((txt) => {
+                  if (txt) enqueueInput(txt);
+                }).catch(() => {});
+              }}
+            >
+              粘贴
+            </button>
+            <div class="context-menu-sep" />
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                termRef.current?.clear();
+                termRef.current?.focus();
+              }}
+            >
+              清屏 (⌘K)
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setTermCtxMenu(null);
+                const all = readAllBufferText();
+                if (all) {
+                  void copyToClipboard(all);
+                  onToast('已复制全部终端输出', 'success');
+                }
+              }}
+            >
+              复制全部输出
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -499,6 +729,7 @@ export function TerminalPanel({
   onOpenExternal,
   onUpdatePane,
   onAttachText,
+  onOpenFile,
   onCommandFinished,
   onHidePanel,
   onToast,
@@ -767,6 +998,7 @@ export function TerminalPanel({
                         onFocus={() => onFocusPane(group.id, pane.sessionId)}
                         onUpdatePane={(updater) => onUpdatePane(pane.sessionId, updater)}
                         onAttachText={onAttachText}
+                        onOpenFile={onOpenFile}
                         onCommandFinished={onCommandFinished}
                         onToast={onToast}
                       />

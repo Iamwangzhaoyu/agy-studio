@@ -27,7 +27,9 @@ import {
   buildErrorLensExtension,
   buildGitBlameExtension,
   buildGitGutter,
+  buildGlobalSearchHighlight,
   buildInternalDragGuard,
+  compileGlobalSearchRegex,
   getLanguageExtension,
   getSearchPhrases,
   insertTurboConsoleLog,
@@ -35,12 +37,16 @@ import {
   setBlameMapEffect,
   setDiagnosticsEffect,
   setGitGutterEffect,
+  setGlobalSearchEffect,
+  type GlobalSearchHighlightSpec,
 } from '../extensions/cursorExtras';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import { renderMarkdownSafe } from '../utils/markdown';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon } from './Icons';
+
+const editorViewStateMap = new Map<string, { scrollTop: number; anchor: number; head: number }>();
 
 interface Props {
   locale: Locale;
@@ -49,12 +55,18 @@ interface Props {
   repoPath?: string;
   jumpLine?: number;
   reloadNonce?: number;
+  searchHighlight?: GlobalSearchHighlightSpec | null;
+  onClearSearchHighlight?: () => void;
+  lineEndingToggleNonce?: number;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onDirtyChange: (dirty: boolean) => void;
   onCursorChange: (line: number, col: number, lang: string) => void;
+  onSelectionStats?: (chars: number, count: number) => void;
+  onLineEndingChange?: (eol: 'LF' | 'CRLF') => void;
   onSaved: () => void;
   onOpenDiff?: () => void;
+  onOpenSiblingFile?: (absPath: string) => void;
   onCloseSelf?: () => void;
   onNavBack?: () => void;
   onNavForward?: () => void;
@@ -71,12 +83,18 @@ export function CodeEditor({
   repoPath,
   jumpLine,
   reloadNonce = 0,
+  searchHighlight = null,
+  onClearSearchHighlight,
+  lineEndingToggleNonce = 0,
   isDark,
   settings,
   onDirtyChange,
   onCursorChange,
+  onSelectionStats,
+  onLineEndingChange,
   onSaved,
   onOpenDiff,
+  onOpenSiblingFile,
   onCloseSelf,
   onNavBack,
   onNavForward,
@@ -119,7 +137,21 @@ export function CodeEditor({
   const [mdHtml, setMdHtml] = useState('');
   const [recoveredDraft, setRecoveredDraft] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string; diskSha256: string } | null>(null);
+  const [externalDeleted, setExternalDeleted] = useState(false);
   const [largeBannerDismissed, setLargeBannerDismissed] = useState(false);
+  const lineEndingRef = useRef<'LF' | 'CRLF'>('LF');
+  const lastEolToggleRef = useRef(lineEndingToggleNonce);
+  const [searchRulerMarks, setSearchRulerMarks] = useState<Array<{ topPct: number; line: number; current: boolean }>>([]);
+  const [crumbMenu, setCrumbMenu] = useState<{ x: number; y: number; items: Array<{ name: string; absPath: string; isDir: boolean }> } | null>(null);
+  const [symbolMenu, setSymbolMenu] = useState<{ x: number; y: number; items: Array<{ name: string; kind: string; line: number }> } | null>(null);
+  const onSelectionStatsRef = useRef(onSelectionStats);
+  onSelectionStatsRef.current = onSelectionStats;
+  const onLineEndingChangeRef = useRef(onLineEndingChange);
+  onLineEndingChangeRef.current = onLineEndingChange;
+  const searchHighlightRef = useRef<GlobalSearchHighlightSpec | null>(searchHighlight);
+  searchHighlightRef.current = searchHighlight;
+  const onClearSearchHighlightRef = useRef(onClearSearchHighlight);
+  onClearSearchHighlightRef.current = onClearSearchHighlight;
 
   // Interactive Image Viewer state (zoom, fit, pan, rotate, background toggle)
   const [imgFit, setImgFit] = useState(true);
@@ -192,12 +224,16 @@ export function CodeEditor({
       try {
         const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', { absPath, repoPath });
         if (seq !== loadSeqRef.current) return;
+        setExternalDeleted(false);
         const info = res.file;
         if (info.sha256 && info.sha256 !== shaRef.current) {
           setDiskConflict({ diskContent: info.content, diskSha256: info.sha256 });
         }
-      } catch {
-        // ignore transient errors during background reload check
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/ENOENT|not found|不存在|no such file/i.test(msg)) {
+          setExternalDeleted(true);
+        }
       }
       return;
     }
@@ -205,6 +241,7 @@ export function CodeEditor({
     setLoading(true);
     setLoadError(null);
     setDiskConflict(null);
+    setExternalDeleted(false);
     setRecoveredDraft(false);
     if (!preserveDirtyOnReload) setLargeBannerDismissed(false);
     setDiagCount({ errors: 0, warnings: 0 });
@@ -222,6 +259,9 @@ export function CodeEditor({
       setFileInfo(info);
       shaRef.current = info.sha256;
       diskContentRef.current = info.content;
+      const detectedEol: 'LF' | 'CRLF' = info.content.includes('\r\n') ? 'CRLF' : 'LF';
+      lineEndingRef.current = detectedEol;
+      onLineEndingChangeRef.current?.(detectedEol);
       const hasDraft = Boolean(info.draft && info.draft.content !== info.content);
       setRecoveredDraft(hasDraft);
       setDirty(hasDraft);
@@ -334,9 +374,23 @@ export function CodeEditor({
     const view = viewRef.current;
     if (!view || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
     let content = view.state.doc.toString();
+    if (settingsRef.current.trimTrailingWhitespace && !force) {
+      const trimmed = content.replace(/[ \t]+$/gm, '');
+      if (trimmed !== content) {
+        const curPos = Math.min(view.state.selection.main.head, trimmed.length);
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: trimmed },
+          selection: { anchor: curPos },
+        });
+        content = trimmed;
+      }
+    }
     if (settingsRef.current.formatOnSave && !force) {
       const formatted = await handleFormat(true);
       if (formatted !== null) content = formatted;
+    }
+    if (lineEndingRef.current === 'CRLF') {
+      content = content.replace(/\r?\n/g, '\r\n');
     }
     setSaving(true);
     try {
@@ -355,8 +409,9 @@ export function CodeEditor({
       }
       if (!res.ok) throw new Error(res.error || 'Save failed');
       shaRef.current = res.sha256 || shaRef.current;
-      diskContentRef.current = content;
+      diskContentRef.current = view.state.doc.toString();
       setDiskConflict(null);
+      setExternalDeleted(false);
       setRecoveredDraft(false);
       setDirty(false);
       onDirtyChange(false);
@@ -439,12 +494,14 @@ export function CodeEditor({
   handleSaveRef.current = handleSave;
   handleFormatRef.current = handleFormat;
 
-  // Close editor context menu & more menu on outside click / Escape
+  // Close editor context menu, more menu, breadcrumb & symbol menus on outside click / Escape
   useEffect(() => {
-    if (!editorCtxMenu && !moreMenuPos) return;
+    if (!editorCtxMenu && !moreMenuPos && !crumbMenu && !symbolMenu) return;
     const close = () => {
       setEditorCtxMenu(null);
       setMoreMenuPos(null);
+      setCrumbMenu(null);
+      setSymbolMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
@@ -455,7 +512,19 @@ export function CodeEditor({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [editorCtxMenu, moreMenuPos]);
+  }, [editorCtxMenu, moreMenuPos, crumbMenu, symbolMenu]);
+
+  useEffect(() => {
+    if (lineEndingToggleNonce === lastEolToggleRef.current) return;
+    lastEolToggleRef.current = lineEndingToggleNonce;
+    const next: 'LF' | 'CRLF' = lineEndingRef.current === 'LF' ? 'CRLF' : 'LF';
+    lineEndingRef.current = next;
+    onLineEndingChangeRef.current?.(next);
+    setDirty(true);
+    dirtyRef.current = true;
+    onDirtyChange(true);
+    onToast(`换行符已切换为 ${next}（保存后生效）`, 'info');
+  }, [lineEndingToggleNonce]);
 
   // Cleanup any in-flight image drag window listeners on unmount
   useEffect(() => {
@@ -470,7 +539,46 @@ export function CodeEditor({
     setSelectionBubble(null);
     setEditorCtxMenu(null);
     setMoreMenuPos(null);
+    setCrumbMenu(null);
+    setSymbolMenu(null);
+    setSearchRulerMarks([]);
   }, [absPath]);
+
+  const recomputeSearchRuler = (view: EditorView | null, spec: GlobalSearchHighlightSpec | null) => {
+    if (!view || !spec || !spec.query) {
+      setSearchRulerMarks([]);
+      return;
+    }
+    const re = compileGlobalSearchRegex(spec);
+    if (!re) {
+      setSearchRulerMarks([]);
+      return;
+    }
+    const text = view.state.doc.toString();
+    const totalH = Math.max(1, view.contentHeight);
+    const marks: Array<{ topPct: number; line: number; current: boolean }> = [];
+    const seenLines = new Set<number>();
+    let m: RegExpExecArray | null;
+    let count = 0;
+    while ((m = re.exec(text)) !== null && count < 400) {
+      if (m[0].length === 0) {
+        re.lastIndex = m.index + 1;
+        continue;
+      }
+      const lineObj = view.state.doc.lineAt(m.index);
+      if (!seenLines.has(lineObj.number)) {
+        seenLines.add(lineObj.number);
+        const block = view.lineBlockAt(lineObj.from);
+        marks.push({
+          topPct: Math.max(0, Math.min(99, (block.top / totalH) * 100)),
+          line: lineObj.number,
+          current: lineObj.number === spec.activeLine,
+        });
+      }
+      count++;
+    }
+    setSearchRulerMarks(marks);
+  };
 
   // Mount CodeMirror instance ONCE per file load (settings updates reconfigure compartments without rebuilding!)
   useEffect(() => {
@@ -651,8 +759,21 @@ export function CodeEditor({
             }),
           ),
           customKeys,
+          keymap.of([
+            {
+              key: 'Escape',
+              run: () => {
+                if (searchHighlightRef.current && onClearSearchHighlightRef.current) {
+                  onClearSearchHighlightRef.current();
+                  return true;
+                }
+                return false;
+              },
+            },
+          ]),
           navHandlers,
           buildGitGutter(),
+          buildGlobalSearchHighlight(),
           keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
           EditorView.updateListener.of((update) => {
             if (update.selectionSet || update.docChanged) {
@@ -660,6 +781,10 @@ export function CodeEditor({
               const head = sel.head;
               const line = update.state.doc.lineAt(head);
               onCursorChange(line.number, head - line.from + 1, fileInfo.language);
+              const ranges = update.state.selection.ranges;
+              let chars = 0;
+              for (const r of ranges) chars += Math.abs(r.to - r.from);
+              onSelectionStatsRef.current?.(chars, ranges.length);
 
               if (sel.from !== sel.to) {
                 const selectedText = update.state.sliceDoc(sel.from, sel.to);
@@ -743,10 +868,33 @@ export function CodeEditor({
 
     if (jumpLine && jumpLine > 0 && jumpLine <= view.state.doc.lines) {
       const lineObj = view.state.doc.line(jumpLine);
+      const colOff =
+        searchHighlightRef.current && searchHighlightRef.current.activeLine === jumpLine
+          ? Math.max(0, Math.min(lineObj.length, searchHighlightRef.current.activeColumn - 1))
+          : 0;
+      const targetPos = lineObj.from + colOff;
       view.dispatch({
-        selection: { anchor: lineObj.from },
-        effects: EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+        selection: { anchor: targetPos },
+        effects: EditorView.scrollIntoView(targetPos, { y: 'center' }),
       });
+    } else {
+      const savedState = editorViewStateMap.get(absPath);
+      if (savedState) {
+        const maxPos = view.state.doc.length;
+        view.dispatch({
+          selection: {
+            anchor: Math.min(savedState.anchor, maxPos),
+            head: Math.min(savedState.head, maxPos),
+          },
+        });
+        requestAnimationFrame(() => {
+          if (viewRef.current) viewRef.current.scrollDOM.scrollTop = savedState.scrollTop;
+        });
+      }
+    }
+    if (searchHighlightRef.current) {
+      view.dispatch({ effects: setGlobalSearchEffect.of(searchHighlightRef.current) });
+      requestAnimationFrame(() => recomputeSearchRuler(viewRef.current, searchHighlightRef.current));
     }
 
     // Async non-blocking initial ErrorLens check (skipped in largeFileMode)
@@ -770,6 +918,11 @@ export function CodeEditor({
     }
 
     return () => {
+      editorViewStateMap.set(absPath, {
+        scrollTop: view.scrollDOM.scrollTop,
+        anchor: view.state.selection.main.anchor,
+        head: view.state.selection.main.head,
+      });
       view.scrollDOM.removeEventListener('scroll', onEditorScroll);
       if (hoverTimerRef.current) {
         window.clearTimeout(hoverTimerRef.current);
@@ -866,6 +1019,30 @@ export function CodeEditor({
       void runDiagnostics(view.state.doc.toString());
     }
   }, [settings.errorLens]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: setGlobalSearchEffect.of(searchHighlight ?? null) });
+    if (searchHighlight && searchHighlight.activeLine >= 1 && searchHighlight.activeLine <= view.state.doc.lines) {
+      const lineObj = view.state.doc.line(searchHighlight.activeLine);
+      const colOff = Math.max(0, Math.min(lineObj.length, searchHighlight.activeColumn - 1));
+      const targetPos = lineObj.from + colOff;
+      view.dispatch({
+        selection: { anchor: targetPos },
+        effects: EditorView.scrollIntoView(targetPos, { y: 'center' }),
+      });
+    }
+    requestAnimationFrame(() => recomputeSearchRuler(viewRef.current, searchHighlight ?? null));
+  }, [
+    searchHighlight?.query,
+    searchHighlight?.caseSensitive,
+    searchHighlight?.wholeWord,
+    searchHighlight?.regex,
+    searchHighlight?.activeLine,
+    searchHighlight?.activeColumn,
+    searchHighlight?.activeLength,
+  ]);
 
   // Jump to line when already mounted
   useEffect(() => {
@@ -966,7 +1143,44 @@ export function CodeEditor({
           {onNavForward && (
             <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip="前进 (⌃⇧-)" onClick={onNavForward}>→</button>
           )}
-          <span>{relPath}</span>
+          {relPath.split('/').map((seg, i, arr) => {
+            const isLast = i === arr.length - 1;
+            const baseDir = absPath.slice(0, Math.max(0, absPath.length - relPath.length));
+            const targetDir = isLast ? absPath : `${baseDir}${arr.slice(0, i + 1).join('/')}`;
+            return (
+              <span key={`${i}:${seg}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
+                {i > 0 && <span style={{ opacity: 0.45 }}>/</span>}
+                <span
+                  class="breadcrumb-seg"
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                    const x = Math.max(8, Math.min(rect.left, window.innerWidth - 220));
+                    const y = Math.min(rect.bottom + 4, window.innerHeight - 280);
+                    if (isLast) {
+                      try {
+                        const res = await bridge.callTool<{ symbols: Array<{ name: string; kind: string; line: number }> }>('agy_fs_list_symbols', { absPath });
+                        setSymbolMenu({ x, y, items: res.symbols || [] });
+                        setCrumbMenu(null);
+                      } catch {
+                        setSymbolMenu(null);
+                      }
+                    } else {
+                      try {
+                        const res = await bridge.callTool<{ entries: Array<{ name: string; absPath: string; isDir: boolean }> }>('agy_fs_list_dir', { dirPath: targetDir });
+                        setCrumbMenu({ x, y, items: res.entries || [] });
+                        setSymbolMenu(null);
+                      } catch {
+                        setCrumbMenu(null);
+                      }
+                    }
+                  }}
+                >
+                  {seg}
+                </span>
+              </span>
+            );
+          })}
           {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
           {settings.errorLens && (diagCount.errors > 0 || diagCount.warnings > 0) && (
             <span
@@ -1088,6 +1302,17 @@ export function CodeEditor({
         </div>
       )}
 
+      {/* External Deleted File Banner */}
+      {externalDeleted && (
+        <div class="inline-banner danger">
+          <span>文件已在磁盘上被外部删除</span>
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <button class="btn-primary" onClick={() => void handleSave(true)}>另存保留</button>
+            <button class="btn-secondary" onClick={() => onCloseSelf?.()}>关闭标签</button>
+          </div>
+        </div>
+      )}
+
       {/* Large File Performance Mode Banner */}
       {fileInfo.largeFileMode && !fileInfo.tooLarge && !largeBannerDismissed && (
         <div class="large-file-banner">
@@ -1140,7 +1365,15 @@ export function CodeEditor({
           </div>
         </div>
       ) : fileInfo.isImage && (fileInfo.isBinary || previewMode) ? (
-        <div class={`image-viewer-root ${imgLightBg ? 'checker-light' : 'checker-dark'}`}>
+        <div
+          class={`image-viewer-root ${imgLightBg ? 'checker-light' : 'checker-dark'}`}
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === '0') { e.preventDefault(); resetImageFit(); }
+            else if (e.key === '+' || e.key === '=') { e.preventDefault(); stepImageZoom(1.25); }
+            else if (e.key === '-') { e.preventDefault(); stepImageZoom(1 / 1.25); }
+          }}
+        >
           <div class="image-viewer-controls">
             <button
               class="img-ctrl-btn"
@@ -1249,6 +1482,28 @@ export function CodeEditor({
               display: previewMode && isMarkdown ? 'none' : 'flex',
             }}
           />
+          {searchRulerMarks.length > 0 && !(previewMode && isMarkdown) && (
+            <div class="editor-search-ruler">
+              {searchRulerMarks.map((m, i) => (
+                <div
+                  key={`${m.line}:${i}`}
+                  class={`editor-search-ruler-mark ${m.current ? 'current' : ''}`}
+                  style={{ top: `${m.topPct}%` }}
+                  data-tip={`匹配行 L${m.line}`}
+                  onClick={() => {
+                    const v = viewRef.current;
+                    if (!v || m.line < 1 || m.line > v.state.doc.lines) return;
+                    const ln = v.state.doc.line(m.line);
+                    v.dispatch({
+                      selection: { anchor: ln.from },
+                      effects: EditorView.scrollIntoView(ln.from, { y: 'center' }),
+                    });
+                    v.focus();
+                  }}
+                />
+              ))}
+            </div>
+          )}
           {previewMode && isMarkdown && (
             <div class="md-preview" dangerouslySetInnerHTML={{ __html: mdHtml }} />
           )}
@@ -1540,6 +1795,64 @@ export function CodeEditor({
               <ExternalIcon size={13} />
               <span>{t(locale, 'openInNativeView')}</span>
             </button>
+          </div>,
+          document.body,
+        )}
+
+      {crumbMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="context-menu" style={{ left: `${crumbMenu.x}px`, top: `${crumbMenu.y}px`, maxHeight: '280px', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+            {crumbMenu.items.length === 0 ? (
+              <div class="tree-empty-hint">(空目录)</div>
+            ) : (
+              crumbMenu.items.map((item) => (
+                <button
+                  key={item.absPath}
+                  class="context-menu-item"
+                  onClick={() => {
+                    setCrumbMenu(null);
+                    if (!item.isDir) onOpenSiblingFile?.(item.absPath);
+                  }}
+                >
+                  <span>{item.isDir ? '📁' : '📄'}</span>
+                  <span>{item.name}</span>
+                </button>
+              ))
+            )}
+          </div>,
+          document.body,
+        )}
+
+      {symbolMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="context-menu" style={{ left: `${symbolMenu.x}px`, top: `${symbolMenu.y}px`, maxHeight: '280px', overflowY: 'auto', minWidth: '220px' }} onClick={(e) => e.stopPropagation()}>
+            {symbolMenu.items.length === 0 ? (
+              <div class="tree-empty-hint">未检测到符号</div>
+            ) : (
+              symbolMenu.items.map((s, i) => (
+                <button
+                  key={`${s.name}:${s.line}:${i}`}
+                  class="context-menu-item"
+                  onClick={() => {
+                    setSymbolMenu(null);
+                    const v = viewRef.current;
+                    if (!v || s.line < 1 || s.line > v.state.doc.lines) return;
+                    const ln = v.state.doc.line(s.line);
+                    v.dispatch({
+                      selection: { anchor: ln.from },
+                      effects: EditorView.scrollIntoView(ln.from, { y: 'center' }),
+                    });
+                    v.focus();
+                  }}
+                >
+                  <span class="kbd" style={{ fontSize: '9px' }}>{s.kind}</span>
+                  <span>{s.name}</span>
+                  <span style={{ marginLeft: 'auto', opacity: 0.5, fontSize: '10px' }}>L{s.line}</span>
+                </button>
+              ))
+            )}
           </div>,
           document.body,
         )}

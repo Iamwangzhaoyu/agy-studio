@@ -18,8 +18,10 @@ export interface OpenEditorTab {
   repoColor?: string;
   diffMode?: 'working' | 'staged' | 'branch';
   compareRef?: string;
+  commitHash?: string;
   dirty?: boolean;
   pinned?: boolean;
+  preview?: boolean;
   jumpLine?: number;
 }
 
@@ -30,11 +32,39 @@ interface Props {
   activeKey: string | null;
   onSelect: (key: string) => void;
   onClose: (key: string) => void;
+  onPromoteTab?: (key: string) => void;
+  onReorderTabs?: (fromKey: string, toKey: string) => void;
   onBatchClose?: (mode: 'others' | 'right' | 'saved' | 'all', key: string) => void;
   onTogglePin?: (key: string) => void;
   onReveal?: (absPath: string) => void;
   onSplitActive?: (direction: SplitDirection) => void;
   onClosePane?: () => void;
+}
+
+function buildDisambigMap(tabs: OpenEditorTab[]): Map<string, string> {
+  const byName = new Map<string, OpenEditorTab[]>();
+  for (const tab of tabs) {
+    const arr = byName.get(tab.fileName) || [];
+    arr.push(tab);
+    byName.set(tab.fileName, arr);
+  }
+  const result = new Map<string, string>();
+  for (const [, group] of byName.entries()) {
+    if (group.length <= 1) continue;
+    const maxParts = Math.max(...group.map((t) => t.relPath.split(/[\\/]/).length - 1));
+    for (let depth = 1; depth <= Math.max(1, maxParts); depth++) {
+      const labels = group.map((t) => {
+        const segs = t.relPath.split(/[\\/]/).slice(0, -1);
+        const tail = segs.slice(-depth).join('/');
+        return `${t.repoName ? `${t.repoName}/` : ''}${tail}`;
+      });
+      if (new Set(labels).size === group.length || depth === maxParts) {
+        group.forEach((t, i) => result.set(t.key, labels[i]));
+        break;
+      }
+    }
+  }
+  return result;
 }
 
 export function EditorTabs({
@@ -44,6 +74,8 @@ export function EditorTabs({
   activeKey,
   onSelect,
   onClose,
+  onPromoteTab,
+  onReorderTabs,
   onBatchClose,
   onTogglePin,
   onReveal,
@@ -52,10 +84,8 @@ export function EditorTabs({
 }: Props): JSX.Element {
   const barRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; tab: OpenEditorTab } | null>(null);
-  const nameCounts = new Map<string, number>();
-  for (const tab of tabs) {
-    nameCounts.set(tab.fileName, (nameCounts.get(tab.fileName) || 0) + 1);
-  }
+  const [dragOverKey, setDragOverKey] = useState<string | null>(null);
+  const disambigMap = buildDisambigMap(tabs);
 
   useEffect(() => {
     if (!activeKey || !barRef.current) return;
@@ -81,18 +111,26 @@ export function EditorTabs({
 
   return (
     <div class="editor-tabs-bar-wrap">
-      <div class="editor-tabs-bar" ref={barRef}>
+      <div
+        class="editor-tabs-bar"
+        ref={barRef}
+        onWheel={(e) => {
+          const el = barRef.current;
+          if (!el) return;
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+            el.scrollLeft += e.deltaY;
+          }
+        }}
+      >
         {tabs.map((tab) => {
           const active = tab.key === activeKey;
-          const dup = (nameCounts.get(tab.fileName) || 0) > 1;
-          const parentHint = dup
-            ? `${tab.repoName ? `${tab.repoName}/` : ''}${tab.relPath.split('/').slice(-2, -1)[0] || ''}`
-            : '';
+          const parentHint = disambigMap.get(tab.key) || '';
+          const isDragOver = dragOverKey === tab.key;
 
           return (
             <div
               key={tab.key}
-              class={`editor-tab ${active ? 'active' : ''}`}
+              class={`editor-tab ${active ? 'active' : ''} ${tab.preview ? 'preview' : ''} ${isDragOver ? 'drag-over' : ''}`}
               draggable
               onDragStart={(e) => {
                 setInternalDragActive(true);
@@ -101,9 +139,39 @@ export function EditorTabs({
                   e.dataTransfer.setData(AGY_DRAG_MIME, JSON.stringify({ source: 'tab', fromPane: pane, tab }));
                 }
               }}
-              onDragEnd={() => setInternalDragActive(false)}
-              data-tip={`${tab.absPath}${tab.kind === 'diff' ? ` (${tab.diffMode} Diff)` : ''}`}
+              onDragEnd={() => {
+                setInternalDragActive(false);
+                setDragOverKey(null);
+              }}
+              onDragOver={(e) => {
+                if (!onReorderTabs || !e.dataTransfer?.types.includes(AGY_DRAG_MIME)) return;
+                e.preventDefault();
+                setDragOverKey(tab.key);
+              }}
+              onDragLeave={() => {
+                if (dragOverKey === tab.key) setDragOverKey(null);
+              }}
+              onDrop={(e) => {
+                setDragOverKey(null);
+                if (!onReorderTabs) return;
+                const raw = e.dataTransfer?.getData(AGY_DRAG_MIME);
+                if (!raw) return;
+                try {
+                  const data = JSON.parse(raw) as { source?: string; fromPane?: string; tab?: OpenEditorTab };
+                  if (data.source === 'tab' && data.fromPane === pane && data.tab && data.tab.key !== tab.key) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onReorderTabs(data.tab.key, tab.key);
+                  }
+                } catch {
+                  // ignore
+                }
+              }}
+              data-tip={`${tab.absPath}${tab.kind === 'diff' ? ` (${tab.commitHash ? tab.commitHash.slice(0, 7) : tab.diffMode} Diff)` : ''}`}
               onClick={() => onSelect(tab.key)}
+              onDblClick={() => {
+                if (tab.preview) onPromoteTab?.(tab.key);
+              }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 setMenu({ x: e.clientX, y: e.clientY, tab });
@@ -118,10 +186,10 @@ export function EditorTabs({
               {tab.pinned && <span style={{ fontSize: '10px', opacity: 0.7 }}>📌</span>}
               {tab.repoColor && <span class="repo-dot" style={{ background: tab.repoColor }} />}
               <FileIcon name={tab.fileName} size={14} />
-              <span>{tab.fileName}</span>
+              <span class="editor-tab-label">{tab.fileName}</span>
               {tab.kind === 'diff' && (
                 <span class="editor-tab-disambig">
-                  ({tab.diffMode === 'branch' ? tab.compareRef || 'Diff' : 'Diff'})
+                  ({tab.commitHash ? tab.commitHash.slice(0, 7) : tab.diffMode === 'branch' ? tab.compareRef || 'Diff' : 'Diff'})
                 </span>
               )}
               {parentHint && <span class="editor-tab-disambig">{parentHint}</span>}

@@ -6,6 +6,7 @@ import {
   type EditorFeatureSettings,
   type FileTreeNode,
   type GitChangedFile,
+  type GlobalSearchMatchContext,
   type PersistedState,
   type ProjectSnapshot,
   type ProjectTabConfig,
@@ -29,6 +30,7 @@ import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
 import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
 import { WelcomeView } from './components/WelcomeView';
+import type { GlobalSearchHighlightSpec } from './extensions/cursorExtras';
 import { t } from './i18n';
 
 type PaneId = 'primary' | 'secondary';
@@ -98,6 +100,10 @@ export function App(): JSX.Element {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [revealSignal, setRevealSignal] = useState(0);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
+  const [selectionStats, setSelectionStats] = useState({ chars: 0, count: 1 });
+  const [lineEnding, setLineEnding] = useState<'LF' | 'CRLF'>('LF');
+  const [lineEndingToggleNonce, setLineEndingToggleNonce] = useState(0);
+  const [searchHighlight, setSearchHighlight] = useState<{ absPath: string; spec: GlobalSearchHighlightSpec } | null>(null);
 
   // Bottom Integrated Multi-Terminal Dock (supports create / split / close / resize)
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -574,8 +580,13 @@ export function App(): JSX.Element {
       } else if (mod && e.shiftKey && (keyLower === 'f' || e.code === 'KeyF')) {
         e.preventDefault();
         if (activeProject) {
+          const sel = window.getSelection?.()?.toString().trim() || '';
           setSidebarCollapsed(false);
-          updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }));
+          updateProjectRuntime(activeProject.id, (cur) => ({
+            ...cur,
+            activity: 'search',
+            ...(sel && !sel.includes('\n') ? { queryPreset: { query: sel, nonce: Date.now() } } : {}),
+          }));
         }
       } else if (mod && e.shiftKey && (keyLower === 'g' || e.code === 'KeyG')) {
         e.preventDefault();
@@ -733,6 +744,31 @@ export function App(): JSX.Element {
         ? cur.activeTabKey
         : (nextTabs[nextTabs.length - 1]?.key ?? null);
       return { ...cur, tabs: nextTabs, activeTabKey: nextActive };
+    });
+  };
+
+  const promoteEditorTab = (projectId: string, pane: PaneId, key: string) => {
+    updateProjectRuntime(projectId, (cur) =>
+      pane === 'secondary'
+        ? { ...cur, splitTabs: cur.splitTabs.map((x) => (x.key === key ? { ...x, preview: false } : x)) }
+        : { ...cur, tabs: cur.tabs.map((x) => (x.key === key ? { ...x, preview: false } : x)) },
+    );
+  };
+
+  const reorderEditorTabs = (projectId: string, pane: PaneId, fromKey: string, toKey: string) => {
+    updateProjectRuntime(projectId, (cur) => {
+      const reorder = (list: OpenEditorTab[]) => {
+        const fi = list.findIndex((x) => x.key === fromKey);
+        const ti = list.findIndex((x) => x.key === toKey);
+        if (fi === -1 || ti === -1 || fi === ti) return list;
+        const next = [...list];
+        const [moved] = next.splice(fi, 1);
+        next.splice(ti, 0, moved);
+        return next;
+      };
+      return pane === 'secondary'
+        ? { ...cur, splitTabs: reorder(cur.splitTabs) }
+        : { ...cur, tabs: reorder(cur.tabs) };
     });
   };
 
@@ -1618,6 +1654,8 @@ export function App(): JSX.Element {
               );
             }}
             onClose={(key) => closeEditorTab(activeProject.id, pane, key)}
+            onPromoteTab={(key) => promoteEditorTab(activeProject.id, pane, key)}
+            onReorderTabs={(fromKey, toKey) => reorderEditorTabs(activeProject.id, pane, fromKey, toKey)}
             onBatchClose={(mode, key) => batchCloseEditorTabs(activeProject.id, pane, mode, key)}
             onTogglePin={(key) => togglePinEditorTab(activeProject.id, pane, key)}
             onReveal={() => {
@@ -1665,10 +1703,18 @@ export function App(): JSX.Element {
               repoPath={activeTab.repoPath}
               jumpLine={activeTab.jumpLine}
               reloadNonce={reloadNonce}
+              searchHighlight={searchHighlight && searchHighlight.absPath === activeTab.absPath ? searchHighlight.spec : null}
+              onClearSearchHighlight={() => setSearchHighlight(null)}
+              lineEndingToggleNonce={lineEndingToggleNonce}
               isDark={isDark}
               settings={settings}
               onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
               onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
+              onSelectionStats={(chars, count) => setSelectionStats({ chars, count })}
+              onLineEndingChange={(eol) => setLineEnding(eol)}
+              onOpenSiblingFile={(siblingAbs) =>
+                handleOpenFile(siblingAbs, activeTab.repoPath, activeTab.repoColor, undefined, pane)
+              }
               onSaved={() => void refreshProjectSnapshot(activeProject.id)}
               onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
               onNavBack={() => navigateHistory(-1)}
@@ -1711,6 +1757,7 @@ export function App(): JSX.Element {
               absPath={activeTab.absPath}
               mode={activeTab.diffMode || 'working'}
               compareRef={activeTab.compareRef}
+              commitHash={activeTab.commitHash}
               reloadNonce={reloadNonce}
               isDark={isDark}
               settings={settings}
@@ -1720,8 +1767,8 @@ export function App(): JSX.Element {
                 void refreshProjectSnapshot(activeProject.id);
                 triggerReloadOpenEditors();
               }}
-              onOpenSource={() =>
-                handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, undefined, pane)
+              onOpenSource={(line) =>
+                handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, line, pane)
               }
               onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
               onRequestConfirm={setConfirmRequest}
@@ -1961,7 +2008,22 @@ export function App(): JSX.Element {
                     openFilePaths={openFilePaths}
                     folderScopePreset={currentRuntime.folderScopePreset}
                     queryPreset={currentRuntime.queryPreset}
-                    onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
+                    onOpenMatch={(ctx: GlobalSearchMatchContext) => {
+                      setSearchHighlight({
+                        absPath: ctx.absPath,
+                        spec: {
+                          query: ctx.query,
+                          caseSensitive: ctx.caseSensitive,
+                          wholeWord: ctx.wholeWord,
+                          regex: ctx.regex,
+                          activeLine: ctx.line,
+                          activeColumn: ctx.column,
+                          activeLength: ctx.matchLength,
+                        },
+                      });
+                      handleOpenFile(ctx.absPath, ctx.repoPath, ctx.repoColor, ctx.line);
+                    }}
+                    onClearHighlight={() => setSearchHighlight(null)}
                     onRequestConfirm={setConfirmRequest}
                     onReplaced={() => {
                       void refreshProjectSnapshot(activeProject.id);
@@ -1977,8 +2039,32 @@ export function App(): JSX.Element {
                     snapshot={currentRuntime.snapshot}
                     viewMode={settings.changesViewMode}
                     hygieneGuardEnabled={settings.hygieneGuard}
+                    activeDiffAbsPath={focusedTab?.kind === 'diff' ? focusedTab.absPath : undefined}
                     onChangeViewMode={(m) => void handleUpdateSettings({ changesViewMode: m })}
                     onOpenDiff={handleOpenDiff}
+                    onOpenSource={(abs, rp, color) => handleOpenFile(abs, rp, color)}
+                    onRevealInTree={(abs) => {
+                      setSidebarCollapsed(false);
+                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }));
+                      const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
+                      handleOpenFile(abs, matchedRepo?.path, matchedRepo?.color);
+                    }}
+                    onOpenCommitDiff={(repoPath, commitHash, relPath, repoColor) => {
+                      const absPath = `${repoPath.replace(/[\\/]+$/, '')}/${relPath}`;
+                      const repoName = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo.name;
+                      openEditorTab(activeProject.id, {
+                        key: `diff:commit:${commitHash}:${absPath}`,
+                        kind: 'diff',
+                        absPath,
+                        relPath,
+                        fileName: relPath.split('/').pop() || relPath,
+                        repoPath,
+                        repoName,
+                        repoColor,
+                        diffMode: 'branch',
+                        commitHash,
+                      });
+                    }}
                     onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
                     onRefresh={() => refreshProjectSnapshot(activeProject.id, true)}
                     onFilesMutated={triggerReloadOpenEditors}
@@ -2055,6 +2141,10 @@ export function App(): JSX.Element {
                       'success',
                     );
                   }}
+                  onOpenFile={(absPath, line) => {
+                    const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
+                    handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line);
+                  }}
                   onCommandFinished={() => {
                     if (activeProject) {
                       void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
@@ -2074,6 +2164,9 @@ export function App(): JSX.Element {
         totalRepos={currentRuntime.snapshot?.repos.length ?? 0}
         cursorLine={cursorInfo.line}
         cursorCol={cursorInfo.col}
+        selectionChars={selectionStats.chars}
+        selectionCount={selectionStats.count}
+        lineEnding={lineEnding}
         language={cursorInfo.lang}
         connected={connected}
         tabSize={settings.tabSize}
@@ -2085,6 +2178,7 @@ export function App(): JSX.Element {
             setQuickOpenVisible(true);
           }
         }}
+        onToggleLineEnding={() => setLineEndingToggleNonce((n) => n + 1)}
         onToggleTabSize={() => void handleUpdateSettings({ tabSize: settings.tabSize === 4 ? 2 : 4 })}
         onToggleWrap={() => void handleUpdateSettings({ wordWrap: !settings.wordWrap })}
         onRemovePill={(label) => {

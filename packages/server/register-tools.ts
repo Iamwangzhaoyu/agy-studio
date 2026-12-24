@@ -595,6 +595,7 @@ export function registerAgyStudioCapabilities(
             changesViewMode: z.enum(['list', 'tree', 'recent']).optional(),
             autoRevealFile: z.boolean().optional(),
             autoSave: z.boolean().optional(),
+            trimTrailingWhitespace: z.boolean().optional(),
           })
           .strict(),
       },
@@ -1757,6 +1758,235 @@ export function registerAgyStudioCapabilities(
           addedProject,
           state: addedProject ? state.getState() : undefined,
         });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- Batch 4A: File Manager, Single Replace, Stash & Commit History Diff ---
+
+  mcp.registerTool(
+    'agy_fs_reveal_in_os',
+    {
+      description: 'Reveal a file or directory in native OS file manager (Finder / Explorer / xdg-open)',
+      inputSchema: {
+        absPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await fsEngine.revealInOs(args.absPath);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_copy_entry',
+    {
+      description: 'Copy a file or folder recursively into a destination folder (auto-suffixes "copy")',
+      inputSchema: {
+        srcAbsPath: z.string().min(1),
+        destDirPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = fsEngine.copyEntry(args.srcAbsPath, args.destDirPath);
+        invalidateWarmCache();
+        return okResult(res);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_replace_one',
+    {
+      description: 'Replace a single match at (line, column) inside an allowed file',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        column: z.number().int().min(1),
+        matchLength: z.number().int().min(0),
+        replacement: z.string(),
+        preserveCase: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = fsEngine.replaceSingleInFile(args);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_log',
+    {
+      description: 'List recent commits in a repository',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const commits = await git.getCommitLog(args.repoPath, args.limit ?? 25);
+        return okResult({ commits });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_commit_files',
+    {
+      description: 'List files changed in a specific commit',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        commitHash: z.string().min(4),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const files = await git.getCommitFiles(args.repoPath, args.commitHash);
+        return okResult({ files });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_commit_diff',
+    {
+      description: 'Read-only diff for a single file in a specific commit (commit~1 vs commit)',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        commitHash: z.string().min(4),
+        relPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const diff = await git.getCommitFileDiff(args.repoPath, args.commitHash, args.relPath);
+        return okResult({ diff });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_stash_list',
+    {
+      description: 'List Git stashes for a repository',
+      inputSchema: { repoPath: z.string().min(1) },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const stashes = await git.listStashes(args.repoPath);
+        return okResult({ stashes });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_stash_push',
+    {
+      description: 'Push working tree changes to Git stash',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        message: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.stashPush(args.repoPath, args.message);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_stash_apply',
+    {
+      description: 'Apply a Git stash without dropping it',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        index: z.number().int().min(0).default(0),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.stashApply(args.repoPath, args.index);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_stash_pop',
+    {
+      description: 'Pop a Git stash entry',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        index: z.number().int().min(0).default(0),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.stashPop(args.repoPath, args.index);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_stash_drop',
+    {
+      description: 'Drop a Git stash entry',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        index: z.number().int().min(0).default(0),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.stashDrop(args.repoPath, args.index);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }

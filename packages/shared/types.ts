@@ -43,6 +43,7 @@ export interface EditorFeatureSettings {
   gitBlameInline: boolean;
   errorLens: boolean;
   formatOnSave: boolean;
+  trimTrailingWhitespace: boolean;
   hygieneGuard: boolean;
   diffIgnoreWhitespace: boolean;
   diffCollapseUnchanged: boolean;
@@ -72,6 +73,7 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   gitBlameInline: true,
   errorLens: true,
   formatOnSave: false,
+  trimTrailingWhitespace: false,
   hygieneGuard: true,
   diffIgnoreWhitespace: false,
   diffCollapseUnchanged: false,
@@ -412,4 +414,38 @@ export interface OpenToolResult {
   state: PersistedState;
   initialSnapshot?: ProjectSnapshot | null;
   initialRootDirs?: Record<string, FileTreeNode[]>;
+}
+
+export interface CommitLogItem {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  date: string;
+  timestamp: number;
+}
+
+export interface CommitFileChange {
+  status: string;
+  relPath: string;
+  origPath?: string;
+}
+
+export interface StashEntry {
+  index: number;
+  ref: string;
+  message: string;
+}
+
+export interface GlobalSearchMatchContext {
+  absPath: string;
+  line: number;
+  column: number;
+  matchLength: number;
+  query: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regex: boolean;
+  repoPath?: string;
+  repoColor?: string;
 }

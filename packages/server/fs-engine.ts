@@ -1672,4 +1672,93 @@ export class FsEngine {
     }
     return changes;
   }
+
+  /**
+   * Copy a file or directory recursively.
+   * When target already exists (or destDir === parentDir), automatically picks "<stem> copy.<ext>" (or "copy 2", ...).
+   * Prevents copying a directory into itself or its own descendant.
+   */
+  copyEntry(srcAbsPath: string, destDirPath: string): { absPath: string } {
+    const allowed = this.getAllowedRoots();
+    const realSrc = assertWithinAllowedRoots(srcAbsPath, allowed);
+    const realDestDir = assertWithinAllowedRoots(destDirPath, allowed);
+    const stat = fs.statSync(realSrc);
+    if (!fs.statSync(realDestDir).isDirectory()) {
+      throw new Error(`Destination is not a directory: ${destDirPath}`);
+    }
+    if (stat.isDirectory()) {
+      if (realDestDir === realSrc || realDestDir.startsWith(realSrc + path.sep)) {
+        throw new Error('Cannot copy a folder into itself or its subdirectory.');
+      }
+    }
+
+    const baseName = path.basename(realSrc);
+    const isDotFile = baseName.startsWith('.') && baseName.indexOf('.', 1) === -1;
+    const ext = stat.isDirectory() || isDotFile ? '' : path.extname(baseName);
+    const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+
+    let candidate = path.join(realDestDir, baseName);
+    let idx = 1;
+    while (fs.existsSync(candidate)) {
+      const suffix = idx === 1 ? ' copy' : ` copy ${idx}`;
+      candidate = path.join(realDestDir, `${stem}${suffix}${ext}`);
+      idx++;
+      if (idx > 999) throw new Error('Too many duplicate copies');
+    }
+
+    const safeDest = assertWithinAllowedRoots(candidate, allowed);
+    fs.cpSync(realSrc, safeDest, { recursive: true, errorOnExist: true });
+    return { absPath: safeDest };
+  }
+
+  /**
+   * Reveal a file or folder in the native OS file manager (Finder / Explorer / xdg-open).
+   * Strictly validated against allowed project roots and invoked via argv array (zero shell interpolation).
+   */
+  async revealInOs(absPath: string): Promise<{ ok: boolean; error?: string }> {
+    const realTarget = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const platform = process.platform;
+    if (platform === 'darwin') {
+      const res = await execSafeBinary('open', ['-R', realTarget], path.dirname(realTarget), 10_000);
+      return res.code === 0 ? { ok: true } : { ok: false, error: res.stderr.trim() || 'open -R failed' };
+    }
+    if (platform === 'win32') {
+      const res = await execSafeBinary('explorer.exe', [`/select,${realTarget}`], path.dirname(realTarget), 10_000);
+      return { ok: res.code === 0 || res.code === 1 };
+    }
+    const parent = fs.statSync(realTarget).isDirectory() ? realTarget : path.dirname(realTarget);
+    const res = await execSafeBinary('xdg-open', [parent], parent, 10_000);
+    return res.code === 0 ? { ok: true } : { ok: false, error: res.stderr.trim() || 'xdg-open failed' };
+  }
+
+  /**
+   * Replace a single match at (line, column) inside a file within allowed project roots.
+   */
+  replaceSingleInFile(params: {
+    absPath: string;
+    line: number;
+    column: number;
+    matchLength: number;
+    replacement: string;
+    preserveCase?: boolean;
+  }): { ok: boolean; updated: boolean; error?: string } {
+    const real = assertWithinAllowedRoots(params.absPath, this.getAllowedRoots());
+    const src = fs.readFileSync(real, 'utf8');
+    const lines = src.split('\n');
+    const idx = params.line - 1;
+    if (idx < 0 || idx >= lines.length) {
+      return { ok: false, updated: false, error: 'Target line out of range' };
+    }
+    const lineText = lines[idx];
+    const start = Math.max(0, params.column - 1);
+    const end = Math.min(lineText.length, start + Math.max(0, params.matchLength));
+    const matched = lineText.slice(start, end);
+    const rep = params.preserveCase ? applyPreserveCase(matched, params.replacement) : params.replacement;
+    lines[idx] = lineText.slice(0, start) + rep + lineText.slice(end);
+    const next = lines.join('\n');
+    if (next === src) return { ok: true, updated: false };
+    fs.writeFileSync(real, next, 'utf8');
+    this.state.clearDraft(real);
+    return { ok: true, updated: true };
+  }
 }

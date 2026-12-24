@@ -33,13 +33,14 @@ interface Props {
   absPath: string;
   mode: 'working' | 'staged' | 'branch';
   compareRef?: string;
+  commitHash?: string;
   reloadNonce?: number;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
   onDirtyChange: (dirty: boolean) => void;
   onMutated: () => void;
-  onOpenSource: () => void;
+  onOpenSource: (line?: number) => void;
   onCloseSelf?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
@@ -55,35 +56,45 @@ interface RulerMark {
   delCount: number;
 }
 
+function lineRangeToPct(view: EditorView, startLine: number, endLine: number): { topPct: number; heightPct: number } {
+  const doc = view.state.doc;
+  const totalH = Math.max(1, view.contentHeight);
+  const sLine = Math.max(1, Math.min(doc.lines, startLine));
+  const eLine = Math.max(sLine, Math.min(doc.lines, endLine));
+  const topBlock = view.lineBlockAt(doc.line(sLine).from);
+  const botBlock = view.lineBlockAt(doc.line(eLine).from);
+  const topPx = Math.max(0, topBlock.top);
+  const bottomPx = Math.max(topPx + Math.max(1, botBlock.height), botBlock.bottom);
+  const topPct = Math.max(0, Math.min(99.5, (topPx / totalH) * 100));
+  const heightPct = Math.max(0.2, Math.min(100 - topPct, ((bottomPx - topPx) / totalH) * 100));
+  return { topPct, heightPct };
+}
+
 function computeMarksFromMergeView(mv: MergeView): RulerMark[] {
   const docA = mv.a.state.doc;
   const docB = mv.b.state.doc;
-  const totalLines = Math.max(1, docB.lines);
   return mv.chunks.map((c, idx) => {
     const startA = docA.lineAt(Math.min(c.fromA, docA.length)).number;
-    const endA = c.toA > c.fromA ? docA.lineAt(Math.min(Math.max(c.fromA, c.toA - 1), docA.length)).number : startA - 1;
+    const endA =
+      c.toA > c.fromA
+        ? docA.lineAt(Math.min(Math.max(c.fromA, c.toA - 1), docA.length)).number
+        : startA - 1;
     const delCount = Math.max(0, endA - startA + 1);
     const startB = docB.lineAt(Math.min(c.fromB, docB.length)).number;
-    const endB = c.toB > c.fromB ? docB.lineAt(Math.min(Math.max(c.fromB, c.toB - 1), docB.length)).number : startB - 1;
+    const endB =
+      c.toB > c.fromB
+        ? docB.lineAt(Math.min(Math.max(c.fromB, c.toB - 1), docB.length)).number
+        : startB - 1;
     const addCount = Math.max(0, endB - startB + 1);
     const kind: RulerMark['kind'] = addCount > 0 && delCount > 0 ? 'mod' : addCount > 0 ? 'add' : 'del';
-    const topPct = ((Math.max(1, startB) - 1) / totalLines) * 100;
-    const spanLines = Math.max(1, addCount || 1);
-    const heightPct = Math.max(0.9, (spanLines / totalLines) * 100);
-    return {
-      id: idx,
-      kind,
-      topPct: Math.min(99, topPct),
-      heightPct: Math.min(100 - Math.min(99, topPct), heightPct),
-      targetLine: Math.max(1, startB),
-      addCount,
-      delCount,
-    };
+    const targetLine = Math.max(1, Math.min(docB.lines, startB));
+    const endLineB = Math.max(targetLine, Math.min(docB.lines, endB >= startB ? endB : startB));
+    const { topPct, heightPct } = lineRangeToPct(mv.b, targetLine, endLineB);
+    return { id: idx, kind, topPct, heightPct, targetLine, addCount, delCount };
   });
 }
 
-function computeMarksFromHunks(diff: DiffResult, totalLines: number): RulerMark[] {
-  const safeTotal = Math.max(1, totalLines);
+function computeMarksFromHunks(diff: DiffResult, view: EditorView): RulerMark[] {
   return diff.hunks.map((h, idx) => {
     let addCount = 0;
     let delCount = 0;
@@ -93,18 +104,9 @@ function computeMarksFromHunks(diff: DiffResult, totalLines: number): RulerMark[
     }
     const kind: RulerMark['kind'] = addCount > 0 && delCount > 0 ? 'mod' : addCount > 0 ? 'add' : 'del';
     const targetLine = Math.max(1, h.newStart || h.oldStart || 1);
-    const topPct = ((targetLine - 1) / safeTotal) * 100;
-    const spanLines = Math.max(1, h.newLines || addCount || 1);
-    const heightPct = Math.max(0.9, (spanLines / safeTotal) * 100);
-    return {
-      id: idx,
-      kind,
-      topPct: Math.min(99, topPct),
-      heightPct: Math.min(100 - Math.min(99, topPct), heightPct),
-      targetLine,
-      addCount,
-      delCount,
-    };
+    const endLine = targetLine + Math.max(0, (h.newLines || addCount || 1) - 1);
+    const { topPct, heightPct } = lineRangeToPct(view, targetLine, endLine);
+    return { id: idx, kind, topPct, heightPct, targetLine, addCount, delCount };
   });
 }
 
@@ -115,6 +117,7 @@ export function DiffEditor({
   absPath,
   mode,
   compareRef,
+  commitHash,
   reloadNonce = 0,
   isDark,
   settings,
@@ -137,10 +140,11 @@ export function DiffEditor({
   const draftTimerRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
-  const lastTargetKeyRef = useRef(`${repoPath}:${relPath}:${mode}:${compareRef || ''}`);
+  const lastTargetKeyRef = useRef(`${repoPath}:${relPath}:${mode}:${compareRef || ''}:${commitHash || ''}`);
   const lastReloadNonceRef = useRef(reloadNonce);
   const scrolledKeyRef = useRef('');
   const rulerDragCleanupRef = useRef<(() => void) | null>(null);
+  const measureRafRef = useRef<number>(0);
 
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [loading, setLoading] = useState(true);
@@ -151,11 +155,17 @@ export function DiffEditor({
   const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [largeBannerDismissed, setLargeBannerDismissed] = useState(false);
   const [rulerMarks, setRulerMarks] = useState<RulerMark[]>([]);
+  const rulerMarksRef = useRef<RulerMark[]>([]);
+  rulerMarksRef.current = rulerMarks;
+  const [activeChunkIdx, setActiveChunkIdx] = useState<number>(0);
+  const activeChunkIdxRef = useRef<number>(0);
+  activeChunkIdxRef.current = activeChunkIdx;
   const [cursorPct, setCursorPct] = useState<number>(0);
   const [viewport, setViewport] = useState<{ top: number; height: number }>({ top: 0, height: 100 });
   const liveEditedDocRef = useRef<string | null>(null);
   const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
   const handleQuoteRightRef = useRef<() => Promise<void>>(async () => {});
+  const jumpChunkRef = useRef<(delta: 1 | -1) => void>(() => {});
 
   const fileName = relPath.split('/').pop() || relPath;
 
@@ -179,22 +189,100 @@ export function DiffEditor({
       setViewport({ top: 0, height: 100 });
       return;
     }
-    const height = Math.max(6, (vis / total) * 100);
-    const maxTop = 100 - height;
-    const ratio = sc.scrollTop / Math.max(1, total - vis);
-    setViewport({ top: Math.max(0, Math.min(maxTop, ratio * maxTop)), height });
+    // Undistorted proportional mapping (CSS min-height: 12px guards visibility)
+    const top = Math.max(0, Math.min(100, (sc.scrollTop / total) * 100));
+    const height = Math.max(0, Math.min(100 - top, (vis / total) * 100));
+    setViewport({ top, height });
   };
 
-  const scrollToLineBuffered = (lineNum: number, bufferRatio = 0.22) => {
+  const recomputeRuler = (curDiff?: DiffResult | null) => {
+    const view = getRightView();
+    if (!view) return;
+    if (mergeRef.current) {
+      setRulerMarks(computeMarksFromMergeView(mergeRef.current));
+    } else if (curDiff || diff) {
+      setRulerMarks(computeMarksFromHunks((curDiff || diff)!, view));
+    }
+    const doc = view.state.doc;
+    const head = view.state.selection.main.head;
+    const block = view.lineBlockAt(head);
+    const totalH = Math.max(1, view.contentHeight);
+    setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
+    syncViewportFromScroll();
+  };
+
+  const scheduleRecomputeRuler = (curDiff?: DiffResult | null) => {
+    if (measureRafRef.current) return;
+    measureRafRef.current = requestAnimationFrame(() => {
+      measureRafRef.current = 0;
+      recomputeRuler(curDiff);
+    });
+  };
+
+  const scrollToLineBuffered = (lineNum: number, bufferRatio = 0.25) => {
     const view = getRightView();
     const sc = getScrollContainer();
     if (!view || !sc) return;
     const safeLine = Math.max(1, Math.min(view.state.doc.lines, lineNum));
     const lineObj = view.state.doc.line(safeLine);
-    const block = view.lineBlockAt(lineObj.from);
-    const targetTop = Math.max(0, block.top - sc.clientHeight * bufferRatio);
-    sc.scrollTop = targetTop;
-    syncViewportFromScroll();
+
+    // Step 1: initial jump so CodeMirror mounts and measures target viewport
+    const block1 = view.lineBlockAt(lineObj.from);
+    sc.scrollTop = Math.max(0, block1.top - sc.clientHeight * bufferRatio);
+
+    // Step 2: calibrated second pass after CM6 finishes wrapping/layout measurement
+    view.requestMeasure({
+      read: () => {
+        const freshLine = view.state.doc.line(Math.max(1, Math.min(view.state.doc.lines, safeLine)));
+        return {
+          top: view.lineBlockAt(freshLine.from).top,
+          clientH: sc.clientHeight,
+        };
+      },
+      write: ({ top, clientH }) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const v2 = getRightView();
+            const sc2 = getScrollContainer();
+            if (!v2 || !sc2) return;
+            const ln2 = v2.state.doc.line(Math.max(1, Math.min(v2.state.doc.lines, safeLine)));
+            const realTop = v2.lineBlockAt(ln2.from).top;
+            const target = Math.max(0, realTop - (clientH || sc2.clientHeight) * bufferRatio);
+            if (Math.abs(target - top) > 1 || Math.abs(sc2.scrollTop - target) > 2) {
+              sc2.scrollTop = target;
+            }
+            scheduleRecomputeRuler();
+          });
+        });
+      },
+    });
+  };
+
+  const jumpToChunk = (delta: 1 | -1) => {
+    const marks = rulerMarksRef.current;
+    if (marks.length === 0) return;
+    const nextIdx = (activeChunkIdxRef.current + delta + marks.length) % marks.length;
+    setActiveChunkIdx(nextIdx);
+    scrollToLineBuffered(marks[nextIdx].targetLine, 0.25);
+  };
+  jumpChunkRef.current = jumpToChunk;
+
+  const getCurrentSourceLine = (): number | undefined => {
+    const view = getRightView();
+    const sc = getScrollContainer();
+    if (!view) return undefined;
+    const head = view.state.selection.main.head;
+    if (sc) {
+      const headBlock = view.lineBlockAt(head);
+      const visTop = sc.scrollTop;
+      const visBot = visTop + sc.clientHeight;
+      if (headBlock.top < visTop || headBlock.top > visBot) {
+        const probeY = Math.max(0, visTop + sc.clientHeight * 0.25);
+        const midBlock = view.lineBlockAtHeight(probeY);
+        return view.state.doc.lineAt(midBlock.from).number;
+      }
+    }
+    return view.state.doc.lineAt(head).number;
   };
 
   const flushPendingDraft = () => {
@@ -219,6 +307,32 @@ export function DiffEditor({
 
   const loadDiff = async (preserveDirtyOnReload = false, silent = false, forceLoad = false) => {
     const seq = ++loadSeqRef.current;
+
+    if (commitHash) {
+      if (!silent) setLoading(true);
+      setDiskConflict(null);
+      try {
+        const res = await bridge.callTool<{ diff: DiffResult }>('agy_git_commit_diff', {
+          repoPath,
+          commitHash,
+          relPath,
+        });
+        if (seq !== loadSeqRef.current) return;
+        setDiff(res.diff);
+        shaRef.current = res.diff.sha256;
+        origModifiedRef.current = res.diff.modifiedContent;
+        liveEditedDocRef.current = null;
+        setDirty(false);
+        dirtyRef.current = false;
+        onDirtyChange(false);
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        onToast(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        if (!silent && seq === loadSeqRef.current) setLoading(false);
+      }
+      return;
+    }
 
     if (preserveDirtyOnReload && dirtyRef.current && getRightView()) {
       try {
@@ -269,7 +383,7 @@ export function DiffEditor({
   };
 
   useEffect(() => {
-    const targetKey = `${repoPath}:${relPath}:${mode}:${compareRef || ''}`;
+    const targetKey = `${repoPath}:${relPath}:${mode}:${compareRef || ''}:${commitHash || ''}`;
     const isSameTargetReload =
       lastTargetKeyRef.current === targetKey && lastReloadNonceRef.current !== reloadNonce;
     lastTargetKeyRef.current = targetKey;
@@ -279,8 +393,12 @@ export function DiffEditor({
       flushPendingDraft();
       rulerDragCleanupRef.current?.();
       rulerDragCleanupRef.current = null;
+      if (measureRafRef.current) {
+        cancelAnimationFrame(measureRafRef.current);
+        measureRafRef.current = 0;
+      }
     };
-  }, [repoPath, relPath, mode, compareRef, settings.diffIgnoreWhitespace, reloadNonce]);
+  }, [repoPath, relPath, mode, compareRef, commitHash, settings.diffIgnoreWhitespace, reloadNonce]);
 
   const handleSave = async (force = false) => {
     const view = getRightView();
@@ -470,27 +588,33 @@ export function DiffEditor({
               return true;
             },
           },
+          {
+            key: 'Alt-F5',
+            run: () => {
+              jumpChunkRef.current(1);
+              return true;
+            },
+          },
+          {
+            key: 'Shift-Alt-F5',
+            run: () => {
+              jumpChunkRef.current(-1);
+              return true;
+            },
+          },
         ]),
       ),
-      keymap.of([
-        indentWithTab,
-        ...defaultKeymap,
-        ...historyKeymap,
-        ...searchKeymap,
-      ]),
+      keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
       EditorView.editable.of(diff.editable),
       EditorState.readOnly.of(!diff.editable),
       EditorView.updateListener.of((update) => {
-        if (update.selectionSet || update.docChanged) {
-          const doc = update.state.doc;
-          const curLine = doc.lineAt(update.state.selection.main.head).number;
-          setCursorPct(((curLine - 1) / Math.max(1, doc.lines)) * 100);
-        }
-        if (update.docChanged && mergeRef.current) {
-          setRulerMarks(computeMarksFromMergeView(mergeRef.current));
-        }
-        if (update.docChanged) {
-          requestAnimationFrame(() => syncViewportFromScroll());
+        if (update.geometryChanged || update.docChanged) {
+          scheduleRecomputeRuler(diff);
+        } else if (update.selectionSet) {
+          const head = update.state.selection.main.head;
+          const totalH = Math.max(1, update.view.contentHeight);
+          const block = update.view.lineBlockAt(head);
+          setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
         }
         if (!update.docChanged || !diff.editable) return;
         const text = update.state.doc.toString();
@@ -503,11 +627,13 @@ export function DiffEditor({
         if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
         draftTimerRef.current = window.setTimeout(() => {
           if (text !== origModifiedRef.current) {
-            void bridge.callTool('agy_draft_save', {
-              absPath,
-              content: text,
-              baseSha256: shaRef.current,
-            }).catch(() => {});
+            void bridge
+              .callTool('agy_draft_save', {
+                absPath,
+                content: text,
+                baseSha256: shaRef.current,
+              })
+              .catch(() => {});
           } else {
             void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
           }
@@ -516,7 +642,7 @@ export function DiffEditor({
     ];
 
     const collapseConfig = settings.diffCollapseUnchanged ? { margin: 3, minSize: 4 } : undefined;
-    const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${settings.diffLayout}`;
+    const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${commitHash || ''}:${settings.diffLayout}`;
 
     if (settings.diffLayout === 'split') {
       const mv = new MergeView({
@@ -542,21 +668,20 @@ export function DiffEditor({
       const sc = mv.dom;
       const onScroll = () => syncViewportFromScroll();
       sc.addEventListener('scroll', onScroll, { passive: true });
-      const ro = new ResizeObserver(() => syncViewportFromScroll());
+      const ro = new ResizeObserver(() => scheduleRecomputeRuler(diff));
       ro.observe(sc);
 
       let raf2 = 0;
       const raf = requestAnimationFrame(() => {
         raf2 = requestAnimationFrame(() => {
-          setRulerMarks(computeMarksFromMergeView(mv));
+          const marks = computeMarksFromMergeView(mv);
+          setRulerMarks(marks);
+          setActiveChunkIdx(0);
           if (scrolledKeyRef.current !== scrollKey) {
             scrolledKeyRef.current = scrollKey;
-            const firstChunk = mv.chunks[0];
-            const firstLine = firstChunk
-              ? mv.b.state.doc.lineAt(Math.min(firstChunk.fromB, mv.b.state.doc.length)).number
-              : (diff.hunks[0]?.newStart || diff.hunks[0]?.oldStart || 0);
+            const firstLine = marks[0]?.targetLine || diff.hunks[0]?.newStart || diff.hunks[0]?.oldStart || 0;
             if (firstLine > 1) {
-              scrollToLineBuffered(firstLine, 0.22);
+              scrollToLineBuffered(firstLine, 0.25);
             } else {
               syncViewportFromScroll();
             }
@@ -599,26 +724,32 @@ export function DiffEditor({
       const sc = view.scrollDOM;
       const onScroll = () => syncViewportFromScroll();
       sc.addEventListener('scroll', onScroll, { passive: true });
-      const ro = new ResizeObserver(() => syncViewportFromScroll());
+      const ro = new ResizeObserver(() => scheduleRecomputeRuler(diff));
       ro.observe(sc);
 
+      let raf2 = 0;
       const raf = requestAnimationFrame(() => {
-        setRulerMarks(computeMarksFromHunks(diff, view.state.doc.lines));
-        if (scrolledKeyRef.current !== scrollKey) {
-          scrolledKeyRef.current = scrollKey;
-          const firstLine = diff.hunks[0]?.newStart || diff.hunks[0]?.oldStart || 0;
-          if (firstLine > 1) {
-            scrollToLineBuffered(firstLine, 0.22);
+        raf2 = requestAnimationFrame(() => {
+          const marks = computeMarksFromHunks(diff, view);
+          setRulerMarks(marks);
+          setActiveChunkIdx(0);
+          if (scrolledKeyRef.current !== scrollKey) {
+            scrolledKeyRef.current = scrollKey;
+            const firstLine = marks[0]?.targetLine || diff.hunks[0]?.newStart || diff.hunks[0]?.oldStart || 0;
+            if (firstLine > 1) {
+              scrollToLineBuffered(firstLine, 0.25);
+            } else {
+              syncViewportFromScroll();
+            }
           } else {
             syncViewportFromScroll();
           }
-        } else {
-          syncViewportFromScroll();
-        }
+        });
       });
 
       return () => {
         cancelAnimationFrame(raf);
+        if (raf2) cancelAnimationFrame(raf2);
         sc.removeEventListener('scroll', onScroll);
         ro.disconnect();
         if (dirtyRef.current) {
@@ -634,6 +765,7 @@ export function DiffEditor({
     diff?.sha256,
     diff?.baseRef,
     diff?.mode,
+    commitHash,
     isDark,
     locale,
     settings.diffLayout,
@@ -697,11 +829,22 @@ export function DiffEditor({
       <div class="editor-toolbar">
         <div class="breadcrumb" data-tip={absPath}>
           <span>{relPath}</span>
-          <span class="kbd">{diff.baseRef} ↔ {diff.editable ? '工作区' : diff.mode}</span>
+          <span class="kbd">
+            {commitHash
+              ? `${commitHash.slice(0, 7)}~1 ↔ ${commitHash.slice(0, 7)}`
+              : `${diff.baseRef} ↔ ${diff.editable ? '工作区' : diff.mode}`}
+          </span>
           {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
         </div>
 
         <div class="editor-toolbar-actions">
+          {rulerMarks.length > 0 && (
+            <span class="diff-nav-pill" data-tip="变更导航 (Alt+F5 / Shift+Alt+F5)">
+              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => jumpToChunk(-1)} data-tip="上一处修改 (Shift+Alt+F5)">↑</button>
+              <span class="diff-nav-count">{Math.min(activeChunkIdx + 1, rulerMarks.length)}/{rulerMarks.length}</span>
+              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => jumpToChunk(1)} data-tip="下一处修改 (Alt+F5)">↓</button>
+            </span>
+          )}
           {diff.editable && dirty && (
             <button
               class="btn-primary editor-save-pill"
@@ -852,7 +995,7 @@ export function DiffEditor({
       )}
 
       {/* Hunk-Level Stage / Unstage / Revert Bar */}
-      {!diff.conflicted && diff.hunks.length > 0 && (mode === 'working' || mode === 'staged') && (
+      {!commitHash && !diff.conflicted && diff.hunks.length > 0 && (mode === 'working' || mode === 'staged') && (
         <div class="hunk-bar">
           <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
             Hunks ({diff.hunks.length}):
@@ -928,7 +1071,7 @@ export function DiffEditor({
               <button class="btn-primary" onClick={() => void loadDiff(false, false, true)}>
                 仍然加载
               </button>
-              <button class="btn-secondary" onClick={onOpenSource}>
+              <button class="btn-secondary" onClick={() => onOpenSource(getCurrentSourceLine())}>
                 打开源文件
               </button>
             </div>
@@ -946,7 +1089,7 @@ export function DiffEditor({
               class="diff-ruler-viewport"
               style={{ top: `${viewport.top}%`, height: `${viewport.height}%` }}
             />
-            {rulerMarks.map((m) => (
+            {rulerMarks.map((m, idx) => (
               <div
                 key={m.id}
                 class={`diff-ruler-mark ${m.kind}`}
@@ -954,7 +1097,8 @@ export function DiffEditor({
                 data-tip={`L${m.targetLine} · +${m.addCount} / -${m.delCount}`}
                 onMouseDown={(e) => {
                   e.stopPropagation();
-                  scrollToLineBuffered(m.targetLine, 0.22);
+                  setActiveChunkIdx(idx);
+                  scrollToLineBuffered(m.targetLine, 0.25);
                 }}
               />
             ))}
@@ -1015,7 +1159,7 @@ export function DiffEditor({
               class="context-menu-item"
               onClick={() => {
                 setMoreMenuPos(null);
-                onOpenSource();
+                onOpenSource(getCurrentSourceLine());
               }}
             >
               <span>打开源文件</span>

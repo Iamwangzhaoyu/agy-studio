@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { Locale, SearchMatch, SearchResult } from '@shared/types';
+import type { GlobalSearchMatchContext, Locale, SearchMatch, SearchResult } from '@shared/types';
 import { bridge } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
@@ -21,10 +21,29 @@ interface Props {
   openFilePaths: string[];
   folderScopePreset?: { includePath: string; nonce: number } | null;
   queryPreset?: { query: string; nonce: number } | null;
-  onOpenMatch: (absPath: string, line: number, repoPath?: string, repoColor?: string) => void;
+  onOpenMatch: (ctx: GlobalSearchMatchContext) => void;
+  onClearHighlight?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onReplaced: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+}
+
+function applyPreserveCaseLocal(matched: string, replacement: string): string {
+  if (!matched || !replacement) return replacement;
+  if (matched === matched.toUpperCase() && matched !== matched.toLowerCase()) {
+    return replacement.toUpperCase();
+  }
+  if (matched === matched.toLowerCase() && matched !== matched.toUpperCase()) {
+    return replacement.toLowerCase();
+  }
+  if (matched[0] === matched[0].toUpperCase() && matched.slice(1) === matched.slice(1).toLowerCase()) {
+    return replacement[0].toUpperCase() + replacement.slice(1);
+  }
+  return replacement;
+}
+
+function matchKey(m: SearchMatch): string {
+  return `${m.absPath}:${m.line}:${m.column}`;
 }
 
 export function SearchPanel({
@@ -34,6 +53,7 @@ export function SearchPanel({
   folderScopePreset,
   queryPreset,
   onOpenMatch,
+  onClearHighlight,
   onRequestConfirm,
   onReplaced,
   onToast,
@@ -59,6 +79,8 @@ export function SearchPanel({
   const [result, setResult] = useState<SearchResult | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [dismissedFiles, setDismissedFiles] = useState<Record<string, boolean>>({});
+  const [dismissedMatches, setDismissedMatches] = useState<Record<string, boolean>>({});
+  const [selectedKey, setSelectedKey] = useState<string>('');
   const searchSeqRef = useRef(0);
   const debounceTimerRef = useRef<number | null>(null);
   const lastProjectIdRef = useRef<string | null>(projectId);
@@ -72,7 +94,10 @@ export function SearchPanel({
       setResult(null);
       setCollapsedFiles({});
       setDismissedFiles({});
+      setDismissedMatches({});
+      setSelectedKey('');
       setIncludePattern('');
+      onClearHighlight?.();
     }
   }, [projectId]);
 
@@ -96,10 +121,10 @@ export function SearchPanel({
     setQuery(queryPreset.query);
     window.setTimeout(() => {
       queryRef.current?.focus();
+      void runSearch({ queryOverride: queryPreset.query });
     }, 30);
   }, [queryPreset?.nonce]);
 
-  // Automatic 280ms debounced search as the user types (matches Cursor / VS Code instant search!)
   useEffect(() => {
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current);
@@ -109,6 +134,7 @@ export function SearchPanel({
       searchSeqRef.current++;
       setResult(null);
       setLoading(false);
+      onClearHighlight?.();
       return;
     }
     debounceTimerRef.current = window.setTimeout(() => {
@@ -121,6 +147,22 @@ export function SearchPanel({
       }
     };
   }, [query, includePattern, excludePattern, projectId]);
+
+  const emitOpenMatch = (m: SearchMatch) => {
+    setSelectedKey(matchKey(m));
+    onOpenMatch({
+      absPath: m.absPath,
+      line: m.line,
+      column: m.column,
+      matchLength: Math.max(1, m.matchLength || m.matchText.length),
+      query,
+      caseSensitive,
+      wholeWord,
+      regex,
+      repoPath: m.repoPath,
+      repoColor: m.repoColor,
+    });
+  };
 
   const runSearch = async (overrides?: {
     queryOverride?: string;
@@ -147,6 +189,7 @@ export function SearchPanel({
     const seq = ++searchSeqRef.current;
     setLoading(true);
     setDismissedFiles({});
+    setDismissedMatches({});
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
@@ -163,11 +206,33 @@ export function SearchPanel({
       if (seq !== searchSeqRef.current) return;
       setResult(res.result);
       setCollapsedFiles({});
+      if (res.result.matches.length > 0) {
+        setSelectedKey(matchKey(res.result.matches[0]));
+      }
     } catch (err) {
       if (seq !== searchSeqRef.current) return;
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       if (seq === searchSeqRef.current) setLoading(false);
+    }
+  };
+
+  const handleReplaceSingle = async (m: SearchMatch) => {
+    try {
+      const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_fs_replace_one', {
+        absPath: m.absPath,
+        line: m.line,
+        column: m.column,
+        matchLength: Math.max(0, m.matchLength || m.matchText.length),
+        replacement: replaceText,
+        preserveCase,
+      });
+      if (!res.ok) throw new Error(res.error || '替换失败');
+      setDismissedMatches((prev) => ({ ...prev, [matchKey(m)]: true }));
+      onReplaced();
+      onToast('已替换 1 处匹配', 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
     }
   };
 
@@ -195,9 +260,7 @@ export function SearchPanel({
             preserveCase,
           });
           const skippedCount = typeof res.skippedFiles === 'number' ? res.skippedFiles : 0;
-          const skippedHint = skippedCount > 0
-            ? `（跳过 ${skippedCount} 个受限/过大文件）`
-            : '';
+          const skippedHint = skippedCount > 0 ? `（跳过 ${skippedCount} 个受限/过大文件）` : '';
           onToast(`已替换 ${res.totalReplacements} 处（${res.updatedFiles} 个文件）${skippedHint}`, 'success');
           onReplaced();
           await runSearch();
@@ -211,11 +274,14 @@ export function SearchPanel({
   };
 
   const grouped = new Map<string, SearchMatch[]>();
+  const flatVisible: SearchMatch[] = [];
   if (result) {
     for (const m of result.matches) {
       if (dismissedFiles[m.absPath]) continue;
+      if (dismissedMatches[matchKey(m)]) continue;
       if (!grouped.has(m.absPath)) grouped.set(m.absPath, []);
       grouped.get(m.absPath)!.push(m);
+      if (!collapsedFiles[m.absPath]) flatVisible.push(m);
     }
   }
 
@@ -229,6 +295,27 @@ export function SearchPanel({
     setCollapsedFiles(next);
   };
 
+  const handleListKeyDown = (e: KeyboardEvent) => {
+    if (flatVisible.length === 0) return;
+    if (e.key === 'Escape') {
+      onClearHighlight?.();
+      return;
+    }
+    const curIdx = flatVisible.findIndex((m) => matchKey(m) === selectedKey);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = flatVisible[(curIdx + 1) % flatVisible.length];
+      emitOpenMatch(next);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = flatVisible[(curIdx - 1 + flatVisible.length) % flatVisible.length];
+      emitOpenMatch(prev);
+    } else if (e.key === 'Enter' && curIdx >= 0) {
+      e.preventDefault();
+      emitOpenMatch(flatVisible[curIdx]);
+    }
+  };
+
   const renderHighlightedLine = (m: SearchMatch): JSX.Element => {
     const raw = m.lineText;
     const trimOffset = raw.length - raw.trimStart().length;
@@ -238,7 +325,6 @@ export function SearchPanel({
     const len = Math.max(1, m.matchLength || firstLineNeedle.length);
     let adjStart = Math.max(0, start - trimOffset);
     let adjEnd = Math.min(trimmed.length, adjStart + len);
-    // If lineText was centered around a deep column (e.g. minified JS with leading '…'), locate match directly
     if (
       firstLineNeedle &&
       trimmed.slice(adjStart, adjEnd).toLowerCase() !== firstLineNeedle.toLowerCase()
@@ -249,10 +335,20 @@ export function SearchPanel({
         adjEnd = Math.min(trimmed.length, idx + firstLineNeedle.length);
       }
     }
+    const hitSlice = trimmed.slice(adjStart, adjEnd);
+    const showDiff = showReplace && replaceText.length > 0;
+    const previewRepl = preserveCase ? applyPreserveCaseLocal(hitSlice, replaceText) : replaceText;
     return (
       <span class="tree-row-label">
         {trimmed.slice(0, adjStart)}
-        <span class="search-hit">{trimmed.slice(adjStart, adjEnd)}</span>
+        {showDiff ? (
+          <>
+            <span class="search-del-old">{hitSlice}</span>
+            <span class="search-add-new">{previewRepl}</span>
+          </>
+        ) : (
+          <span class="search-hit">{hitSlice}</span>
+        )}
         {trimmed.slice(adjEnd)}
       </span>
     );
@@ -279,6 +375,9 @@ export function SearchPanel({
               setQuery('');
               setResult(null);
               setDismissedFiles({});
+              setDismissedMatches({});
+              setSelectedKey('');
+              onClearHighlight?.();
             }}
           >
             <XIcon size={12} />
@@ -317,6 +416,8 @@ export function SearchPanel({
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     void runSearch();
+                  } else if (e.key === 'Escape') {
+                    onClearHighlight?.();
                   }
                 }}
                 placeholder={t(locale, 'searchPlaceholder')}
@@ -483,7 +584,7 @@ export function SearchPanel({
         )}
       </div>
 
-      <div class="sidebar-scroll">
+      <div class="sidebar-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
         {result && allFileKeys.length === 0 && (
           <div class="empty-editor" style={{ padding: '20px' }}>
             {t(locale, 'noMatches')}
@@ -532,19 +633,41 @@ export function SearchPanel({
               </div>
 
               {!isCollapsed &&
-                matches.map((m, idx) => (
-                  <div
-                    key={`${m.line}:${m.column}:${idx}`}
-                    class="tree-row"
-                    style={{ paddingLeft: '24px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
-                    onClick={() => onOpenMatch(absPath, m.line, m.repoPath, m.repoColor)}
-                  >
-                    <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
-                      {m.line}:
-                    </span>
-                    {renderHighlightedLine(m)}
-                  </div>
-                ))}
+                matches.map((m, idx) => {
+                  const mk = matchKey(m);
+                  const isSel = selectedKey === mk;
+                  return (
+                    <div
+                      key={`${m.line}:${m.column}:${idx}`}
+                      class={`tree-row search-match-row ${isSel ? 'selected' : ''}`}
+                      style={{ paddingLeft: '24px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
+                      onClick={() => emitOpenMatch(m)}
+                    >
+                      <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
+                        {m.line}:
+                      </span>
+                      {renderHighlightedLine(m)}
+                      <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                        {showReplace && (
+                          <button
+                            class="tab-icon-btn"
+                            data-tip="替换此匹配项"
+                            onClick={() => void handleReplaceSingle(m)}
+                          >
+                            <ReplaceIcon size={11} />
+                          </button>
+                        )}
+                        <button
+                          class="tab-icon-btn"
+                          data-tip="排除此匹配项"
+                          onClick={() => setDismissedMatches((prev) => ({ ...prev, [mk]: true }))}
+                        >
+                          <XIcon size={10} />
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })}
             </div>
           );
         })}

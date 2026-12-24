@@ -1173,6 +1173,78 @@ export function buildGitGutter(): Extension {
   ];
 }
 
+export interface GlobalSearchHighlightSpec {
+  query: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regex: boolean;
+  activeLine: number;
+  activeColumn: number;
+  activeLength: number;
+}
+
+export const setGlobalSearchEffect = StateEffect.define<GlobalSearchHighlightSpec | null>();
+
+const globalSearchMark = Decoration.mark({ class: 'cm-global-search-match' });
+const globalSearchCurrentMark = Decoration.mark({ class: 'cm-global-search-current' });
+
+export function compileGlobalSearchRegex(spec: {
+  query: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regex: boolean;
+}): RegExp | null {
+  if (!spec.query) return null;
+  try {
+    let src = spec.regex ? spec.query : spec.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (spec.wholeWord) src = `(?<![\\p{L}\\p{N}_$])(?:${src})(?![\\p{L}\\p{N}_$])`;
+    return new RegExp(src, spec.caseSensitive ? 'gu' : 'giu');
+  } catch {
+    return null;
+  }
+}
+
+export function buildGlobalSearchHighlight(): Extension {
+  return StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(decos, tr) {
+      if (tr.docChanged) decos = decos.map(tr.changes);
+      for (const e of tr.effects) {
+        if (e.is(setGlobalSearchEffect)) {
+          const spec = e.value;
+          if (!spec || !spec.query) return Decoration.none;
+          const re = compileGlobalSearchRegex(spec);
+          if (!re) return Decoration.none;
+          const doc = tr.state.doc;
+          const text = doc.toString();
+          const activeLineObj =
+            spec.activeLine >= 1 && spec.activeLine <= doc.lines ? doc.line(spec.activeLine) : null;
+          const activeFrom = activeLineObj ? activeLineObj.from + Math.max(0, spec.activeColumn - 1) : -1;
+          const activeTo = activeFrom >= 0 ? activeFrom + Math.max(1, spec.activeLength) : -1;
+
+          const builder = new RangeSetBuilder<Decoration>();
+          let m: RegExpExecArray | null;
+          let count = 0;
+          while ((m = re.exec(text)) !== null && count < 1500) {
+            const from = m.index;
+            const to = m.index + m[0].length;
+            if (to <= from) {
+              re.lastIndex = from + 1;
+              continue;
+            }
+            const isCurrent = activeFrom >= 0 && Math.abs(from - activeFrom) <= 1 && Math.abs(to - activeTo) <= 2;
+            builder.add(from, to, isCurrent ? globalSearchCurrentMark : globalSearchMark);
+            count++;
+          }
+          return builder.finish();
+        }
+      }
+      return decos;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+}
+
 export function buildCursorExtras(params: {
   settings: EditorFeatureSettings;
   language: string;
