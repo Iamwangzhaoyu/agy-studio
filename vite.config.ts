@@ -36,6 +36,7 @@ export default defineConfig({
   },
   esbuild: {
     drop: ['debugger'],
+    legalComments: 'none',
   },
   build: {
     outDir: path.resolve(__dirname, 'dist'),

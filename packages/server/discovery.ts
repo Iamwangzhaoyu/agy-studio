@@ -493,3 +493,124 @@ export async function getDefaultCompareBranch(repoPath: string): Promise<string>
   }
   return 'HEAD';
 }
+
+const PROJECT_MARKERS = [
+  'package.json',
+  'pnpm-workspace.yaml',
+  'lerna.json',
+  'turbo.json',
+  'pyproject.toml',
+  'Cargo.toml',
+  'go.mod',
+  'pom.xml',
+  'build.gradle',
+  'Makefile',
+  'README.md',
+];
+
+const WORKSPACE_MARKERS = ['pnpm-workspace.yaml', 'lerna.json', 'turbo.json'];
+
+function isForbiddenProjectRoot(dir: string): boolean {
+  const resolved = path.resolve(dir);
+  const home = process.env.HOME ? path.resolve(process.env.HOME) : '';
+  if (resolved === '/' || resolved === '/tmp' || resolved === '/private/tmp' || resolved === '/var') {
+    return true;
+  }
+  if (home && (resolved === home || resolved === path.join(home, 'Documents') || resolved === path.join(home, 'Desktop') || resolved === path.join(home, 'Downloads'))) {
+    return true;
+  }
+  if (home && resolved.startsWith(path.join(home, '.gemini'))) return true;
+  return false;
+}
+
+function normalizeExistingPath(raw: string): string {
+  const resolved = path.resolve(raw);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isInsideRoot(target: string, root: string): boolean {
+  const t = normalizeExistingPath(target);
+  const r = normalizeExistingPath(root);
+  return t === r || t.startsWith(r + path.sep);
+}
+
+/**
+ * 4-tier smart project root resolution for opening any file path from the host / AI:
+ * L1: Already inside an existing project tab root.
+ * L2: Inside one of host-provided workspacePaths.
+ * L3: Walk upward up to 5 levels looking for .git / monorepo workspace marker / project marker.
+ * L4: External temporary file (never mounts /, $HOME, /tmp, ~/Documents as project root).
+ */
+export function resolveSmartProjectRoot(params: {
+  absPath: string;
+  existingProjects: ProjectTabConfig[];
+  workspacePaths?: string[];
+}): {
+  rootPath: string | null;
+  projectId?: string;
+  tier: 'existing' | 'workspace' | 'detected' | 'external';
+  isExternalTemp: boolean;
+} {
+  const absTarget = normalizeExistingPath(params.absPath);
+  const targetDir = (() => {
+    try {
+      return fs.statSync(absTarget).isDirectory() ? absTarget : path.dirname(absTarget);
+    } catch {
+      return path.dirname(absTarget);
+    }
+  })();
+
+  // L1: existing project roots
+  for (const proj of params.existingProjects) {
+    for (const root of proj.roots) {
+      if (isInsideRoot(absTarget, root)) {
+        return { rootPath: normalizeExistingPath(root), projectId: proj.id, tier: 'existing', isExternalTemp: false };
+      }
+    }
+  }
+
+  // L2: host workspacePaths
+  if (params.workspacePaths?.length) {
+    for (const ws of params.workspacePaths) {
+      if (!ws || isForbiddenProjectRoot(ws)) continue;
+      if (isInsideRoot(absTarget, ws)) {
+        return { rootPath: normalizeExistingPath(ws), tier: 'workspace', isExternalTemp: false };
+      }
+    }
+  }
+
+  // L3: walk up to 5 levels for .git, workspace marker, or project marker
+  let cur = targetDir;
+  let gitRoot: string | null = null;
+  let workspaceRoot: string | null = null;
+  let markerRoot: string | null = null;
+
+  for (let level = 0; level <= 5; level++) {
+    if (isForbiddenProjectRoot(cur)) break;
+    if (!gitRoot && fs.existsSync(path.join(cur, '.git'))) {
+      gitRoot = cur;
+    }
+    if (!workspaceRoot && WORKSPACE_MARKERS.some((m) => fs.existsSync(path.join(cur, m)))) {
+      workspaceRoot = cur;
+    }
+    if (!markerRoot && PROJECT_MARKERS.some((m) => fs.existsSync(path.join(cur, m)))) {
+      markerRoot = cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  const picked = workspaceRoot || gitRoot || markerRoot;
+  if (picked && !isForbiddenProjectRoot(picked)) {
+    return { rootPath: picked, tier: 'detected', isExternalTemp: false };
+  }
+
+  // L4: external temp (do NOT mount forbidden roots)
+  return { rootPath: null, tier: 'external', isExternalTemp: true };
+}
+

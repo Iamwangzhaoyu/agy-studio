@@ -22,9 +22,25 @@ import {
   type Extension,
 } from '@codemirror/state';
 import {
+  copyLineDown,
+  copyLineUp,
+  deleteLine,
+  moveLineDown,
+  moveLineUp,
+  toggleComment,
+} from '@codemirror/commands';
+import { foldKeymap } from '@codemirror/language';
+import { selectNextOccurrence } from '@codemirror/search';
+import {
+  crosshairCursor,
   Decoration,
   type DecorationSet,
   EditorView,
+  gutter,
+  GutterMarker,
+  keymap,
+  rectangularSelection,
+  scrollPastEnd,
   ViewPlugin,
   WidgetType,
   type ViewUpdate,
@@ -33,6 +49,7 @@ import type {
   EditorDiagnostic,
   EditorFeatureSettings,
   GitBlameLineInfo,
+  GitGutterChange,
   Locale,
   NpmDepItem,
   PathCompletionItem,
@@ -1108,6 +1125,54 @@ function buildBracketPairColorization(): Extension {
   );
 }
 
+export const setGitGutterEffect = StateEffect.define<GitGutterChange[]>();
+
+class GitGutterMarker extends GutterMarker {
+  constructor(readonly kind: 'add' | 'mod' | 'del') {
+    super();
+  }
+  toDOM() {
+    const el = document.createElement('div');
+    el.className = `cm-git-bar cm-git-${this.kind}`;
+    return el;
+  }
+}
+
+const ADD_MARKER = new GitGutterMarker('add');
+const MOD_MARKER = new GitGutterMarker('mod');
+const DEL_MARKER = new GitGutterMarker('del');
+
+const gitGutterField = StateField.define<GitGutterChange[]>({
+  create: () => [],
+  update(val, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setGitGutterEffect)) return e.value;
+    }
+    return val;
+  },
+});
+
+export function buildGitGutter(): Extension {
+  return [
+    gitGutterField,
+    gutter({
+      class: 'cm-git-gutter',
+      lineMarker(view, line) {
+        const list = view.state.field(gitGutterField, false);
+        if (!list?.length) return null;
+        const ln = view.state.doc.lineAt(line.from).number;
+        for (const c of list) {
+          if (ln >= c.startLine && ln <= c.endLine) {
+            return c.kind === 'add' ? ADD_MARKER : c.kind === 'mod' ? MOD_MARKER : DEL_MARKER;
+          }
+        }
+        return null;
+      },
+      initialSpacer: () => ADD_MARKER,
+    }),
+  ];
+}
+
 export function buildCursorExtras(params: {
   settings: EditorFeatureSettings;
   language: string;
@@ -1116,7 +1181,21 @@ export function buildCursorExtras(params: {
   largeFileMode?: boolean;
 }): Extension[] {
   const { settings, language, absPath, repoRoot, largeFileMode } = params;
-  const exts: Extension[] = [];
+  const exts: Extension[] = [
+    scrollPastEnd(),
+    rectangularSelection(),
+    crosshairCursor(),
+    keymap.of([
+      { key: 'Mod-d', run: selectNextOccurrence, preventDefault: true },
+      { key: 'Mod-/', run: toggleComment },
+      { key: 'Alt-ArrowUp', run: moveLineUp },
+      { key: 'Alt-ArrowDown', run: moveLineDown },
+      { key: 'Shift-Alt-ArrowUp', run: copyLineUp },
+      { key: 'Shift-Alt-ArrowDown', run: copyLineDown },
+      { key: 'Mod-Shift-k', run: deleteLine },
+      ...foldKeymap,
+    ]),
+  ];
 
   if (!largeFileMode) {
     if (settings.indentRainbow || settings.indentGuides) {

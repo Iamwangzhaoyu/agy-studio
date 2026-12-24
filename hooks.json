@@ -1,0 +1,16 @@
+{
+  "agy-studio-activity": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|read_file|mcp_agy-fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"./scripts/post-tool-hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

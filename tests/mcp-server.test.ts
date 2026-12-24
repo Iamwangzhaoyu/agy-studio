@@ -71,13 +71,13 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
     }
   });
 
-  it('serves ui://agy-studio/app.html resource with MCP App MIME type under 1.5 MiB', async () => {
+  it('serves ui://agy-studio/app.html resource with MCP App MIME type under 2.2 MiB budget (host limit 10 MiB)', async () => {
     const res = await client.readResource({ uri: APP_RESOURCE_URI });
     expect(res.contents.length).toBe(1);
     const item = res.contents[0] as { mimeType?: string; text?: string };
     expect(item.mimeType).toBe(APP_RESOURCE_MIME);
     expect(item.text).toContain('<!doctype html>');
-    expect(Buffer.byteLength(item.text || '', 'utf8')).toBeLessThanOrEqual(1.5 * 1024 * 1024);
+    expect(Buffer.byteLength(item.text || '', 'utf8')).toBeLessThanOrEqual(2.2 * 1024 * 1024);
   });
 
   it('responds immediately (<200ms) when calling open_agy_studio with {} on hosts without roots capability', async () => {

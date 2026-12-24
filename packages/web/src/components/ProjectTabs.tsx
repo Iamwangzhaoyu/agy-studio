@@ -1,5 +1,6 @@
+import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { Locale, ProjectTabConfig } from '@shared/types';
+import type { AgentActivityItem, Locale, ProjectTabConfig } from '@shared/types';
 import { t } from '../i18n';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, TerminalIcon, XIcon } from './Icons';
@@ -18,6 +19,10 @@ interface Props {
   projects: ProjectTabConfig[];
   activeProjectId: string | null;
   badges: Record<string, ProjectBadgeInfo>;
+  aiItems?: AgentActivityItem[];
+  followAi?: boolean;
+  onToggleFollowAi?: () => void;
+  onOpenAiFile?: (absPath: string) => void;
   onToggleSidebar: () => void;
   onToggleTerminal: () => void;
   onToggleThemeReveal: (e: MouseEvent) => void;
@@ -38,6 +43,10 @@ export function ProjectTabs({
   projects,
   activeProjectId,
   badges,
+  aiItems = [],
+  followAi = false,
+  onToggleFollowAi,
+  onOpenAiFile,
   onToggleSidebar,
   onToggleTerminal,
   onToggleThemeReveal,
@@ -46,9 +55,24 @@ export function ProjectTabs({
   onAttachProject,
   onOpenAddModal,
   onOpenQuickOpen,
-  onToggleLocale,
   onOpenSettings,
 }: Props): JSX.Element {
+  const [aiOpen, setAiOpen] = useState(false);
+
+  useEffect(() => {
+    if (!aiOpen) return;
+    const close = () => setAiOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAiOpen(false);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [aiOpen]);
+
   return (
     <header class="project-bar">
       <button
@@ -57,6 +81,14 @@ export function ProjectTabs({
         onClick={onToggleSidebar}
       >
         <SidebarToggleIcon size={14} />
+      </button>
+
+      <button
+        class="icon-btn add-project-fixed"
+        data-tip={t(locale, 'addProjectTip')}
+        onClick={onOpenAddModal}
+      >
+        <PlusIcon size={13} />
       </button>
 
       <div class="project-tabs-scroll">
@@ -114,18 +146,55 @@ export function ProjectTabs({
             </div>
           );
         })}
-
-        <button class="add-project-btn" data-tip={t(locale, 'addProjectTip')} onClick={onOpenAddModal}>
-          <PlusIcon size={12} />
-          <span>{t(locale, 'addProject')}</span>
-        </button>
       </div>
 
-      <div class="project-bar-actions">
+      <div class="project-bar-actions" style={{ position: 'relative' }}>
+        <button
+          class={`ai-pill-btn ${followAi ? 'active' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setAiOpen((v) => !v);
+          }}
+          data-tip={locale === 'zh-CN' ? 'AI 改动动态与跟随' : 'AI Activity'}
+        >
+          <span>✨ AI{aiItems.length > 0 ? ` ${aiItems.length}` : ''}</span>
+        </button>
+        {aiOpen && (
+          <div
+            class="context-menu"
+            style={{ position: 'absolute', right: '40px', top: '30px', minWidth: '240px', zIndex: 999 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <label class="context-menu-item" style={{ justifyContent: 'space-between' }}>
+              <span>跟随 AI 自动弹 Diff</span>
+              <input type="checkbox" checked={followAi} onChange={() => onToggleFollowAi?.()} />
+            </label>
+            <div class="context-menu-sep" />
+            {aiItems.length === 0 ? (
+              <div style={{ padding: '6px 10px', fontSize: '11px', color: 'var(--text-muted)' }}>暂无近期 AI 文件改动</div>
+            ) : (
+              aiItems.slice(0, 10).map((it) => (
+                <button
+                  key={`${it.absPath}:${it.ts}`}
+                  class="context-menu-item"
+                  data-tip={it.absPath}
+                  onClick={() => {
+                    onOpenAiFile?.(it.absPath);
+                    setAiOpen(false);
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {it.action === 'read' ? '👁' : '✎'} {it.absPath.split('/').pop()}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
         <button
           class={`icon-btn ${terminalOpen ? 'active' : ''}`}
           onClick={onToggleTerminal}
-          data-tip={locale === 'zh-CN' ? '打开 / 收起底部终端面板 (⌘J)' : 'Toggle Bottom Terminal (⌘J)'}
+          data-tip={locale === 'zh-CN' ? '打开 / 收起底部终端面板 (⌘` / ⌘J)' : 'Toggle Terminal (⌘`)'}
         >
           <TerminalIcon size={14} />
         </button>
@@ -135,7 +204,7 @@ export function ProjectTabs({
         <button
           class="icon-btn"
           onClick={onToggleThemeReveal}
-          data-tip={isDark ? '切换为浅色主题（径向过渡）' : '切换为深色主题（径向过渡）'}
+          data-tip={isDark ? '切换为浅色主题' : '切换为深色主题'}
         >
           {isDark ? <SunIcon size={14} /> : <MoonIcon size={14} />}
         </button>

@@ -10,6 +10,7 @@ const targetDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-s
 fs.mkdirSync(path.join(targetDir, 'dist'), { recursive: true });
 fs.mkdirSync(path.join(targetDir, 'assets'), { recursive: true });
 fs.mkdirSync(path.join(targetDir, 'rules'), { recursive: true });
+fs.mkdirSync(path.join(targetDir, 'scripts'), { recursive: true });
 fs.mkdirSync(path.join(targetDir, 'skills', 'studio'), { recursive: true });
 
 const filesToCopy = [
@@ -19,6 +20,8 @@ const filesToCopy = [
   'README.md',
   'assets/logo.svg',
   'rules/AGENTS.md',
+  'hooks.json',
+  'scripts/post-tool-hook.mjs',
   'skills/studio/SKILL.md',
   'dist/server.mjs',
   'dist/app.html',

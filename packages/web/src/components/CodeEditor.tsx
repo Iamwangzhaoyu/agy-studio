@@ -26,6 +26,7 @@ import {
   buildCursorExtras,
   buildErrorLensExtension,
   buildGitBlameExtension,
+  buildGitGutter,
   buildInternalDragGuard,
   getLanguageExtension,
   getSearchPhrases,
@@ -33,6 +34,7 @@ import {
   removeAllTurboLogs,
   setBlameMapEffect,
   setDiagnosticsEffect,
+  setGitGutterEffect,
 } from '../extensions/cursorExtras';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
@@ -54,6 +56,10 @@ interface Props {
   onSaved: () => void;
   onOpenDiff?: () => void;
   onCloseSelf?: () => void;
+  onNavBack?: () => void;
+  onNavForward?: () => void;
+  onGotoDefinition?: (line: number, col: number) => void;
+  onFindReferences?: (word: string) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -72,6 +78,10 @@ export function CodeEditor({
   onSaved,
   onOpenDiff,
   onCloseSelf,
+  onNavBack,
+  onNavForward,
+  onGotoDefinition,
+  onFindReferences,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
@@ -131,6 +141,19 @@ export function CodeEditor({
   } | null>(null);
   const [editorCtxMenu, setEditorCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [hoverDef, setHoverDef] = useState<{
+    x: number;
+    y: number;
+    srcLine: number;
+    srcCol: number;
+    symbol?: string;
+    loc: import('@shared/types').DefinitionLocation;
+  } | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const onGotoDefRef = useRef(onGotoDefinition);
+  onGotoDefRef.current = onGotoDefinition;
+  const onFindRefsRef = useRef(onFindReferences);
+  onFindRefsRef.current = onFindReferences;
   const quoteSelectionRef = useRef<() => Promise<void>>(async () => {});
   const sendSelectionRef = useRef<() => Promise<void>>(async () => {});
   const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
@@ -501,8 +524,98 @@ export function CodeEditor({
             return false;
           },
         },
+        {
+          key: 'F12',
+          run: (v) => {
+            if (!onGotoDefRef.current) return false;
+            const head = v.state.selection.main.head;
+            const ln = v.state.doc.lineAt(head);
+            onGotoDefRef.current(ln.number, head - ln.from + 1);
+            return true;
+          },
+        },
+        {
+          key: 'Shift-F12',
+          run: (v) => {
+            if (!onFindRefsRef.current) return false;
+            const sel = v.state.selection.main;
+            let word = sel.from !== sel.to ? v.state.sliceDoc(sel.from, sel.to).trim() : '';
+            if (!word) {
+              const wr = v.state.wordAt(sel.head);
+              if (wr) word = v.state.sliceDoc(wr.from, wr.to);
+            }
+            if (word) onFindRefsRef.current(word);
+            return true;
+          },
+        },
       ]),
     );
+
+    const navHandlers = EditorView.domEventHandlers({
+      mousedown: (e, v) => {
+        if ((e.metaKey || e.ctrlKey) && e.button === 0 && !e.shiftKey && !e.altKey && onGotoDefRef.current) {
+          const pos = v.posAtCoords({ x: e.clientX, y: e.clientY });
+          if (pos !== null) {
+            e.preventDefault();
+            setHoverDef(null);
+            const ln = v.state.doc.lineAt(pos);
+            onGotoDefRef.current(ln.number, pos - ln.from + 1);
+            return true;
+          }
+        }
+        return false;
+      },
+      mousemove: (e, v) => {
+        if (hoverTimerRef.current) {
+          window.clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = null;
+        }
+        if (!(e.metaKey || e.ctrlKey) || fileInfo.largeFileMode) {
+          if (hoverDef) setHoverDef(null);
+          return false;
+        }
+        const cx = e.clientX;
+        const cy = e.clientY;
+        hoverTimerRef.current = window.setTimeout(() => {
+          const pos = v.posAtCoords({ x: cx, y: cy });
+          if (pos === null) return;
+          const ln = v.state.doc.lineAt(pos);
+          void bridge
+            .callTool<import('@shared/types').DefinitionResult>('agy_fs_goto_definition', {
+              absPath,
+              line: ln.number,
+              col: pos - ln.from + 1,
+              repoPath,
+            })
+            .then((res) => {
+              const first = res.locations?.[0];
+              if (first) {
+                const vw = window.innerWidth || 960;
+                setHoverDef({
+                  x: Math.max(10, Math.min(cx, vw - 340)),
+                  y: Math.max(40, cy + 16),
+                  srcLine: ln.number,
+                  srcCol: pos - ln.from + 1,
+                  symbol: res.symbol,
+                  loc: first,
+                });
+              } else {
+                setHoverDef(null);
+              }
+            })
+            .catch(() => {});
+        }, 420);
+        return false;
+      },
+      mouseleave: () => {
+        if (hoverTimerRef.current) {
+          window.clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = null;
+        }
+        setHoverDef(null);
+        return false;
+      },
+    });
 
     let state: EditorState;
     try {
@@ -538,6 +651,8 @@ export function CodeEditor({
             }),
           ),
           customKeys,
+          navHandlers,
+          buildGitGutter(),
           keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
           EditorView.updateListener.of((update) => {
             if (update.selectionSet || update.docChanged) {
@@ -573,7 +688,7 @@ export function CodeEditor({
               onDirtyChange(isDirty);
               if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
 
-              // 800ms shadow draft persistence
+              // 800ms shadow draft persistence (+ optional 1.2s autoSave)
               if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
               draftTimerRef.current = window.setTimeout(() => {
                 if (text !== diskContentRef.current) {
@@ -582,10 +697,13 @@ export function CodeEditor({
                     content: text,
                     baseSha256: shaRef.current,
                   }).catch(() => {});
+                  if (settingsRef.current.autoSave) {
+                    void handleSaveRef.current(false);
+                  }
                 } else {
                   void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
                 }
-              }, 800);
+              }, settingsRef.current.autoSave ? 1200 : 800);
 
               // 900ms debounced ErrorLens lint
               if (settingsRef.current.errorLens) {
@@ -619,6 +737,7 @@ export function CodeEditor({
 
     const onEditorScroll = () => {
       setSelectionBubble(null);
+      setHoverDef(null);
     };
     view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true });
 
@@ -636,9 +755,26 @@ export function CodeEditor({
         void runDiagnostics(initialDoc);
       }, 350);
     }
+    if (repoPath && !fileInfo.largeFileMode) {
+      void bridge
+        .callTool<{ changes: import('@shared/types').GitGutterChange[] }>('agy_fs_git_gutter', {
+          repoPath,
+          absPath,
+        })
+        .then((res) => {
+          if (viewRef.current) {
+            viewRef.current.dispatch({ effects: setGitGutterEffect.of(res.changes || []) });
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => {
       view.scrollDOM.removeEventListener('scroll', onEditorScroll);
+      if (hoverTimerRef.current) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
       if (lintTimerRef.current) {
         window.clearTimeout(lintTimerRef.current);
         lintTimerRef.current = null;
@@ -824,6 +960,12 @@ export function CodeEditor({
       {/* Minimal 24-26px Cursor-style Breadcrumb Bar */}
       <div class="editor-toolbar">
         <div class="breadcrumb" data-tip={absPath}>
+          {onNavBack && (
+            <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip="后退 (⌃-)" onClick={onNavBack}>←</button>
+          )}
+          {onNavForward && (
+            <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip="前进 (⌃⇧-)" onClick={onNavForward}>→</button>
+          )}
           <span>{relPath}</span>
           {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
           {settings.errorLens && (diagCount.errors > 0 || diagCount.warnings > 0) && (
@@ -833,8 +975,18 @@ export function CodeEditor({
                 gap: '5px',
                 fontSize: '11px',
                 marginLeft: '4px',
+                cursor: diagCount.errors > 0 ? 'pointer' : 'default',
               }}
-              data-tip={`ErrorLens 诊断：${diagCount.errors} 个错误，${diagCount.warnings} 个警告`}
+              data-tip={`ErrorLens 诊断：${diagCount.errors} 个错误，${diagCount.warnings} 个警告（点击错误发送 AI 修复）`}
+              onClick={() => {
+                if (diagCount.errors > 0) {
+                  void bridge.attachContextPill(
+                    `Errors: ${relPath}`,
+                    `请修复文件 \`${absPath}\` 中的 ${diagCount.errors} 个报错（${diagCount.warnings} 个警告）。`,
+                  );
+                  onToast('已将文件报错上下文附加给 AI', 'success');
+                }
+              }}
             >
               {diagCount.errors > 0 && <span style={{ color: 'var(--danger)' }}>✖ {diagCount.errors}</span>}
               {diagCount.warnings > 0 && <span style={{ color: 'var(--warning)' }}>⚠ {diagCount.warnings}</span>}
@@ -1159,6 +1311,45 @@ export function CodeEditor({
             style={{ left: `${editorCtxMenu.x}px`, top: `${editorCtxMenu.y}px` }}
             onClick={(e) => e.stopPropagation()}
           >
+            {onGotoDefinition && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  setEditorCtxMenu(null);
+                  const v = viewRef.current;
+                  if (v) {
+                    const head = v.state.selection.main.head;
+                    const ln = v.state.doc.lineAt(head);
+                    onGotoDefinition(ln.number, head - ln.from + 1);
+                  }
+                }}
+              >
+                <span style={{ width: '13px', textAlign: 'center' }}>↗</span>
+                <span>转到定义 (F12 / ⌘+点击)</span>
+              </button>
+            )}
+            {onFindReferences && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  setEditorCtxMenu(null);
+                  const v = viewRef.current;
+                  if (v) {
+                    const sel = v.state.selection.main;
+                    let word = sel.from !== sel.to ? v.state.sliceDoc(sel.from, sel.to).trim() : '';
+                    if (!word) {
+                      const wr = v.state.wordAt(sel.head);
+                      if (wr) word = v.state.sliceDoc(wr.from, wr.to);
+                    }
+                    if (word) onFindReferences(word);
+                  }
+                }}
+              >
+                <span style={{ width: '13px', textAlign: 'center' }}>⌕</span>
+                <span>查找所有引用 (⇧F12)</span>
+              </button>
+            )}
+            {(onGotoDefinition || onFindReferences) && <div class="context-menu-sep" />}
             <button
               class="context-menu-item"
               onClick={() => {
@@ -1248,6 +1439,28 @@ export function CodeEditor({
                 </button>
               </>
             )}
+          </div>,
+          document.body,
+        )}
+
+      {hoverDef &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="def-hover-card"
+            style={{ left: `${hoverDef.x}px`, top: `${hoverDef.y}px` }}
+            onMouseLeave={() => setHoverDef(null)}
+            onClick={() => {
+              const target = hoverDef;
+              setHoverDef(null);
+              if (target && onGotoDefRef.current) {
+                onGotoDefRef.current(target.srcLine, target.srcCol);
+              }
+            }}
+          >
+            <div class="def-hover-path">{hoverDef.loc.relPath}:{hoverDef.loc.line}</div>
+            <div class="def-hover-code">{hoverDef.loc.preview}</div>
+            {hoverDef.loc.docComment && <div class="def-hover-doc">{hoverDef.loc.docComment}</div>}
           </div>,
           document.body,
         )}

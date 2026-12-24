@@ -662,6 +662,20 @@ export function TerminalPanel({
         </div>
 
         <div class="terminal-actions">
+          {focusedPane && focusedPane.exitCode !== null && focusedPane.exitCode !== 0 && (
+            <button
+              class="ai-pill-btn"
+              data-tip="将此错误终端退出状态发送给 AI 排错"
+              onClick={() =>
+                onAttachText(
+                  `Terminal Error: ${focusedPane.title}`,
+                  `终端 "${focusedPane.title}" (目录: \`${focusedPane.cwd}\`) 执行异常，退出码 ${focusedPane.exitCode}，请帮我分析原因并给出修复建议。`,
+                )
+              }
+            >
+              ✨ AI 排错
+            </button>
+          )}
           <button
             class="icon-btn"
             data-tip="新建终端（加载本机 zsh / Powerlevel10k 环境）"

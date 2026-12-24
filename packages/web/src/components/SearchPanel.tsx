@@ -20,6 +20,7 @@ interface Props {
   projectId: string | null;
   openFilePaths: string[];
   folderScopePreset?: { includePath: string; nonce: number } | null;
+  queryPreset?: { query: string; nonce: number } | null;
   onOpenMatch: (absPath: string, line: number, repoPath?: string, repoColor?: string) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onReplaced: () => void;
@@ -31,6 +32,7 @@ export function SearchPanel({
   projectId,
   openFilePaths,
   folderScopePreset,
+  queryPreset,
   onOpenMatch,
   onRequestConfirm,
   onReplaced,
@@ -88,6 +90,14 @@ export function SearchPanel({
       queryRef.current?.select();
     }, 30);
   }, [folderScopePreset?.nonce]);
+
+  useEffect(() => {
+    if (!queryPreset?.query) return;
+    setQuery(queryPreset.query);
+    window.setTimeout(() => {
+      queryRef.current?.focus();
+    }, 30);
+  }, [queryPreset?.nonce]);
 
   // Automatic 280ms debounced search as the user types (matches Cursor / VS Code instant search!)
   useEffect(() => {

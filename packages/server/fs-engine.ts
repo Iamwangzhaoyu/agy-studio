@@ -2,17 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  DefinitionLocation,
+  DefinitionResult,
   EditorDiagnostic,
   FileReadResult,
   FileTreeNode,
   FileWriteResult,
   FormatFileResult,
   GitFileStatusCode,
+  GitGutterChange,
   NpmDepItem,
   PathCompletionItem,
   ProjectTabConfig,
   SearchMatch,
   SearchResult,
+  SymbolItem,
 } from '@shared/types';
 import { discoverReposInProject, pickRepoColor } from './discovery';
 import { assertWithinAllowedRoots, execGit, execSafeBinary } from './security';
@@ -1296,5 +1300,376 @@ export class FsEngine {
     }
 
     return { updatedFiles, totalReplacements, skippedFiles };
+  }
+
+  private tryResolveModuleFile(specifier: string, fromFile: string, repoPath?: string): string | null {
+    const fromDir = path.dirname(fromFile);
+    const allowed = this.getAllowedRoots();
+    const exts = ['.ts', '.tsx', '.d.ts', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.py'];
+
+    const tryCandidates = (base: string): string | null => {
+      const attempts = [base];
+      for (const e of exts) attempts.push(base + e);
+      for (const e of exts) attempts.push(path.join(base, `index${e}`));
+      attempts.push(path.join(base, '__init__.py'));
+      for (const c of attempts) {
+        try {
+          if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+            return assertWithinAllowedRoots(c, allowed);
+          }
+        } catch {
+          // outside allowed roots or unreadable
+        }
+      }
+      return null;
+    };
+
+    if (specifier.startsWith('./') || specifier.startsWith('../')) {
+      return tryCandidates(path.resolve(fromDir, specifier));
+    }
+    if (specifier.startsWith('@/') || specifier.startsWith('~/')) {
+      const aliasRoot = this.resolveAliasRoot(repoPath || fromDir);
+      return tryCandidates(path.resolve(aliasRoot, specifier.slice(2)));
+    }
+    if (path.extname(fromFile) === '.py' && /^[A-Za-z0-9_.]+$/.test(specifier)) {
+      const rel = specifier.replace(/\./g, path.sep);
+      if (repoPath) {
+        const hit = tryCandidates(path.resolve(repoPath, rel));
+        if (hit) return hit;
+      }
+      return tryCandidates(path.resolve(fromDir, rel));
+    }
+
+    // tsconfig.json / jsconfig.json paths fallback
+    const rootBase = repoPath || fromDir;
+    for (const cfg of ['tsconfig.json', 'jsconfig.json']) {
+      let cur = fromDir;
+      for (let i = 0; i < 6; i++) {
+        const p = path.join(cur, cfg);
+        if (fs.existsSync(p)) {
+          try {
+            const text = fs.readFileSync(p, 'utf8');
+            const pathsMatch = text.match(/"paths"\s*:\s*(\{[\s\S]*?\})/);
+            if (pathsMatch) {
+              const entryRe = /"([^"]+)"\s*:\s*\[\s*"([^"]+)"/g;
+              let em: RegExpExecArray | null;
+              while ((em = entryRe.exec(pathsMatch[1])) !== null) {
+                const pat = em[1];
+                const target = em[2];
+                if (pat.endsWith('/*') && specifier.startsWith(pat.slice(0, -1))) {
+                  const rest = specifier.slice(pat.length - 1);
+                  const mapped = path.resolve(cur, target.replace(/\/\*$/, ''), rest);
+                  const hit = tryCandidates(mapped);
+                  if (hit) return hit;
+                } else if (pat === specifier) {
+                  const hit = tryCandidates(path.resolve(cur, target));
+                  if (hit) return hit;
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+          break;
+        }
+        if (cur === rootBase) break;
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+
+    // node_modules/<pkg>/package.json types/typings/main
+    let curNm = fromDir;
+    for (let i = 0; i < 6; i++) {
+      const pkgDir = path.join(curNm, 'node_modules', specifier);
+      const pkgJson = path.join(pkgDir, 'package.json');
+      if (fs.existsSync(pkgJson)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(pkgJson, 'utf8')) as {
+            types?: string;
+            typings?: string;
+            main?: string;
+            module?: string;
+          };
+          for (const key of [parsed.types, parsed.typings, parsed.module, parsed.main]) {
+            if (key) {
+              const hit = tryCandidates(path.resolve(pkgDir, key));
+              if (hit) return hit;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const parent = path.dirname(curNm);
+      if (parent === curNm) break;
+      curNm = parent;
+    }
+    return null;
+  }
+
+  private extractDocComment(lines: string[], lineIdx: number): string | undefined {
+    const out: string[] = [];
+    for (let i = lineIdx - 1; i >= Math.max(0, lineIdx - 6); i--) {
+      const t = lines[i].trim();
+      if (!t) {
+        if (out.length === 0) continue;
+        break;
+      }
+      if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*') || t.startsWith('#')) {
+        out.unshift(t.replace(/^(\/\/|\/\*+|\*+\/|\*|#)\s?/, ''));
+      } else {
+        break;
+      }
+    }
+    return out.length ? out.join(' ').trim().slice(0, 180) : undefined;
+  }
+
+  private findDefinitionInFile(
+    absPath: string,
+    symbol: string,
+    repoPath?: string,
+    exportedOnly = false,
+  ): DefinitionLocation[] {
+    let content: string;
+    try {
+      content = fs.readFileSync(absPath, 'utf8');
+    } catch {
+      return [];
+    }
+    const lines = content.split('\n');
+    const escaped = escapeRegExp(symbol);
+    const patterns = exportedOnly
+      ? [
+          new RegExp(`^\\s*export\\s+(?:default\\s+)?(?:async\\s+)?(?:function|class|interface|type|enum|const|let|var)\\s+(${escaped})\\b`),
+          new RegExp(`^\\s*(?:def|class)\\s+(${escaped})\\b`),
+        ]
+      : [
+          new RegExp(`^\\s*(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:function|class|interface|type|enum|const|let|var)\\s+(${escaped})\\b`),
+          new RegExp(`^\\s*(?:def|class)\\s+(${escaped})\\b`),
+          new RegExp(`^\\s*(?:public|private|protected|static|async|readonly|get|set)\\s+(${escaped})\\s*[(:=]`),
+        ];
+    const relPath = repoPath ? path.relative(repoPath, absPath).replace(/\\/g, '/') : path.basename(absPath);
+    const out: DefinitionLocation[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      for (const re of patterns) {
+        const m = re.exec(line);
+        if (m) {
+          out.push({
+            absPath,
+            relPath,
+            line: i + 1,
+            col: Math.max(1, line.indexOf(symbol) + 1),
+            preview: line.trim().slice(0, 140),
+            docComment: this.extractDocComment(lines, i),
+          });
+          break;
+        }
+      }
+      if (out.length >= 4) break;
+    }
+    return out;
+  }
+
+  /**
+   * 4-tier Go to Definition:
+   * 1) import/require path string -> resolved file
+   * 2) cross-file imported symbol (JS/TS/Vue/Python)
+   * 3) same-file definition
+   * 4) bounded repo fallback (up to 8 candidates)
+   */
+  async gotoDefinition(params: {
+    absPath: string;
+    line: number;
+    col: number;
+    repoPath?: string;
+    projectId?: string;
+  }): Promise<DefinitionResult> {
+    const realPath = assertWithinAllowedRoots(params.absPath, this.getAllowedRoots());
+    const content = fs.readFileSync(realPath, 'utf8');
+    const lines = content.split('\n');
+    const lineIdx = Math.max(0, Math.min(lines.length - 1, params.line - 1));
+    const lineText = lines[lineIdx] || '';
+    const colIdx = Math.max(0, Math.min(lineText.length, params.col - 1));
+
+    // Tier 1: Cursor inside import/require/from path string
+    const strRe = /['"]([^'"]+)['"]/g;
+    let sm: RegExpExecArray | null;
+    while ((sm = strRe.exec(lineText)) !== null) {
+      if (colIdx >= sm.index && colIdx <= sm.index + sm[0].length) {
+        if (/(from|require|import)\s*\(?/.test(lineText)) {
+          const resolved = this.tryResolveModuleFile(sm[1], realPath, params.repoPath);
+          if (resolved) {
+            const relPath = params.repoPath
+              ? path.relative(params.repoPath, resolved).replace(/\\/g, '/')
+              : path.basename(resolved);
+            return {
+              symbol: sm[1],
+              locations: [{ absPath: resolved, relPath, line: 1, col: 1, preview: path.basename(resolved) }],
+            };
+          }
+        }
+      }
+    }
+
+    // Extract identifier under cursor
+    const isId = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
+    let start = colIdx;
+    let end = colIdx;
+    while (start > 0 && isId(lineText[start - 1])) start--;
+    while (end < lineText.length && isId(lineText[end])) end++;
+    const symbol = lineText.slice(start, end);
+    if (!symbol || symbol.length < 2) return { locations: [] };
+
+    // Tier 2: Cross-file imported symbol (JS/TS/Vue/Python)
+    const importLineRe = /^\s*import\s+(?:type\s+)?([^'";]+?)\s+from\s+['"]([^'"]+)['"]/gm;
+    let im: RegExpExecArray | null;
+    while ((im = importLineRe.exec(content)) !== null) {
+      const clause = im[1];
+      const spec = im[2];
+      const esc = escapeRegExp(symbol);
+      if (new RegExp(`\\b${esc}\\b`).test(clause)) {
+        const target = this.tryResolveModuleFile(spec, realPath, params.repoPath);
+        if (target) {
+          const aliasRe = new RegExp(`\\b([A-Za-z0-9_$]+)\\s+as\\s+${esc}\\b`);
+          const aliasMatch = aliasRe.exec(clause);
+          const origName = aliasMatch ? aliasMatch[1] : symbol;
+          const hits = this.findDefinitionInFile(target, origName, params.repoPath, true);
+          if (hits.length > 0) return { symbol, locations: hits };
+          const allHits = this.findDefinitionInFile(target, origName, params.repoPath, false);
+          if (allHits.length > 0) return { symbol, locations: allHits };
+          const relPath = params.repoPath ? path.relative(params.repoPath, target).replace(/\\/g, '/') : path.basename(target);
+          return { symbol, locations: [{ absPath: target, relPath, line: 1, col: 1, preview: `export ${origName}` }] };
+        }
+      }
+    }
+
+    const pyImportRe = /^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([^\n#]+)/gm;
+    let pm: RegExpExecArray | null;
+    while ((pm = pyImportRe.exec(content)) !== null) {
+      if (new RegExp(`\\b${escapeRegExp(symbol)}\\b`).test(pm[2])) {
+        const target = this.tryResolveModuleFile(pm[1], realPath, params.repoPath);
+        if (target) {
+          const hits = this.findDefinitionInFile(target, symbol, params.repoPath, false);
+          if (hits.length > 0) return { symbol, locations: hits };
+        }
+      }
+    }
+
+    // Tier 3: Same-file definition
+    const sameFileHits = this.findDefinitionInFile(realPath, symbol, params.repoPath, false);
+    if (sameFileHits.length > 0) {
+      return { symbol, locations: sameFileHits };
+    }
+
+    // Tier 4: Bounded repo fallback (up to 8 candidates)
+    const project = params.projectId ? this.state.getProject(params.projectId) : undefined;
+    if (project) {
+      const esc = escapeRegExp(symbol);
+      const res = await this.searchInProject({
+        project,
+        query: `(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:function|class|interface|type|enum|const|let|def)\\s+${esc}\\b`,
+        regex: true,
+        caseSensitive: true,
+        maxMatches: 24,
+      });
+      const locs: DefinitionLocation[] = [];
+      const seen = new Set<string>();
+      for (const m of res.matches) {
+        const key = `${m.absPath}:${m.line}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        locs.push({
+          absPath: m.absPath,
+          relPath: m.relPath,
+          line: m.line,
+          col: m.column,
+          preview: m.lineText.trim().slice(0, 140),
+        });
+        if (locs.length >= 8) break;
+      }
+      return { symbol, locations: locs };
+    }
+
+    return { symbol, locations: [] };
+  }
+
+  /**
+   * Extract lightweight symbol outline for QuickOpen @ mode (Vue, TS/JS, Python, Markdown).
+   */
+  listSymbols(absPath: string): SymbolItem[] {
+    const realPath = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const content = fs.readFileSync(realPath, 'utf8');
+    const ext = path.extname(realPath).toLowerCase();
+    const lines = content.split('\n');
+    const out: SymbolItem[] = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (ext === '.md' || ext === '.mdx') {
+        const hm = /^(#{1,4})\s+(.+)$/.exec(line);
+        if (hm) out.push({ name: hm[2].trim(), kind: 'section', line: i + 1, detail: `H${hm[1].length}` });
+        continue;
+      }
+      if (ext === '.py') {
+        const pm = /^\s*(async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
+        if (pm) out.push({ name: pm[3], kind: pm[2] === 'class' ? 'class' : 'function', line: i + 1 });
+        continue;
+      }
+      const m1 = /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(line);
+      if (m1) {
+        out.push({ name: m1[2], kind: m1[1] as SymbolItem['kind'], line: i + 1 });
+        continue;
+      }
+      const m2 = /^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*=>/.exec(line);
+      if (m2) {
+        out.push({ name: m2[1], kind: 'function', line: i + 1, detail: 'arrow' });
+        continue;
+      }
+      const m3 = /^\s*export\s+(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/.exec(line);
+      if (m3) {
+        out.push({ name: m3[1], kind: 'const', line: i + 1 });
+        continue;
+      }
+      if (ext === '.vue') {
+        const vm = /^\s*<script\b([^>]*)>/.exec(line);
+        if (vm) out.push({ name: `<script ${vm[1].trim()}>`.trim(), kind: 'section', line: i + 1 });
+      }
+      if (out.length >= 200) break;
+    }
+    return out;
+  }
+
+  /**
+   * Compute per-line Git gutter markers (add/mod/del) via git diff --unified=0.
+   */
+  async getGitGutter(repoPath: string, absPath: string): Promise<GitGutterChange[]> {
+    const realRepo = assertWithinAllowedRoots(repoPath, this.getAllowedRoots());
+    const realFile = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const relPath = path.relative(realRepo, realFile).replace(/\\/g, '/');
+    const res = await execGit({
+      cwd: realRepo,
+      args: ['diff', '--unified=0', '--no-color', '--', relPath],
+    });
+    if (res.code !== 0 || !res.stdout) return [];
+    const changes: GitGutterChange[] = [];
+    const re = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(res.stdout)) !== null) {
+      const oldCount = m[2] !== undefined ? Number(m[2]) : 1;
+      const newStart = Number(m[3]);
+      const newCount = m[4] !== undefined ? Number(m[4]) : 1;
+      if (newCount === 0 && oldCount > 0) {
+        changes.push({ kind: 'del', startLine: Math.max(1, newStart), endLine: Math.max(1, newStart) });
+      } else if (oldCount === 0 && newCount > 0) {
+        changes.push({ kind: 'add', startLine: newStart, endLine: newStart + newCount - 1 });
+      } else if (newCount > 0) {
+        changes.push({ kind: 'mod', startLine: newStart, endLine: newStart + newCount - 1 });
+      }
+      if (changes.length >= 500) break;
+    }
+    return changes;
   }
 }

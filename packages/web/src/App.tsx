@@ -45,6 +45,7 @@ interface ProjectRuntimeCache {
   snapshot: ProjectSnapshot | null;
   initialRootDirs?: Record<string, FileTreeNode[]>;
   folderScopePreset?: { includePath: string; nonce: number } | null;
+  queryPreset?: { query: string; nonce: number } | null;
 }
 
 function emptyRuntime(): ProjectRuntimeCache {
@@ -123,6 +124,63 @@ export function App(): JSX.Element {
   const [pathInput, setPathInput] = useState('');
   const [busyAdd, setBusyAdd] = useState(false);
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
+  const [quickOpenPrefix, setQuickOpenPrefix] = useState('');
+  const [aiItems, setAiItems] = useState<import('@shared/types').AgentActivityItem[]>([]);
+  const [followAi, setFollowAi] = useState(false);
+  const [contextPills, setContextPills] = useState<Array<{ label: string; text: string }>>([]);
+  const [defPicker, setDefPicker] = useState<{
+    symbol?: string;
+    locations: import('@shared/types').DefinitionLocation[];
+  } | null>(null);
+  const lastAiTsRef = useRef(0);
+  const navHistoryRef = useRef<
+    Array<{ projectId: string; absPath: string; line: number; repoPath?: string; repoColor?: string }>
+  >([]);
+  const navIdxRef = useRef(-1);
+  const closedTabsRef = useRef<Record<string, OpenEditorTab[]>>({});
+  const openAiFileRef = useRef<(absPath: string, workspacePaths?: string[], preferDiff?: boolean) => Promise<void>>(
+    async () => {},
+  );
+
+  useEffect(() => {
+    if (!connected) return;
+    const poll = () => {
+      if (document.hidden) return;
+      void bridge
+        .callTool<{ items: import('@shared/types').AgentActivityItem[]; latestTs: number }>('agy_agent_activity', {
+          sinceTs: lastAiTsRef.current || undefined,
+        })
+        .then((res) => {
+          if (res.latestTs && res.latestTs > lastAiTsRef.current) {
+            const firstRun = lastAiTsRef.current === 0;
+            lastAiTsRef.current = res.latestTs;
+            if (res.items?.length) {
+              setAiItems((prev) => {
+                const seen = new Set<string>();
+                const merged: import('@shared/types').AgentActivityItem[] = [];
+                for (const it of [...res.items, ...prev]) {
+                  if (!it?.absPath || seen.has(it.absPath)) continue;
+                  seen.add(it.absPath);
+                  merged.push(it);
+                  if (merged.length >= 25) break;
+                }
+                return merged;
+              });
+              if (!firstRun && followAi) {
+                const latestEdit = res.items.find((x) => x.action !== 'read');
+                if (latestEdit) {
+                  void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true);
+                }
+              }
+            }
+          }
+          setContextPills(bridge.getContextPills());
+        })
+        .catch(() => {});
+    };
+    const timer = window.setInterval(poll, 2500);
+    return () => window.clearInterval(timer);
+  }, [connected, followAi]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'info' | 'success' | 'error' } | null>(null);
 
@@ -275,17 +333,44 @@ export function App(): JSX.Element {
           if (payload.file) {
             const abs = payload.file;
             const fileName = abs.split(/[\\/]/).pop() || abs;
-            openEditorTab(
-              activeId,
-              {
-                key: `edit:${abs}`,
-                kind: 'edit',
-                absPath: abs,
-                relPath: fileName,
-                fileName,
-              },
-              'primary',
-            );
+            const matchedRepo = payload.initialSnapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
+            const relPath =
+              matchedRepo && isPathInside(abs, matchedRepo.path)
+                ? abs.slice(matchedRepo.path.length).replace(/^[\\/]/, '')
+                : fileName;
+            if (payload.mode === 'diff' && matchedRepo) {
+              openEditorTab(
+                activeId,
+                {
+                  key: `diff:working::${abs}`,
+                  kind: 'diff',
+                  absPath: abs,
+                  relPath,
+                  fileName,
+                  repoPath: matchedRepo.path,
+                  repoName: matchedRepo.name,
+                  repoColor: matchedRepo.color,
+                  diffMode: 'working',
+                },
+                'primary',
+              );
+            } else {
+              openEditorTab(
+                activeId,
+                {
+                  key: `edit:${abs}`,
+                  kind: 'edit',
+                  absPath: abs,
+                  relPath,
+                  fileName,
+                  repoPath: matchedRepo?.path,
+                  repoName: matchedRepo?.name,
+                  repoColor: matchedRepo?.color,
+                  jumpLine: payload.line,
+                },
+                'primary',
+              );
+            }
           }
         }
       }
@@ -474,26 +559,59 @@ export function App(): JSX.Element {
         return;
       }
 
-      if (mod && (keyLower === 'p' || e.code === 'KeyP')) {
+      if (mod && !e.shiftKey && (keyLower === 'p' || e.code === 'KeyP')) {
         e.preventDefault();
-        if (activeProject) setQuickOpenVisible(true);
+        if (activeProject) { setQuickOpenPrefix(''); setQuickOpenVisible(true); }
+      } else if (mod && e.shiftKey && (keyLower === 'p' || e.code === 'KeyP')) {
+        e.preventDefault();
+        if (activeProject) { setQuickOpenPrefix('>'); setQuickOpenVisible(true); }
+      } else if (mod && e.shiftKey && (keyLower === 'o' || e.code === 'KeyO')) {
+        e.preventDefault();
+        if (activeProject) { setQuickOpenPrefix('@'); setQuickOpenVisible(true); }
+      } else if (e.ctrlKey && !e.metaKey && (keyLower === 'g' || e.code === 'KeyG')) {
+        e.preventDefault();
+        if (activeProject) { setQuickOpenPrefix(':'); setQuickOpenVisible(true); }
       } else if (mod && e.shiftKey && (keyLower === 'f' || e.code === 'KeyF')) {
         e.preventDefault();
         if (activeProject) {
           setSidebarCollapsed(false);
           updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }));
         }
+      } else if (mod && e.shiftKey && (keyLower === 'g' || e.code === 'KeyG')) {
+        e.preventDefault();
+        if (activeProject) {
+          setSidebarCollapsed(false);
+          updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'changes' }));
+        }
       } else if (mod && (keyLower === 'b' || e.code === 'KeyB')) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
-      } else if (mod && (keyLower === 'j' || e.code === 'KeyJ')) {
+      } else if ((mod && (keyLower === 'j' || e.code === 'KeyJ')) || (mod && e.code === 'Backquote')) {
         e.preventDefault();
         void handleToggleTerminalPanel();
+      } else if (mod && e.shiftKey && (keyLower === 't' || e.code === 'KeyT')) {
+        e.preventDefault();
+        if (activeProject) {
+          const stack = closedTabsRef.current[activeProject.id];
+          const last = stack?.pop();
+          if (last) {
+            openEditorTab(activeProject.id, { ...last, dirty: false });
+          } else {
+            showToast('没有可恢复的最近关闭标签页', 'info');
+          }
+        }
+      } else if (e.ctrlKey && !e.metaKey && (e.key === '-' || e.code === 'Minus')) {
+        e.preventDefault();
+        if (e.shiftKey) navigateHistory(1);
+        else navigateHistory(-1);
+      } else if (e.key === 'Escape' && defPicker) {
+        e.preventDefault();
+        setDefPicker(null);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey, terminalOpen, terminalGroups.length]);
+  }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey, terminalOpen, terminalGroups.length, defPicker]);
 
   const openEditorTab = (
     projectId: string,
@@ -538,6 +656,10 @@ export function App(): JSX.Element {
       if (pane === 'secondary') {
         const idx = cur.splitTabs.findIndex((x) => x.key === key);
         if (idx === -1) return cur;
+        const removed = cur.splitTabs[idx];
+        const stack = (closedTabsRef.current[projectId] ||= []);
+        stack.push(removed);
+        if (stack.length > 20) stack.shift();
         const nextTabs = cur.splitTabs.filter((x) => x.key !== key);
         const nextActive =
           cur.splitActiveTabKey === key
@@ -553,6 +675,10 @@ export function App(): JSX.Element {
 
       const idx = cur.tabs.findIndex((x) => x.key === key);
       if (idx === -1) return cur;
+      const removed = cur.tabs[idx];
+      const stack = (closedTabsRef.current[projectId] ||= []);
+      stack.push(removed);
+      if (stack.length > 20) stack.shift();
       const nextTabs = cur.tabs.filter((x) => x.key !== key);
       const nextActive =
         cur.activeTabKey === key ? (nextTabs[Math.max(0, idx - 1)]?.key ?? null) : cur.activeTabKey;
@@ -568,6 +694,203 @@ export function App(): JSX.Element {
       }
       return { ...cur, tabs: nextTabs, activeTabKey: nextActive };
     });
+  };
+
+  const batchCloseEditorTabs = (
+    projectId: string,
+    pane: PaneId,
+    mode: 'others' | 'right' | 'saved' | 'all',
+    anchorKey: string,
+  ) => {
+    updateProjectRuntime(projectId, (cur) => {
+      const list = pane === 'secondary' ? cur.splitTabs : cur.tabs;
+      const anchorIdx = list.findIndex((x) => x.key === anchorKey);
+      const shouldClose = (tab: OpenEditorTab, idx: number) => {
+        if (tab.pinned) return false;
+        if (mode === 'others') return tab.key !== anchorKey;
+        if (mode === 'right') return anchorIdx >= 0 && idx > anchorIdx;
+        if (mode === 'saved') return !tab.dirty;
+        return true;
+      };
+      const removed = list.filter((tab, idx) => shouldClose(tab, idx));
+      if (removed.length === 0) return cur;
+      const stack = (closedTabsRef.current[projectId] ||= []);
+      for (const r of removed) stack.push(r);
+      if (stack.length > 20) stack.splice(0, stack.length - 20);
+      const nextTabs = list.filter((tab, idx) => !shouldClose(tab, idx));
+      if (pane === 'secondary') {
+        const nextActive = nextTabs.some((x) => x.key === cur.splitActiveTabKey)
+          ? cur.splitActiveTabKey
+          : (nextTabs[nextTabs.length - 1]?.key ?? null);
+        return {
+          ...cur,
+          splitTabs: nextTabs,
+          splitActiveTabKey: nextActive,
+          focusedPane: nextTabs.length === 0 ? 'primary' : cur.focusedPane,
+        };
+      }
+      const nextActive = nextTabs.some((x) => x.key === cur.activeTabKey)
+        ? cur.activeTabKey
+        : (nextTabs[nextTabs.length - 1]?.key ?? null);
+      return { ...cur, tabs: nextTabs, activeTabKey: nextActive };
+    });
+  };
+
+  const togglePinEditorTab = (projectId: string, pane: PaneId, key: string) => {
+    updateProjectRuntime(projectId, (cur) => {
+      const toggle = (list: OpenEditorTab[]) => {
+        const updated = list.map((x) => (x.key === key ? { ...x, pinned: !x.pinned } : x));
+        return [...updated.filter((x) => x.pinned), ...updated.filter((x) => !x.pinned)];
+      };
+      return pane === 'secondary'
+        ? { ...cur, splitTabs: toggle(cur.splitTabs) }
+        : { ...cur, tabs: toggle(cur.tabs) };
+    });
+  };
+
+  const pushNavHistory = (entry: {
+    projectId: string;
+    absPath: string;
+    line: number;
+    repoPath?: string;
+    repoColor?: string;
+  }) => {
+    const arr = navHistoryRef.current;
+    const cur = navIdxRef.current >= 0 ? arr[navIdxRef.current] : null;
+    if (cur && cur.absPath === entry.absPath && Math.abs(cur.line - entry.line) <= 2) return;
+    if (navIdxRef.current < arr.length - 1) arr.splice(navIdxRef.current + 1);
+    arr.push(entry);
+    if (arr.length > 60) arr.shift();
+    navIdxRef.current = arr.length - 1;
+  };
+
+  const navigateHistory = (delta: -1 | 1) => {
+    const nextIdx = navIdxRef.current + delta;
+    if (nextIdx < 0 || nextIdx >= navHistoryRef.current.length) return;
+    navIdxRef.current = nextIdx;
+    const item = navHistoryRef.current[nextIdx];
+    if (!item) return;
+    openEditorTab(item.projectId, makeFileTab(item.absPath, item.repoPath, item.repoColor, item.line));
+  };
+
+  const handleGotoDefinition = async (
+    absPath: string,
+    line: number,
+    col: number,
+    repoPath?: string,
+    repoColor?: string,
+  ) => {
+    if (!activeProject) return;
+    pushNavHistory({ projectId: activeProject.id, absPath, line, repoPath, repoColor });
+    try {
+      const res = await bridge.callTool<import('@shared/types').DefinitionResult>('agy_fs_goto_definition', {
+        absPath,
+        line,
+        col,
+        repoPath,
+        projectId: activeProject.id,
+      });
+      const locs = res.locations || [];
+      if (locs.length === 0) {
+        showToast(res.symbol ? `未找到 "${res.symbol}" 的定义` : '当前光标处未解析到可跳转定义', 'info');
+        return;
+      }
+      if (locs.length === 1) {
+        const target = locs[0];
+        const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(target.absPath, r.repo.path))?.repo;
+        pushNavHistory({
+          projectId: activeProject.id,
+          absPath: target.absPath,
+          line: target.line,
+          repoPath: matchedRepo?.path ?? repoPath,
+          repoColor: matchedRepo?.color ?? repoColor,
+        });
+        handleOpenFile(target.absPath, matchedRepo?.path ?? repoPath, matchedRepo?.color ?? repoColor, target.line);
+        return;
+      }
+      setDefPicker({ symbol: res.symbol, locations: locs });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleFindReferences = (word: string) => {
+    if (!activeProject || !word.trim()) return;
+    setSidebarCollapsed(false);
+    updateProjectRuntime(activeProject.id, (cur) => ({
+      ...cur,
+      activity: 'search',
+      queryPreset: { query: word.trim(), nonce: Date.now() },
+    }));
+  };
+
+  openAiFileRef.current = async (absPath: string, workspacePaths?: string[], preferDiff = false) => {
+    try {
+      const res = await bridge.callTool<{
+        absPath: string;
+        rootPath: string | null;
+        projectId?: string;
+        isExternalTemp: boolean;
+        addedProject?: boolean;
+        state?: PersistedState;
+      }>('agy_resolve_and_open_path', {
+        absPath,
+        workspacePaths,
+        autoAddProject: true,
+      });
+      if (res.state) {
+        setPersisted(res.state);
+      }
+      const targetProjectId = res.projectId || activeProject?.id;
+      if (!targetProjectId) {
+        showToast(`外部文件 ${absPath.split('/').pop()} 未关联项目`, 'info');
+        return;
+      }
+      if (res.projectId && res.projectId !== activeProject?.id) {
+        void bridge
+          .callTool<{ state: PersistedState }>('agy_set_active_project', { projectId: res.projectId })
+          .then((r) => {
+            if (r.state) setPersisted(r.state);
+          })
+          .catch(() => {});
+      }
+      const snap = runtimeByProject[targetProjectId]?.snapshot;
+      const matchedRepo = snap?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
+      const fileName = absPath.split(/[\\/]/).pop() || absPath;
+      const relPath =
+        matchedRepo && isPathInside(absPath, matchedRepo.path)
+          ? absPath.slice(matchedRepo.path.length).replace(/^[\\/]/, '')
+          : absPath.split(/[\\/]/).slice(-2).join('/');
+      if (preferDiff && matchedRepo) {
+        openEditorTab(targetProjectId, {
+          key: `diff:working::${absPath}`,
+          kind: 'diff',
+          absPath,
+          relPath,
+          fileName,
+          repoPath: matchedRepo.path,
+          repoName: matchedRepo.name,
+          repoColor: matchedRepo.color,
+          diffMode: 'working',
+        });
+      } else {
+        openEditorTab(targetProjectId, {
+          key: `edit:${absPath}`,
+          kind: 'edit',
+          absPath,
+          relPath,
+          fileName,
+          repoPath: matchedRepo?.path,
+          repoName: matchedRepo?.name,
+          repoColor: matchedRepo?.color,
+        });
+      }
+      if (res.addedProject) {
+        void refreshProjectSnapshot(targetProjectId, true);
+      }
+    } catch {
+      handleOpenFile(absPath);
+    }
   };
 
   const splitActiveTab = (projectId: string, fromPane: PaneId, direction: SplitDirection) => {
@@ -1295,6 +1618,13 @@ export function App(): JSX.Element {
               );
             }}
             onClose={(key) => closeEditorTab(activeProject.id, pane, key)}
+            onBatchClose={(mode, key) => batchCloseEditorTabs(activeProject.id, pane, mode, key)}
+            onTogglePin={(key) => togglePinEditorTab(activeProject.id, pane, key)}
+            onReveal={() => {
+              setSidebarCollapsed(false);
+              updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }));
+              setRevealSignal((n) => n + 1);
+            }}
             onSplitActive={(dir) => splitActiveTab(activeProject.id, pane, dir)}
             onClosePane={
               pane === 'secondary'
@@ -1341,6 +1671,12 @@ export function App(): JSX.Element {
               onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
               onSaved={() => void refreshProjectSnapshot(activeProject.id)}
               onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
+              onNavBack={() => navigateHistory(-1)}
+              onNavForward={() => navigateHistory(1)}
+              onGotoDefinition={(line, col) =>
+                void handleGotoDefinition(activeTab.absPath, line, col, activeTab.repoPath, activeTab.repoColor)
+              }
+              onFindReferences={handleFindReferences}
               onOpenDiff={
                 activeTab.repoPath
                   ? () =>
@@ -1426,6 +1762,13 @@ export function App(): JSX.Element {
         projects={persisted.projects}
         activeProjectId={persisted.activeProjectId}
         badges={projectBadges}
+        aiItems={aiItems}
+        followAi={followAi}
+        onToggleFollowAi={() => setFollowAi((v) => !v)}
+        onOpenAiFile={(abs) => {
+          const matched = aiItems.find((x) => x.absPath === abs);
+          void openAiFileRef.current(abs, matched?.workspacePaths, false);
+        }}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onToggleTerminal={() => void handleToggleTerminalPanel()}
         onToggleThemeReveal={handleToggleThemeReveal}
@@ -1617,6 +1960,7 @@ export function App(): JSX.Element {
                     projectId={activeProject.id}
                     openFilePaths={openFilePaths}
                     folderScopePreset={currentRuntime.folderScopePreset}
+                    queryPreset={currentRuntime.queryPreset}
                     onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
                     onRequestConfirm={setConfirmRequest}
                     onReplaced={() => {
@@ -1732,6 +2076,25 @@ export function App(): JSX.Element {
         cursorCol={cursorInfo.col}
         language={cursorInfo.lang}
         connected={connected}
+        tabSize={settings.tabSize}
+        wordWrap={settings.wordWrap}
+        contextPills={contextPills}
+        onJumpLine={() => {
+          if (activeProject) {
+            setQuickOpenPrefix(':');
+            setQuickOpenVisible(true);
+          }
+        }}
+        onToggleTabSize={() => void handleUpdateSettings({ tabSize: settings.tabSize === 4 ? 2 : 4 })}
+        onToggleWrap={() => void handleUpdateSettings({ wordWrap: !settings.wordWrap })}
+        onRemovePill={(label) => {
+          void bridge.removeContextPill(label);
+          setContextPills(bridge.getContextPills());
+        }}
+        onClearPills={() => {
+          void bridge.clearContextPills();
+          setContextPills([]);
+        }}
       />
 
       {/* Add Project / Append Root Modal */}
@@ -1790,8 +2153,27 @@ export function App(): JSX.Element {
         <QuickOpen
           locale={locale}
           projectId={activeProject.id}
+          activeFilePath={currentRuntime.focusedPane === 'secondary'
+            ? currentRuntime.splitTabs.find((x) => x.key === currentRuntime.splitActiveTabKey)?.absPath
+            : currentRuntime.tabs.find((x) => x.key === currentRuntime.activeTabKey)?.absPath}
+          initialPrefix={quickOpenPrefix}
+          commands={[
+            { id: 'search', label: '全局搜索', shortcut: '⌘⇧F', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
+            { id: 'changes', label: '源代码管理 (Git)', shortcut: '⌘⇧G', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
+            { id: 'term', label: '切换底部终端', shortcut: '⌘`', run: () => void handleToggleTerminalPanel() },
+            { id: 'wrap', label: '切换自动换行', run: () => void handleUpdateSettings({ wordWrap: !settings.wordWrap }) },
+            { id: 'autosave', label: settings.autoSave ? '关闭自动保存' : '开启自动保存', run: () => void handleUpdateSettings({ autoSave: !settings.autoSave }) },
+            { id: 'settings', label: '打开设置', run: () => setSettingsOpen(true) },
+          ]}
           onClose={() => setQuickOpenVisible(false)}
-          onSelect={(item) => handleOpenFile(item.absPath, item.repoPath, item.repoColor)}
+          onSelect={(item) => handleOpenFile(item.absPath, item.repoPath, item.repoColor, item.line)}
+          onJumpLine={(line) => {
+            const pane = currentRuntime.focusedPane;
+            const list = pane === 'secondary' ? currentRuntime.splitTabs : currentRuntime.tabs;
+            const key = pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey;
+            const tab = list.find((x) => x.key === key);
+            if (tab) handleOpenFile(tab.absPath, tab.repoPath, tab.repoColor, line, pane);
+          }}
         />
       )}
 
@@ -1834,6 +2216,42 @@ export function App(): JSX.Element {
             onClose={() => setSettingsOpen(false)}
           />
         </ErrorBoundary>
+      )}
+
+      {/* Multi-definition Picker Modal */}
+      {defPicker && (
+        <div class="modal-backdrop" onClick={() => setDefPicker(null)}>
+          <div class="modal-card" style={{ maxWidth: '520px' }} onClick={(e) => e.stopPropagation()}>
+            <div class="modal-title">
+              选择定义位置{defPicker.symbol ? ` · ${defPicker.symbol}` : ''} ({defPicker.locations.length})
+            </div>
+            <div style={{ maxHeight: '300px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              {defPicker.locations.map((loc, i) => (
+                <button
+                  key={`${loc.absPath}:${loc.line}:${i}`}
+                  class="def-picker-item"
+                  onClick={() => {
+                    setDefPicker(null);
+                    if (activeProject) {
+                      const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(loc.absPath, r.repo.path))?.repo;
+                      pushNavHistory({
+                        projectId: activeProject.id,
+                        absPath: loc.absPath,
+                        line: loc.line,
+                        repoPath: matchedRepo?.path,
+                        repoColor: matchedRepo?.color,
+                      });
+                      handleOpenFile(loc.absPath, matchedRepo?.path, matchedRepo?.color, loc.line);
+                    }
+                  }}
+                >
+                  <span class="def-hover-path">{loc.relPath}:{loc.line}</span>
+                  <span class="def-hover-code">{loc.preview}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}

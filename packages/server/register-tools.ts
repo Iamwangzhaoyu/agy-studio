@@ -5,7 +5,13 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ActivityTab, FileTreeNode, GitFileStatusCode, OpenToolResult, ProjectSnapshot } from '@shared/types';
-import { computeProjectRev, invalidateDiscoveryCache, openTerminalInDir, pickFolderNative } from './discovery';
+import {
+  computeProjectRev,
+  invalidateDiscoveryCache,
+  openTerminalInDir,
+  pickFolderNative,
+  resolveSmartProjectRoot,
+} from './discovery';
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
 import { RepoWriteQueue } from './queue';
@@ -306,6 +312,8 @@ export function registerAgyStudioCapabilities(
         workspacePath: z.string().optional().describe('Absolute path of the workspace/project folder to open'),
         tab: z.enum(['files', 'search', 'changes']).optional().describe('Initial view tab'),
         file: z.string().optional().describe('Optional file path to open directly'),
+        line: z.number().int().min(1).optional().describe('Optional line number to jump to'),
+        mode: z.enum(['edit', 'diff']).optional().describe('Optional mode to open file in'),
       },
       _meta: OPEN_TOOL_META,
     },
@@ -340,6 +348,8 @@ export function registerAgyStudioCapabilities(
           workspacePath: resolvedWorkspace,
           tab: args.tab as ActivityTab | undefined,
           file: args.file,
+          line: args.line,
+          mode: args.mode,
           state: currentState,
           initialSnapshot: freshWarm?.snapshot ?? null,
           initialRootDirs: freshWarm?.rootDirs,
@@ -584,6 +594,7 @@ export function registerAgyStudioCapabilities(
             diffLayout: z.enum(['split', 'unified']).optional(),
             changesViewMode: z.enum(['list', 'tree', 'recent']).optional(),
             autoRevealFile: z.boolean().optional(),
+            autoSave: z.boolean().optional(),
           })
           .strict(),
       },
@@ -1611,6 +1622,141 @@ export function registerAgyStudioCapabilities(
       try {
         const res = await terminal.openExternalTerminal(args.cwd);
         return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- Batch 3: Code Navigation, Git Gutter, AI Activity & Smart Root Resolution ---
+
+  mcp.registerTool(
+    'agy_fs_goto_definition',
+    {
+      description: '4-tier go to definition for JS/TS/Vue/Python files',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        repoPath: z.string().optional(),
+        projectId: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await fsEngine.gotoDefinition(args);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_list_symbols',
+    {
+      description: 'List lightweight file symbols for Quick Open @ mode',
+      inputSchema: {
+        absPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const symbols = fsEngine.listSymbols(args.absPath);
+        return okResult({ symbols });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_git_gutter',
+    {
+      description: 'Get per-line Git gutter markers (add/mod/del) for an open file',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        absPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const changes = await fsEngine.getGitGutter(args.repoPath, args.absPath);
+        return okResult({ changes });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_agent_activity',
+    {
+      description: 'Read recent Antigravity PostToolUse file activity entries',
+      inputSchema: {
+        sinceTs: z.number().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const dataDir = process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'agy-studio-data');
+        const activityPath = path.join(dataDir, 'agent-activity.json');
+        if (!fs.existsSync(activityPath)) {
+          return okResult({ items: [], latestTs: 0 });
+        }
+        const raw = fs.readFileSync(activityPath, 'utf8');
+        const parsed = JSON.parse(raw) as { items?: Array<{ ts: number; absPath: string; action: string; workspacePaths?: string[] }> };
+        const all = Array.isArray(parsed.items) ? parsed.items : [];
+        const latestTs = all.reduce((mx, x) => Math.max(mx, x.ts || 0), 0);
+        const items = args.sinceTs ? all.filter((x) => (x.ts || 0) > args.sinceTs!) : all;
+        return okResult({ items, latestTs });
+      } catch {
+        return okResult({ items: [], latestTs: 0 });
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_resolve_and_open_path',
+    {
+      description: '4-tier smart parent project root resolution for opening any file path',
+      inputSchema: {
+        absPath: z.string().min(1),
+        workspacePaths: z.array(z.string()).optional(),
+        autoAddProject: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const current = state.getState();
+        const resolved = resolveSmartProjectRoot({
+          absPath: args.absPath,
+          existingProjects: current.projects,
+          workspacePaths: args.workspacePaths,
+        });
+        let addedProject = false;
+        let projectId = resolved.projectId;
+        if (!resolved.isExternalTemp && resolved.rootPath && !projectId && args.autoAddProject) {
+          const added = state.addOrActivateProject(resolved.rootPath);
+          projectId = added.project.id;
+          addedProject = true;
+          invalidateDiscoveryCache(projectId);
+          invalidateWarmCache(projectId);
+        }
+        return okResult({
+          absPath: path.resolve(args.absPath),
+          rootPath: resolved.rootPath,
+          projectId,
+          tier: resolved.tier,
+          isExternalTemp: resolved.isExternalTemp,
+          addedProject,
+          state: addedProject ? state.getState() : undefined,
+        });
       } catch (err) {
         return errResult(err);
       }

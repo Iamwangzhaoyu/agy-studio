@@ -242,27 +242,66 @@ class AgyBridge {
     return task;
   }
 
-  async attachContextPill(label: string, text: string): Promise<'attached' | 'copied'> {
+  private contextPills: Array<{ label: string; text: string }> = [];
+
+  getContextPills(): Array<{ label: string; text: string }> {
+    return this.contextPills.slice();
+  }
+
+  private async syncContextPills(): Promise<'attached' | 'copied'> {
+    const combined = this.contextPills.map((p) => p.text).join('\n\n');
     if (this.app && this.connected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({
-          content: [
-            {
-              type: 'text',
-              text,
-              _meta: {
-                'com.google.antigravity/ui': { label },
-              },
-            } as unknown as { type: 'text'; text: string },
-          ],
+          content: this.contextPills.map((p) => ({
+            type: 'text',
+            text: p.text,
+            _meta: { 'com.google.antigravity/ui': { label: p.label } },
+          })) as unknown as Array<{ type: 'text'; text: string }>,
         });
         return 'attached';
       } catch {
         // Fallback below
       }
     }
-    await copyToClipboard(text);
+    if (combined) await copyToClipboard(combined);
     return 'copied';
+  }
+
+  async attachContextPill(label: string, text: string): Promise<'attached' | 'copied'> {
+    const idx = this.contextPills.findIndex((p) => p.label === label);
+    if (idx >= 0) this.contextPills[idx] = { label, text };
+    else this.contextPills.push({ label, text });
+    if (this.contextPills.length > 12) this.contextPills.shift();
+    return this.syncContextPills();
+  }
+
+  async removeContextPill(label: string): Promise<void> {
+    this.contextPills = this.contextPills.filter((p) => p.label !== label);
+    if (this.app && this.connected && this.capabilities.canUpdateContext) {
+      try {
+        await this.app.updateModelContext({
+          content: this.contextPills.map((p) => ({
+            type: 'text',
+            text: p.text,
+            _meta: { 'com.google.antigravity/ui': { label: p.label } },
+          })) as unknown as Array<{ type: 'text'; text: string }>,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async clearContextPills(): Promise<void> {
+    this.contextPills = [];
+    if (this.app && this.connected && this.capabilities.canUpdateContext) {
+      try {
+        await this.app.updateModelContext({ content: [] });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async sendMessageToAI(text: string, targetNew = false): Promise<'sent' | 'copied'> {

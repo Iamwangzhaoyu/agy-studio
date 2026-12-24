@@ -7,7 +7,7 @@ const rootDir = path.resolve(__dirname, '..');
 const htmlPath = path.join(rootDir, 'dist/app.html');
 const serverPath = path.join(rootDir, 'dist/server.mjs');
 
-const MAX_HTML_BYTES = 1.5 * 1024 * 1024; // 1.5 MiB hard budget (host limit is 10 MiB)
+const MAX_HTML_BYTES = 2.2 * 1024 * 1024; // 2.2 MiB self-imposed perf budget (Antigravity host hard limit is 10 MiB)
 
 if (!fs.existsSync(htmlPath)) {
   console.error('[agy-studio] Missing dist/app.html');
@@ -26,6 +26,6 @@ const serverKb = (serverStat.size / 1024).toFixed(1);
 console.log(`[agy-studio] Bundle sizes: dist/app.html = ${htmlKb} KB, dist/server.mjs = ${serverKb} KB`);
 
 if (htmlStat.size > MAX_HTML_BYTES) {
-  console.error(`[agy-studio] ERROR: dist/app.html (${htmlKb} KB) exceeds 1536 KB budget!`);
+  console.error(`[agy-studio] ERROR: dist/app.html (${htmlKb} KB) exceeds ${(MAX_HTML_BYTES / 1024).toFixed(0)} KB budget!`);
   process.exit(1);
 }

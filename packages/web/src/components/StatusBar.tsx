@@ -1,6 +1,7 @@
+import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { RepoInfo } from '@shared/types';
-import { GitBranchIcon } from './Icons';
+import { GitBranchIcon, XIcon } from './Icons';
 
 interface Props {
   activeRepo?: RepoInfo;
@@ -9,6 +10,14 @@ interface Props {
   cursorCol: number;
   language: string;
   connected: boolean;
+  tabSize?: number;
+  wordWrap?: boolean;
+  contextPills?: Array<{ label: string; text: string }>;
+  onJumpLine?: () => void;
+  onToggleTabSize?: () => void;
+  onToggleWrap?: () => void;
+  onRemovePill?: (label: string) => void;
+  onClearPills?: () => void;
 }
 
 export function StatusBar({
@@ -18,9 +27,33 @@ export function StatusBar({
   cursorCol,
   language,
   connected,
+  tabSize = 2,
+  wordWrap = false,
+  contextPills = [],
+  onJumpLine,
+  onToggleTabSize,
+  onToggleWrap,
+  onRemovePill,
+  onClearPills,
 }: Props): JSX.Element {
+  const [pillsOpen, setPillsOpen] = useState(false);
+
+  useEffect(() => {
+    if (!pillsOpen) return;
+    const close = () => setPillsOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPillsOpen(false);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [pillsOpen]);
+
   return (
-    <footer class="status-bar">
+    <footer class="status-bar" style={{ position: 'relative' }}>
       <div class="status-group">
         {activeRepo ? (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
@@ -38,17 +71,50 @@ export function StatusBar({
         ) : (
           <span>{totalRepos > 0 ? `${totalRepos} repos` : 'AGY Studio'}</span>
         )}
+        {contextPills.length > 0 && (
+          <span
+            class="status-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPillsOpen((v) => !v);
+            }}
+            data-tip="查看或管理已附加的 AI 引用上下文"
+          >
+            📎 {contextPills.length} 引用
+          </span>
+        )}
+        {pillsOpen && contextPills.length > 0 && (
+          <div
+            class="context-menu"
+            style={{ position: 'absolute', left: '12px', bottom: '24px', minWidth: '230px', zIndex: 999 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {contextPills.map((p) => (
+              <div key={p.label} class="context-menu-item" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.label}</span>
+                <button class="tab-icon-btn" onClick={() => onRemovePill?.(p.label)}><XIcon size={10} /></button>
+              </div>
+            ))}
+            <div class="context-menu-sep" />
+            <button class="context-menu-item danger" onClick={() => { onClearPills?.(); setPillsOpen(false); }}>清空全部引用</button>
+          </div>
+        )}
       </div>
 
       <div class="status-group">
         {language && <span class="status-secondary" style={{ textTransform: 'uppercase' }}>{language}</span>}
-        <span data-tip="当前光标行号与列号">
+        <span class="status-btn" onClick={onJumpLine} data-tip="点击跳行 (⌃G)">
           Ln {cursorLine}, Col {cursorCol}
         </span>
-        <span class="status-secondary" data-tip="快捷键：⌘W/⌥W 关闭标签 · ⌘F 文内搜索 · ⇧⌥F 格式化">UTF-8</span>
+        <span class="status-btn status-secondary" onClick={onToggleTabSize} data-tip="切换缩进 2 / 4 空格">
+          Spaces: {tabSize}
+        </span>
+        <span class="status-btn status-secondary" onClick={onToggleWrap} data-tip="切换自动换行">
+          {wordWrap ? 'Wrap: On' : 'Wrap: Off'}
+        </span>
         <span
           style={{ color: connected ? 'var(--success)' : 'var(--warning)' }}
-          data-tip={connected ? '已通过原生 MCP App 协议连接本地引擎（零端口、低占用）' : '独立预览模式'}
+          data-tip={connected ? 'MCP App 原生连接' : '独立预览模式'}
         >
           ● {connected ? 'MCP' : 'Preview'}
         </span>

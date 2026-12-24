@@ -49,6 +49,7 @@ export interface EditorFeatureSettings {
   diffLayout: DiffLayoutMode;
   changesViewMode: ChangesViewMode;
   autoRevealFile: boolean;
+  autoSave: boolean;
 }
 
 export const DEFAULT_SETTINGS: EditorFeatureSettings = {
@@ -77,6 +78,7 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   diffLayout: 'split',
   changesViewMode: 'list',
   autoRevealFile: true,
+  autoSave: false,
 };
 
 export interface PersistedState {
@@ -352,10 +354,61 @@ export interface TerminalPollResult {
   cleared?: boolean;
 }
 
+export interface DefinitionLocation {
+  absPath: string;
+  relPath: string;
+  line: number;
+  col: number;
+  preview: string;
+  docComment?: string;
+}
+
+export interface DefinitionResult {
+  locations: DefinitionLocation[];
+  symbol?: string;
+}
+
+export interface SymbolItem {
+  name: string;
+  kind: 'function' | 'class' | 'interface' | 'type' | 'const' | 'method' | 'section';
+  line: number;
+  detail?: string;
+}
+
+export interface GitGutterChange {
+  kind: 'add' | 'mod' | 'del';
+  startLine: number;
+  endLine: number;
+}
+
+export interface AgentActivityItem {
+  absPath: string;
+  action: 'edit' | 'create' | 'read';
+  workspacePaths?: string[];
+  ts: number;
+}
+
+export interface AgentActivityResult {
+  items: AgentActivityItem[];
+  latestTs: number;
+}
+
+export interface ResolvedPathResult {
+  absPath: string;
+  projectId: string | null;
+  repoPath?: string;
+  rootPath?: string;
+  isExternalTemp: boolean;
+  suggestedParent?: string;
+  state?: PersistedState;
+}
+
 export interface OpenToolResult {
   workspacePath?: string;
   tab?: ActivityTab;
   file?: string;
+  line?: number;
+  mode?: 'edit' | 'diff';
   state: PersistedState;
   initialSnapshot?: ProjectSnapshot | null;
   initialRootDirs?: Record<string, FileTreeNode[]>;

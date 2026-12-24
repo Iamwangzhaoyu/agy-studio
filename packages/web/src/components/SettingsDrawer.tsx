@@ -38,6 +38,7 @@ const FEATURE_TOGGLES: Array<{ key: keyof EditorFeatureSettings; label: I18nKey 
   { key: 'hygieneGuard', label: 'featHygieneGuard' },
   { key: 'wordWrap', label: 'featWordWrap' },
   { key: 'autoRevealFile', label: 'featAutoReveal' },
+  { key: 'autoSave', label: 'featAutoSave' as I18nKey },
 ];
 
 export function SettingsDrawer({
