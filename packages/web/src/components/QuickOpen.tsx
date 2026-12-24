@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { Locale, SymbolItem } from '@shared/types';
+import type { Locale, SymbolItem, WorkspaceSymbolItem } from '@shared/types';
 import { bridge } from '../api';
 import { t } from '../i18n';
 import { FileIcon } from './Icons';
@@ -31,6 +31,7 @@ interface Props {
   onClose: () => void;
   onSelect: (item: QuickFileItem) => void;
   onSelectSplit?: (item: QuickFileItem, direction: 'horizontal' | 'vertical') => void;
+  onSelectWorkspaceSymbol?: (item: WorkspaceSymbolItem) => void;
   onJumpLine?: (line: number) => void;
 }
 
@@ -98,22 +99,27 @@ export function QuickOpen({
   onClose,
   onSelect,
   onSelectSplit,
+  onSelectWorkspaceSymbol,
   onJumpLine,
 }: Props): JSX.Element {
   const [files, setFiles] = useState<QuickFileItem[]>([]);
   const [symbols, setSymbols] = useState<SymbolItem[]>([]);
+  const [wsSymbols, setWsSymbols] = useState<WorkspaceSymbolItem[]>([]);
+  const [wsLoading, setWsLoading] = useState(false);
   const [query, setQuery] = useState(initialPrefix);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
 
   const trimmed = query.trimStart();
-  const mode: 'file' | 'symbol' | 'line' | 'cmd' = trimmed.startsWith('>')
+  const mode: 'file' | 'symbol' | 'workspaceSymbol' | 'line' | 'cmd' = trimmed.startsWith('>')
     ? 'cmd'
     : trimmed.startsWith('@')
       ? 'symbol'
-      : trimmed.startsWith(':')
-        ? 'line'
-        : 'file';
+      : trimmed.startsWith('#')
+        ? 'workspaceSymbol'
+        : trimmed.startsWith(':')
+          ? 'line'
+          : 'file';
 
   useEffect(() => {
     bridge
@@ -131,6 +137,33 @@ export function QuickOpen({
   }, [mode, activeFilePath]);
 
   const rawBody = mode === 'file' ? trimmed : trimmed.slice(1).trim();
+
+  useEffect(() => {
+    if (mode !== 'workspaceSymbol') return;
+    let cancelled = false;
+    setWsLoading(true);
+    const timer = window.setTimeout(() => {
+      bridge
+        .callTool<{ symbols: WorkspaceSymbolItem[] }>('agy_fs_workspace_symbols', {
+          projectId,
+          query: rawBody || undefined,
+        })
+        .then((res) => {
+          if (!cancelled) setWsSymbols(res.symbols || []);
+        })
+        .catch(() => {
+          if (!cancelled) setWsSymbols([]);
+        })
+        .finally(() => {
+          if (!cancelled) setWsLoading(false);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, projectId, rawBody]);
+
   const lineTargetMatch = mode === 'file' ? /^(.+?):(\d+)$/.exec(rawBody) : null;
   const fileFilter = (lineTargetMatch ? lineTargetMatch[1] : rawBody).trim();
   const explicitLine = lineTargetMatch ? Number(lineTargetMatch[2]) : undefined;
@@ -187,6 +220,21 @@ export function QuickOpen({
     return scored.slice(0, 80);
   }, [mode, symbols, rawBody]);
 
+  const filteredWsSymbols = useMemo(() => {
+    if (mode !== 'workspaceSymbol') return [];
+    if (!rawBody) return wsSymbols.slice(0, 80).map((s) => ({ item: s, indices: [] as number[] }));
+    const scored: Array<{ item: WorkspaceSymbolItem; score: number; indices: number[] }> = [];
+    for (const s of wsSymbols) {
+      const m = fuzzyMatch(rawBody, s.name);
+      if (m) scored.push({ item: s, score: m.score, indices: m.indices });
+      else if (s.relPath.toLowerCase().includes(rawBody.toLowerCase())) {
+        scored.push({ item: s, score: 1, indices: [] });
+      }
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 80);
+  }, [mode, wsSymbols, rawBody]);
+
   const filteredCmds = useMemo(() => {
     if (mode !== 'cmd') return [];
     if (!rawBody) return commands.map((c) => ({ item: c, indices: [] as number[] }));
@@ -204,9 +252,11 @@ export function QuickOpen({
       ? filteredFiles.length
       : mode === 'symbol'
         ? filteredSymbols.length
-        : mode === 'cmd'
-          ? filteredCmds.length
-          : 1;
+        : mode === 'workspaceSymbol'
+          ? filteredWsSymbols.length
+          : mode === 'cmd'
+            ? filteredCmds.length
+            : 1;
 
   useEffect(() => {
     const el = listRef.current?.querySelector('.tree-row.selected') as HTMLElement | null;
@@ -222,6 +272,20 @@ export function QuickOpen({
       onClose();
     } else if (mode === 'symbol' && filteredSymbols[idx]) {
       onJumpLine?.(filteredSymbols[idx].item.line);
+      onClose();
+    } else if (mode === 'workspaceSymbol' && filteredWsSymbols[idx]) {
+      const sym = filteredWsSymbols[idx].item;
+      if (onSelectWorkspaceSymbol) {
+        onSelectWorkspaceSymbol(sym);
+      } else {
+        onSelect({
+          absPath: sym.absPath,
+          relPath: sym.relPath,
+          repoName: sym.repoName || '',
+          repoColor: sym.repoColor || '#6b7280',
+          line: sym.line,
+        });
+      }
       onClose();
     } else if (mode === 'cmd' && filteredCmds[idx]) {
       filteredCmds[idx].item.run();
@@ -242,7 +306,7 @@ export function QuickOpen({
             class="sc-input"
             autoFocus
             value={query}
-            placeholder={`${t(locale, 'quickOpenPlaceholder')}  (@符号 :跳行 >命令 · ⌘↵分屏)`}
+            placeholder={`${t(locale, 'quickOpenPlaceholder')}  (@符号 #全仓符号 :跳行 >命令 · ⌘↵分屏)`}
             onInput={(e) => {
               setQuery((e.target as HTMLInputElement).value);
               setSelectedIdx(0);
@@ -282,6 +346,28 @@ export function QuickOpen({
                   <span class="tree-row-sub" style={{ minWidth: '56px' }}>{s.kind}</span>
                   <span class="tree-row-label">{renderHighlighted(s.name, indices)}</span>
                   <span class="tree-row-sub">:{s.line}</span>
+                </div>
+              ))
+            ))}
+          {mode === 'workspaceSymbol' &&
+            (wsLoading ? (
+              <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>正在扫描工作区符号...</div>
+            ) : filteredWsSymbols.length === 0 ? (
+              <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>无匹配工作区符号</div>
+            ) : (
+              filteredWsSymbols.map(({ item: s, indices }, idx) => (
+                <div
+                  key={`${s.absPath}:${s.name}:${s.line}:${idx}`}
+                  class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
+                  style={{ padding: '0 12px', height: '28px' }}
+                  onClick={() => commitIdx(idx)}
+                >
+                  <span class="repo-dot" style={{ background: s.repoColor || '#6b7280' }} />
+                  <span class="kbd" style={{ fontSize: '9px', minWidth: '48px', textAlign: 'center' }}>{s.kind}</span>
+                  <span class="tree-row-label">
+                    {renderHighlighted(s.name, indices)}
+                    <span class="tree-row-sub">{s.relPath}:{s.line}</span>
+                  </span>
                 </div>
               ))
             ))}

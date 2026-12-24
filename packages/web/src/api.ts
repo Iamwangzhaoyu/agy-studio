@@ -17,9 +17,29 @@ export interface BootStageInfo {
   step: number; // 0: engine, 1: host, 2: workspace, 3: project/git
 }
 
+export interface OutputLogEntry {
+  id: number;
+  time: string;
+  level: 'info' | 'warn' | 'error';
+  source: string;
+  message: string;
+}
+
+const MAX_OUTPUT_LOGS = 120;
+const KEY_OP_TOOLS = new Set([
+  'agy_fs_write_file',
+  'agy_fs_delete',
+  'agy_history_restore',
+  'agy_git_commit',
+  'agy_git_create_tag',
+  'agy_git_checkout',
+  'agy_lsp_install',
+]);
+
 type ToolResultHandler = (payload: OpenToolResult) => void;
 type ThemeChangeHandler = (theme: 'dark' | 'light') => void;
 type StageHandler = (stage: BootStageInfo) => void;
+type OutputLogHandler = (logs: OutputLogEntry[]) => void;
 
 // Zero-zod StandardSchema passthrough to avoid bundling zod v4 (~300KB) into the webview HTML
 const PASSTHROUGH_SCHEMA = {
@@ -207,6 +227,36 @@ class AgyBridge {
     if (next) next();
   }
 
+  private outputLogs: OutputLogEntry[] = [];
+  private outputLogSeq = 0;
+  private outputLogListeners = new Set<OutputLogHandler>();
+
+  getOutputLogs(): OutputLogEntry[] {
+    return this.outputLogs.slice();
+  }
+
+  onOutputLogs(cb: OutputLogHandler): () => void {
+    this.outputLogListeners.add(cb);
+    cb(this.getOutputLogs());
+    return () => this.outputLogListeners.delete(cb);
+  }
+
+  addOutputLog(level: 'info' | 'warn' | 'error', source: string, message: string): void {
+    const now = new Date();
+    const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+    this.outputLogs.push({ id: ++this.outputLogSeq, time, level, source, message });
+    if (this.outputLogs.length > MAX_OUTPUT_LOGS) {
+      this.outputLogs.splice(0, this.outputLogs.length - MAX_OUTPUT_LOGS);
+    }
+    const snap = this.getOutputLogs();
+    for (const fn of this.outputLogListeners) fn(snap);
+  }
+
+  clearOutputLogs(): void {
+    this.outputLogs = [];
+    for (const fn of this.outputLogListeners) fn([]);
+  }
+
   async callTool<T = Record<string, unknown>>(
     name: string,
     args: Record<string, unknown> = {},
@@ -227,9 +277,25 @@ class AgyBridge {
         const res = await this.app!.callServerTool({ name, arguments: args });
         const data = extractStructured<T & { error?: string }>(res);
         if (res.isError || data?.error) {
-          throw new Error(data?.error || `Tool ${name} failed`);
+          const msg = data?.error || `Tool ${name} failed`;
+          if (name !== 'agy_poll_rev' && name !== 'agy_term_poll') {
+            this.addOutputLog('error', name, msg);
+          }
+          throw new Error(msg);
+        }
+        if (KEY_OP_TOOLS.has(name)) {
+          this.addOutputLog('info', name, 'ok');
         }
         return (data ?? {}) as T;
+      } catch (err) {
+        if (name !== 'agy_poll_rev' && name !== 'agy_term_poll') {
+          const msg = err instanceof Error ? err.message : String(err);
+          const last = this.outputLogs[this.outputLogs.length - 1];
+          if (!last || last.source !== name || last.message !== msg) {
+            this.addOutputLog('error', name, msg);
+          }
+        }
+        throw err;
       } finally {
         this.releaseSlot(isTermPoll);
         if (dedupeKey) this.dedupeMap.delete(dedupeKey);

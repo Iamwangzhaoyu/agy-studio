@@ -241,6 +241,39 @@ export function SettingsDrawer({
                 }}
               />
             </div>
+
+            <label class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
+              <span>{locale === 'zh-CN' ? '显示空白字符 (点/箭头)' : 'Render Whitespace'}</span>
+              <span class={`mac-switch ${settings.renderWhitespace ? 'on' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.renderWhitespace)}
+                  onChange={(e) =>
+                    onUpdateSettings({ renderWhitespace: (e.target as HTMLInputElement).checked })
+                  }
+                />
+                <span class="mac-switch-thumb" />
+              </span>
+            </label>
+
+            <div class="toggle-row">
+              <span>{locale === 'zh-CN' ? '列参考标尺' : 'Column Ruler'}</span>
+              <select
+                class="sc-input"
+                style={{ width: '120px' }}
+                value={String(settings.rulerColumn || 0)}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    rulerColumn: Number((e.target as HTMLSelectElement).value) as 0 | 80 | 100 | 120,
+                  })
+                }
+              >
+                <option value="0">{locale === 'zh-CN' ? '关闭' : 'Off'}</option>
+                <option value="80">80</option>
+                <option value="100">100</option>
+                <option value="120">120</option>
+              </select>
+            </div>
           </div>
 
           <div class="settings-section-title">

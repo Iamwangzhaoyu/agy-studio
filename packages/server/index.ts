@@ -1,7 +1,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import os from 'node:os';
+import path from 'node:path';
 import { FsEngine } from './fs-engine';
+import { FsWatcher } from './fs-watcher';
 import { GitEngine } from './git-engine';
+import { HistoryEngine } from './history-engine';
 import { LspEngine, type LspEngineOptions } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
 import { registerAgyStudioCapabilities, type ServerServices } from './register-tools';
@@ -18,10 +22,14 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
   mcp: McpServer;
   services: ServerServices;
 } {
-  const state = new StateStore(options.dataDir);
+  const effectiveDataDir =
+    options.dataDir || path.join(os.homedir(), '.gemini', 'agy-studio-data');
+  const state = new StateStore(effectiveDataDir);
   const queue = new RepoWriteQueue();
   const git = new GitEngine(state, queue);
-  const fs = new FsEngine(state);
+  const history = new HistoryEngine(effectiveDataDir);
+  const fs = new FsEngine(state, history);
+  const watcher = new FsWatcher();
   const terminal = new TerminalEngine(state);
   const lsp = new LspEngine(state, options.lspOptions);
 
@@ -38,7 +46,7 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
     },
   );
 
-  const services: ServerServices = { state, queue, git, fs, terminal, lsp };
+  const services: ServerServices = { state, queue, git, fs, terminal, lsp, watcher, history };
   registerAgyStudioCapabilities(mcp, services, options.htmlPath);
   return { mcp, services };
 }
@@ -61,6 +69,7 @@ if (isDirectRun) {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const { mcp, services } = createAgyStudioServer({ dataDir });
   const cleanup = () => {
+    services.watcher.disposeAll();
     services.terminal.disposeAll();
     services.lsp.disposeAll();
   };

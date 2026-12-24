@@ -1211,20 +1211,21 @@ export class GitEngine {
     author: string;
     date: string;
     timestamp: number;
+    parents: string[];
   }>> {
     const realRepo = this.ensureRepoAllowed(repoPath);
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const SEP = '\x1f';
     const res = await execGit({
       cwd: realRepo,
-      args: ['log', `-n`, String(safeLimit), `--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at`],
+      args: ['log', `-n`, String(safeLimit), `--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at${SEP}%P`],
     });
     if (res.code !== 0 || !res.stdout.trim()) return [];
     return res.stdout
       .trim()
       .split('\n')
       .map((line) => {
-        const [hash, shortHash, subject, author, date, ts] = line.split(SEP);
+        const [hash, shortHash, subject, author, date, ts, parentsRaw] = line.split(SEP);
         return {
           hash: hash || '',
           shortHash: shortHash || (hash || '').slice(0, 7),
@@ -1232,6 +1233,51 @@ export class GitEngine {
           author: author || '',
           date: date || '',
           timestamp: Number(ts) || 0,
+          parents: parentsRaw ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [],
+        };
+      })
+      .filter((c) => Boolean(c.hash));
+  }
+
+  async getFileHistory(repoPath: string, relPath: string, limit = 30): Promise<Array<{
+    hash: string;
+    shortHash: string;
+    subject: string;
+    author: string;
+    date: string;
+    timestamp: number;
+    parents: string[];
+  }>> {
+    const { realRepo } = this.ensureFileInRepo(repoPath, relPath);
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const SEP = '\x1f';
+    const gitRel = relPath.replace(/\\/g, '/');
+    const res = await execGit({
+      cwd: realRepo,
+      args: [
+        'log',
+        '--follow',
+        '-n',
+        String(safeLimit),
+        `--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at${SEP}%P`,
+        '--',
+        gitRel,
+      ],
+    });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+    return res.stdout
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const [hash, shortHash, subject, author, date, ts, parentsRaw] = line.split(SEP);
+        return {
+          hash: hash || '',
+          shortHash: shortHash || (hash || '').slice(0, 7),
+          subject: subject || '',
+          author: author || '',
+          date: date || '',
+          timestamp: Number(ts) || 0,
+          parents: parentsRaw ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [],
         };
       })
       .filter((c) => Boolean(c.hash));
@@ -1386,6 +1432,25 @@ export class GitEngine {
     }
     return this.queue.enqueue(realRepo, async () => {
       const res = await execGit({ cwd: realRepo, args: ['revert', '--no-edit', commitHash] });
+      return toActionResult(res);
+    });
+  }
+
+  async createTag(repoPath: string, tagName: string, targetRef = 'HEAD', message?: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const clean = tagName.trim();
+    if (!clean || clean.startsWith('-') || clean.includes('..') || !/^[A-Za-z0-9._/-]+$/.test(clean)) {
+      throw new Error('Invalid tag name');
+    }
+    const cleanTarget = (targetRef || 'HEAD').trim();
+    if (!cleanTarget || cleanTarget.startsWith('-') || !/^[A-Za-z0-9._/^~@-]+$/.test(cleanTarget)) {
+      throw new Error('Invalid target reference');
+    }
+    return this.queue.enqueue(realRepo, async () => {
+      const args = message?.trim()
+        ? ['tag', '-a', '-m', message.trim(), '--', clean, cleanTarget]
+        : ['tag', '--', clean, cleanTarget];
+      const res = await execGit({ cwd: realRepo, args });
       return toActionResult(res);
     });
   }

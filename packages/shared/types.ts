@@ -53,6 +53,8 @@ export interface EditorFeatureSettings {
   autoSave: boolean;
   stickyScroll: boolean;
   lspEnabled: boolean;
+  renderWhitespace: boolean;
+  rulerColumn: 0 | 80 | 100 | 120;
 }
 
 export const DEFAULT_SETTINGS: EditorFeatureSettings = {
@@ -85,6 +87,8 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   autoSave: false,
   stickyScroll: true,
   lspEnabled: true,
+  renderWhitespace: false,
+  rulerColumn: 0,
 };
 
 export interface RecentProjectEntry {
@@ -190,6 +194,28 @@ export interface FileReadResult {
   largeFileMode?: boolean;
   superLongLine?: boolean;
   draft?: DraftEntry | null;
+  editorConfig?: EditorConfigSettings | null;
+}
+
+export interface EditorConfigSettings {
+  indentStyle?: 'space' | 'tab';
+  indentSize?: number;
+  trimTrailingWhitespace?: boolean;
+  insertFinalNewline?: boolean;
+}
+
+export interface HistoryEntry {
+  id: string;
+  timestamp: number;
+  size: number;
+  sha256: string;
+}
+
+export interface WorkspaceSymbolItem extends SymbolItem {
+  absPath: string;
+  relPath: string;
+  repoName?: string;
+  repoColor?: string;
 }
 
 export interface FileWriteResult {
@@ -522,6 +548,7 @@ export interface CommitLogItem {
   author: string;
   date: string;
   timestamp: number;
+  parents?: string[];
 }
 
 export interface CommitFileChange {

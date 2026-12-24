@@ -13,7 +13,9 @@ import {
   resolveSmartProjectRoot,
 } from './discovery';
 import { FsEngine } from './fs-engine';
+import { FsWatcher } from './fs-watcher';
 import { GitEngine } from './git-engine';
+import type { HistoryEngine } from './history-engine';
 import type { LspEngine } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots } from './security';
@@ -48,6 +50,8 @@ export interface ServerServices {
   fs: FsEngine;
   terminal: TerminalEngine;
   lsp: LspEngine;
+  watcher: FsWatcher;
+  history: HistoryEngine;
 }
 
 function okResult<T extends Record<string, unknown>>(data: T) {
@@ -164,7 +168,7 @@ export function registerAgyStudioCapabilities(
   services: ServerServices,
   htmlPathOverride?: string,
 ): void {
-  const { state, git, fs: fsEngine, terminal, lsp } = services;
+  const { state, git, fs: fsEngine, terminal, lsp, watcher, history } = services;
 
   const extractWordAt = (absPath: string, line1: number, col1: number): string | undefined => {
     try {
@@ -568,6 +572,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       invalidateDiscoveryCache(args.projectId);
       invalidateWarmCache(args.projectId);
+      watcher.unwatchProject(args.projectId);
       return okResult({ state: state.removeProject(args.projectId) });
     },
   );
@@ -619,6 +624,8 @@ export function registerAgyStudioCapabilities(
             trimTrailingWhitespace: z.boolean().optional(),
             stickyScroll: z.boolean().optional(),
             lspEnabled: z.boolean().optional(),
+            renderWhitespace: z.boolean().optional(),
+            rulerColumn: z.union([z.literal(0), z.literal(80), z.literal(100), z.literal(120)]).optional(),
           })
           .strict(),
       },
@@ -642,7 +649,14 @@ export function registerAgyStudioCapabilities(
       try {
         const project = state.getProject(args.projectId);
         if (!project) return okResult({ rev: '', exists: false });
-        return okResult({ rev: computeProjectRev(project), exists: true });
+        watcher.watchProject(project.id, project.roots);
+        const wRev = watcher.getRev(project.id);
+        const diskRev = computeProjectRev(project);
+        return okResult({
+          rev: `${diskRev}:${wRev}`,
+          exists: true,
+          recentChanges: watcher.getRecentChanges(project.id),
+        });
       } catch (err) {
         return errResult(err);
       }
@@ -1257,15 +1271,16 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_fs_delete',
     {
-      description: 'Delete a file or folder inside project root',
+      description: 'Delete a file or folder inside project root (moves to Trash by default)',
       inputSchema: {
         absPath: z.string().min(1),
+        permanent: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const res = fsEngine.deleteEntry(args.absPath);
+        const res = fsEngine.deleteEntry(args.absPath, { permanent: args.permanent });
         invalidateWarmCache();
         return okResult(res);
       } catch (err) {
@@ -2332,6 +2347,141 @@ export function registerAgyStudioCapabilities(
           4000,
         );
         if (res.applied) invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- Batch 6: Local History, Workspace Symbols, File Git History & Tags (APP_ONLY_META) ---
+
+  mcp.registerTool(
+    'agy_history_list',
+    {
+      description: 'List local history snapshots for a file inside allowed project roots',
+      inputSchema: {
+        absPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const real = assertWithinAllowedRoots(args.absPath, state.getAllAllowedRoots());
+        const entries = history.list(real);
+        return okResult({ absPath: real, entries });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_history_read',
+    {
+      description: 'Read a specific local history snapshot content for a file',
+      inputSchema: {
+        absPath: z.string().min(1),
+        id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const real = assertWithinAllowedRoots(args.absPath, state.getAllAllowedRoots());
+        const snap = history.read(real, args.id);
+        if (!snap) throw new Error(`History snapshot not found: ${args.id}`);
+        return okResult({ absPath: real, entry: snap.entry, content: snap.content });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_history_restore',
+    {
+      description: 'Restore a file from a specific local history snapshot (saves current version as snapshot first)',
+      inputSchema: {
+        absPath: z.string().min(1),
+        id: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const real = assertWithinAllowedRoots(args.absPath, state.getAllAllowedRoots());
+        const snap = history.read(real, args.id);
+        if (!snap) throw new Error(`History snapshot not found: ${args.id}`);
+        const res = fsEngine.writeFile({ absPath: real, content: snap.content, force: true });
+        invalidateWarmCache();
+        return okResult({ ok: res.ok, sha256: res.sha256, mtimeMs: res.mtimeMs, restoredId: args.id });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_workspace_symbols',
+    {
+      description: 'Scan workspace source files for exported symbols, classes, interfaces, and functions',
+      inputSchema: {
+        projectId: z.string().min(1),
+        query: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const project = state.getProject(args.projectId);
+        if (!project) throw new Error(`Project not found: ${args.projectId}`);
+        const symbols = fsEngine.listWorkspaceSymbols(project, args.query ?? '', args.limit ?? 200);
+        return okResult({ symbols });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_file_history',
+    {
+      description: 'List Git commit history for a single file (using --follow)',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        relPath: z.string().min(1),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const commits = await git.getFileHistory(args.repoPath, args.relPath, args.limit ?? 30);
+        return okResult({ commits });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_create_tag',
+    {
+      description: 'Create a lightweight or annotated Git tag on a commit',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        tagName: z.string().min(1),
+        targetRef: z.string().optional(),
+        message: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.createTag(args.repoPath, args.tagName, args.targetRef || 'HEAD', args.message);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);

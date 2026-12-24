@@ -39,6 +39,8 @@ interface Props {
   saveAllNonce?: number;
   diffFileCounter?: { current: number; total: number };
   onNavigateDiffFile?: (delta: -1 | 1) => void;
+  isViewed?: boolean;
+  onToggleViewed?: () => void;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
@@ -127,6 +129,8 @@ export function DiffEditor({
   saveAllNonce = 0,
   diffFileCounter,
   onNavigateDiffFile,
+  isViewed = false,
+  onToggleViewed,
   isDark,
   settings,
   onUpdateSettings,
@@ -930,6 +934,16 @@ export function DiffEditor({
               {saving ? t(locale, 'saving') : t(locale, 'save')}
             </button>
           )}
+          {onToggleViewed && (
+            <button
+              class={`btn-secondary ${isViewed ? 'diff-viewed-active' : ''}`}
+              style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+              data-tip="标记当前文件是否已审阅"
+              onClick={onToggleViewed}
+            >
+              {isViewed ? '✓ 已审阅' : '已审阅'}
+            </button>
+          )}
           <button
             class={`icon-btn ${swapped ? 'active' : ''}`}
             data-tip={swapped ? '还原左右对比顺序' : '左右互换 (Swap Left/Right，只读预览)'}
@@ -1019,9 +1033,101 @@ export function DiffEditor({
       {diff.conflicted && (
         <div class="conflict-bar">
           <strong>⚠️ {t(locale, 'mergeConflicts')} ({diff.conflicts.length})</strong>
+          {diff.conflicts.length > 0 && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px', padding: '0 6px' }}
+                data-tip="跳转到上一个冲突块"
+                onClick={() => {
+                  const cur = getCurrentSourceLine() || 1;
+                  const prev = [...diff.conflicts].reverse().find((b) => b.startLine < cur) || diff.conflicts[diff.conflicts.length - 1];
+                  if (prev) scrollToLineBuffered(prev.startLine, 0.25);
+                }}
+              >
+                ↑
+              </button>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px', padding: '0 6px' }}
+                data-tip="跳转到下一个冲突块"
+                onClick={() => {
+                  const cur = getCurrentSourceLine() || 1;
+                  const next = diff.conflicts.find((b) => b.startLine > cur) || diff.conflicts[0];
+                  if (next) scrollToLineBuffered(next.startLine, 0.25);
+                }}
+              >
+                ↓
+              </button>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px' }}
+                onClick={() =>
+                  onRequestConfirm({
+                    title: '全部保留本地版本',
+                    message: `确定将 "${fileName}" 中的全部 ${diff.conflicts.length} 个冲突块统一保留为本地 (Current) 版本吗？`,
+                    confirmLabel: '全部保留本地',
+                    danger: true,
+                    onConfirm: async () => {
+                      try {
+                        for (let i = diff.conflicts.length - 1; i >= 0; i--) {
+                          await bridge.callTool('agy_git_resolve_conflict', {
+                            repoPath,
+                            relPath,
+                            blockIndex: 0,
+                            choice: 'current',
+                          });
+                        }
+                        onToast('已全部保留本地版本', 'success');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                      } finally {
+                        onMutated();
+                        await loadDiff();
+                      }
+                    },
+                  })
+                }
+              >
+                全部保留本地
+              </button>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px' }}
+                onClick={() =>
+                  onRequestConfirm({
+                    title: '全部采纳传入版本',
+                    message: `确定将 "${fileName}" 中的全部 ${diff.conflicts.length} 个冲突块统一采纳为传入 (Incoming) 版本吗？`,
+                    confirmLabel: '全部采纳传入',
+                    danger: true,
+                    onConfirm: async () => {
+                      try {
+                        for (let i = diff.conflicts.length - 1; i >= 0; i--) {
+                          await bridge.callTool('agy_git_resolve_conflict', {
+                            repoPath,
+                            relPath,
+                            blockIndex: 0,
+                            choice: 'incoming',
+                          });
+                        }
+                        onToast('已全部采纳传入版本', 'success');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                      } finally {
+                        onMutated();
+                        await loadDiff();
+                      }
+                    },
+                  })
+                }
+              >
+                全部采纳传入
+              </button>
+            </div>
+          )}
           {diff.conflicts.map((blk) => (
             <div key={blk.index} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-              <span class="kbd">
+              <span class="kbd" style={{ cursor: 'pointer' }} onClick={() => scrollToLineBuffered(blk.startLine, 0.25)}>
                 #{blk.index + 1} L{blk.startLine}
               </span>
               <button

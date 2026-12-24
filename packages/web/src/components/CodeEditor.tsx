@@ -33,6 +33,7 @@ import {
   buildGitGutter,
   buildGlobalSearchHighlight,
   buildInternalDragGuard,
+  buildWhitespaceExtension,
   compileGlobalSearchRegex,
   dedupSelectedLines,
   getLanguageExtension,
@@ -48,6 +49,7 @@ import {
   setGitGutterEffect,
   setGlobalSearchEffect,
   sortSelectedLines,
+  sortSelectedLinesDesc,
   transformSelectionCase,
   type GlobalSearchHighlightSpec,
 } from '../extensions/cursorExtras';
@@ -90,6 +92,13 @@ interface Props {
   onFindReferences?: (line: number, col: number, word: string, anchor?: { x: number; y: number }) => void;
   onLspStatusChange?: (status: { active: boolean; langGroup?: string }) => void;
   onRenameFilesMutated?: () => void;
+  onDiagnosticsChange?: (absPath: string, relPath: string, diags: EditorDiagnostic[]) => void;
+  onOpenLocalHistory?: (absPath: string, relPath: string) => void;
+  onOpenGitFileHistory?: (repoPath: string, relPath: string, absPath: string) => void;
+  onDocSyncOut?: (absPath: string, content: string, sha256?: string, saved?: boolean) => void;
+  docSyncIn?: { absPath: string; content: string; sha256?: string; saved?: boolean; nonce: number } | null;
+  onNextSearchMatch?: () => void;
+  onPrevSearchMatch?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -124,6 +133,13 @@ export function CodeEditor({
   onFindReferences,
   onLspStatusChange,
   onRenameFilesMutated,
+  onDiagnosticsChange,
+  onOpenLocalHistory,
+  onOpenGitFileHistory,
+  onDocSyncOut,
+  docSyncIn = null,
+  onNextSearchMatch,
+  onPrevSearchMatch,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
@@ -156,8 +172,53 @@ export function CodeEditor({
   const themeComp = useRef(new Compartment());
   const wrapComp = useRef(new Compartment());
   const tabSizeComp = useRef(new Compartment());
+  const wsComp = useRef(new Compartment());
   const phrasesComp = useRef(new Compartment());
   const extrasComp = useRef(new Compartment());
+  const lastMouseCoordsRef = useRef<{ x: number; y: number } | null>(null);
+  const lastCmdLinkRangeRef = useRef<{ from: number; to: number } | null>(null);
+  const diagListRef = useRef<EditorDiagnostic[]>([]);
+  const gutterDragAnchorLineRef = useRef<number | null>(null);
+  const docSyncTimerRef = useRef<number | null>(null);
+  const lastDocSyncNonceRef = useRef(0);
+  const applyingSyncRef = useRef(false);
+  const normalHoverTimerRef = useRef<number | null>(null);
+  const onDiagnosticsChangeRef = useRef(onDiagnosticsChange);
+  onDiagnosticsChangeRef.current = onDiagnosticsChange;
+  const onDocSyncOutRef = useRef(onDocSyncOut);
+  onDocSyncOutRef.current = onDocSyncOut;
+  const onNextSearchMatchRef = useRef(onNextSearchMatch);
+  onNextSearchMatchRef.current = onNextSearchMatch;
+  const onPrevSearchMatchRef = useRef(onPrevSearchMatch);
+  onPrevSearchMatchRef.current = onPrevSearchMatch;
+
+  // Receive live split-pane edits from another pane viewing the same file
+  useEffect(() => {
+    if (!docSyncIn || docSyncIn.absPath !== absPath || docSyncIn.nonce === lastDocSyncNonceRef.current) return;
+    lastDocSyncNonceRef.current = docSyncIn.nonce;
+    const v = viewRef.current;
+    if (docSyncIn.saved) {
+      if (docSyncIn.sha256) shaRef.current = docSyncIn.sha256;
+      diskContentRef.current = docSyncIn.content;
+      setDirty(false);
+      dirtyRef.current = false;
+      onDirtyChange(false);
+      setDiskConflict(null);
+      setRecoveredDraft(false);
+    }
+    if (v && v.state.doc.toString() !== docSyncIn.content) {
+      const curPos = Math.min(v.state.selection.main.head, docSyncIn.content.length);
+      applyingSyncRef.current = true;
+      try {
+        v.dispatch({
+          changes: { from: 0, to: v.state.doc.length, insert: docSyncIn.content },
+          selection: { anchor: curPos },
+        });
+      } finally {
+        applyingSyncRef.current = false;
+      }
+    }
+  }, [docSyncIn?.nonce]);
 
   const [fileInfo, setFileInfo] = useState<FileReadResult | null>(null);
   const [loading, setLoading] = useState(true);
@@ -366,6 +427,8 @@ export function CodeEditor({
   }, [absPath, reloadNonce]);
 
   const applyDiagnostics = (list: EditorDiagnostic[]) => {
+    diagListRef.current = list || [];
+    onDiagnosticsChangeRef.current?.(absPath, relPath, diagListRef.current);
     const view = viewRef.current;
     if (!settingsRef.current.errorLens) {
       if (view) view.dispatch({ effects: setDiagnosticsEffect.of([]) });
@@ -515,11 +578,48 @@ export function CodeEditor({
     }
   };
 
+  const handleFormatSelection = async () => {
+    const view = viewRef.current;
+    if (!view || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
+    const sel = view.state.selection.main;
+    if (sel.empty) {
+      await handleFormat(false);
+      return;
+    }
+    const selected = view.state.sliceDoc(sel.from, sel.to);
+    setFormatting(true);
+    try {
+      const res = await bridge.callTool<FormatFileResult>('agy_fs_format', {
+        absPath,
+        content: selected,
+      });
+      if (!res.ok || typeof res.formatted !== 'string') {
+        onToast(res.error || '选区格式化失败', 'error');
+        return;
+      }
+      const next = res.formatted.replace(/\n$/, '');
+      if (next !== selected) {
+        view.dispatch({
+          changes: { from: sel.from, to: sel.to, insert: next },
+          selection: { anchor: sel.from, head: sel.from + next.length },
+        });
+        onToast('已格式化选中区域', 'success');
+      } else {
+        onToast('选中区域无需格式化', 'info');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setFormatting(false);
+    }
+  };
+
   const handleSave = async (force = false) => {
     const view = viewRef.current;
     if (!view || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
     let content = view.state.doc.toString();
-    if (settingsRef.current.trimTrailingWhitespace && !force) {
+    const shouldTrim = fileInfo.editorConfig?.trimTrailingWhitespace ?? settingsRef.current.trimTrailingWhitespace;
+    if (shouldTrim && !force) {
       const trimmed = content.replace(/[ \t]+$/gm, '');
       if (trimmed !== content) {
         const curPos = Math.min(view.state.selection.main.head, trimmed.length);
@@ -529,6 +629,15 @@ export function CodeEditor({
         });
         content = trimmed;
       }
+    }
+    if (fileInfo.editorConfig?.insertFinalNewline && !force && content.length > 0 && !content.endsWith('\n')) {
+      const withNl = `${content}\n`;
+      const curPos = view.state.selection.main.head;
+      view.dispatch({
+        changes: { from: view.state.doc.length, to: view.state.doc.length, insert: '\n' },
+        selection: { anchor: curPos },
+      });
+      content = withNl;
     }
     if (settingsRef.current.formatOnSave && !force) {
       const formatted = await handleFormat(true);
@@ -560,6 +669,7 @@ export function CodeEditor({
       setRecoveredDraft(false);
       setDirty(false);
       onDirtyChange(false);
+      onDocSyncOutRef.current?.(absPath, diskContentRef.current, shaRef.current, true);
       onSaved();
       if (lspActiveRef.current) {
         void bridge
@@ -727,6 +837,8 @@ export function CodeEditor({
       case 'lower': transformSelectionCase(v, 'lower'); break;
       case 'camelSnake': transformSelectionCase(v, 'camelSnake'); break;
       case 'sortLines': sortSelectedLines(v); break;
+      case 'sortLinesDesc': sortSelectedLinesDesc(v); break;
+      case 'formatSelection': void handleFormatSelection(); return;
       case 'dedupLines': dedupSelectedLines(v); break;
       case 'joinLines': joinSelectedLines(v); break;
       case 'rename': openRenameAtCursor(v); break;
@@ -843,6 +955,50 @@ export function CodeEditor({
           },
         },
         {
+          key: 'F8',
+          run: (v) => {
+            const list = diagListRef.current;
+            if (!list.length) return false;
+            const curLine = v.state.doc.lineAt(v.state.selection.main.head).number;
+            const next = list.find((d) => d.line > curLine) || list[0];
+            if (!next || next.line < 1 || next.line > v.state.doc.lines) return false;
+            const ln = v.state.doc.line(next.line);
+            const pos = ln.from + Math.max(0, Math.min(ln.length, (next.col || 1) - 1));
+            v.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
+            return true;
+          },
+        },
+        {
+          key: 'Shift-F8',
+          run: (v) => {
+            const list = diagListRef.current;
+            if (!list.length) return false;
+            const curLine = v.state.doc.lineAt(v.state.selection.main.head).number;
+            const prev = [...list].reverse().find((d) => d.line < curLine) || list[list.length - 1];
+            if (!prev || prev.line < 1 || prev.line > v.state.doc.lines) return false;
+            const ln = v.state.doc.line(prev.line);
+            const pos = ln.from + Math.max(0, Math.min(ln.length, (prev.col || 1) - 1));
+            v.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) });
+            return true;
+          },
+        },
+        {
+          key: 'F4',
+          run: () => {
+            if (!onNextSearchMatchRef.current) return false;
+            onNextSearchMatchRef.current();
+            return true;
+          },
+        },
+        {
+          key: 'Shift-F4',
+          run: () => {
+            if (!onPrevSearchMatchRef.current) return false;
+            onPrevSearchMatchRef.current();
+            return true;
+          },
+        },
+        {
           key: 'F12',
           run: (v) => {
             if (!onGotoDefRef.current) return false;
@@ -950,9 +1106,12 @@ export function CodeEditor({
         }
       }
       const isId = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
-      if (col < text.length && isId(text[col])) {
-        let s = col;
-        let e = col;
+      let pivot = -1;
+      if (col < text.length && isId(text[col])) pivot = col;
+      else if (col > 0 && isId(text[col - 1])) pivot = col - 1;
+      if (pivot >= 0) {
+        let s = pivot;
+        let e = pivot;
         while (s > 0 && isId(text[s - 1])) s--;
         while (e < text.length && isId(text[e])) e++;
         if (e - s >= 2) return { from: ln.from + s, to: ln.from + e };
@@ -960,11 +1119,24 @@ export function CodeEditor({
       return null;
     };
 
+    const applyCmdLink = (v: EditorView, linkRange: { from: number; to: number }) => {
+      const prev = lastCmdLinkRangeRef.current;
+      v.dom.classList.add('cm-cmd-pointer');
+      v.contentDOM.style.cursor = 'pointer';
+      if (!prev || prev.from !== linkRange.from || prev.to !== linkRange.to) {
+        lastCmdLinkRangeRef.current = linkRange;
+        v.dispatch({ effects: setCmdLinkEffect.of(linkRange) });
+      }
+    };
+
     const clearCmdHover = (v?: EditorView | null) => {
       const target = v || viewRef.current;
+      const had = lastCmdLinkRangeRef.current !== null;
+      lastCmdLinkRangeRef.current = null;
       if (target) {
         target.dom.classList.remove('cm-cmd-pointer');
-        target.dispatch({ effects: setCmdLinkEffect.of(null) });
+        target.contentDOM.style.cursor = '';
+        if (had) target.dispatch({ effects: setCmdLinkEffect.of(null) });
       }
     };
 
@@ -984,29 +1156,74 @@ export function CodeEditor({
         return false;
       },
       mousemove: (e, v) => {
+        lastMouseCoordsRef.current = { x: e.clientX, y: e.clientY };
         if (hoverTimerRef.current) {
           window.clearTimeout(hoverTimerRef.current);
           hoverTimerRef.current = null;
         }
+        if (normalHoverTimerRef.current) {
+          window.clearTimeout(normalHoverTimerRef.current);
+          normalHoverTimerRef.current = null;
+        }
+        const cx = e.clientX;
+        const cy = e.clientY;
         if (!(e.metaKey || e.ctrlKey) || fileInfo.largeFileMode) {
           if (cmdKeyHeldRef.current) {
             cmdKeyHeldRef.current = false;
             clearCmdHover(v);
           }
-          if (hoverDef) setHoverDef(null);
+          setHoverDef(null);
+          // Ordinary hover (without Cmd): after 550ms show lightweight LSP type/JSDoc hover card if LSP is active
+          if (
+            !fileInfo.largeFileMode &&
+            settingsRef.current.lspEnabled !== false &&
+            lspActiveRef.current &&
+            LSP_SUPPORTED_LANGS.has(fileInfo.language)
+          ) {
+            normalHoverTimerRef.current = window.setTimeout(() => {
+              const pos = v.posAtCoords({ x: cx, y: cy });
+              if (pos === null) return;
+              const range = resolveCmdLinkRange(v, pos);
+              if (!range) return;
+              const ln = v.state.doc.lineAt(pos);
+              const col = pos - ln.from + 1;
+              const hoverSeq = ++hoverSeqRef.current;
+              const vw = window.innerWidth || 960;
+              const cardX = Math.max(10, Math.min(cx, vw - 340));
+              const cardY = Math.max(40, cy + 16);
+              void bridge
+                .callTool<LspHoverResult>('agy_lsp_hover', {
+                  absPath,
+                  line: ln.number,
+                  col,
+                  workspaceRoot: repoPath,
+                })
+                .then((hRes) => {
+                  if (hoverSeq !== hoverSeqRef.current) return;
+                  if (hRes?.found && hRes.contents) {
+                    setHoverDef({
+                      x: cardX,
+                      y: cardY,
+                      srcLine: ln.number,
+                      srcCol: col,
+                      lspContents: hRes.contents,
+                      isLsp: true,
+                    });
+                  }
+                })
+                .catch(() => {});
+            }, 550);
+          }
           return false;
         }
         cmdKeyHeldRef.current = true;
-        const posNow = v.posAtCoords({ x: e.clientX, y: e.clientY });
+        const posNow = v.posAtCoords({ x: cx, y: cy });
         const linkRange = posNow !== null ? resolveCmdLinkRange(v, posNow) : null;
         if (linkRange) {
-          v.dom.classList.add('cm-cmd-pointer');
-          v.dispatch({ effects: setCmdLinkEffect.of(linkRange) });
+          applyCmdLink(v, linkRange);
         } else {
           clearCmdHover(v);
         }
-        const cx = e.clientX;
-        const cy = e.clientY;
         hoverTimerRef.current = window.setTimeout(() => {
           const pos = v.posAtCoords({ x: cx, y: cy });
           if (pos === null) return;
@@ -1075,9 +1292,14 @@ export function CodeEditor({
         return false;
       },
       mouseleave: (_e, v) => {
+        lastMouseCoordsRef.current = null;
         if (hoverTimerRef.current) {
           window.clearTimeout(hoverTimerRef.current);
           hoverTimerRef.current = null;
+        }
+        if (normalHoverTimerRef.current) {
+          window.clearTimeout(normalHoverTimerRef.current);
+          normalHoverTimerRef.current = null;
         }
         cmdKeyHeldRef.current = false;
         clearCmdHover(v);
@@ -1103,7 +1325,10 @@ export function CodeEditor({
           buildInternalDragGuard(),
           buildGitBlameExtension(),
           buildErrorLensExtension(),
-          tabSizeComp.current.of(EditorState.tabSize.of(curSettings.tabSize)),
+          tabSizeComp.current.of(
+            EditorState.tabSize.of(fileInfo.editorConfig?.indentSize || curSettings.tabSize),
+          ),
+          wsComp.current.of(buildWhitespaceExtension(Boolean(curSettings.renderWhitespace))),
           wrapComp.current.of(curSettings.wordWrap ? EditorView.lineWrapping : []),
           themeComp.current.of(
             createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
@@ -1112,7 +1337,10 @@ export function CodeEditor({
           ...getLanguageExtension(fileInfo.language),
           extrasComp.current.of(
             buildCursorExtras({
-              settings: curSettings,
+              settings: {
+                ...curSettings,
+                tabSize: fileInfo.editorConfig?.indentSize || curSettings.tabSize,
+              },
               language: fileInfo.language,
               absPath,
               repoRoot: repoPath,
@@ -1171,9 +1399,21 @@ export function CodeEditor({
             if (update.docChanged) {
               const text = update.state.doc.toString();
               const isDirty = text !== diskContentRef.current;
+              dirtyRef.current = isDirty;
               setDirty(isDirty);
               onDirtyChange(isDirty);
               if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
+
+              if (applyingSyncRef.current) {
+                return;
+              }
+
+              if (onDocSyncOutRef.current) {
+                if (docSyncTimerRef.current) window.clearTimeout(docSyncTimerRef.current);
+                docSyncTimerRef.current = window.setTimeout(() => {
+                  onDocSyncOutRef.current?.(absPath, text);
+                }, 150);
+              }
 
               // 800ms shadow draft persistence (+ optional 1.2s autoSave)
               if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
@@ -1314,6 +1554,24 @@ export function CodeEditor({
         pv.scrollTop = ratio * Math.max(0, pv.scrollHeight - pv.clientHeight);
       }
     };
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.key === 'Meta' || e.key === 'Control') && !fileInfo.largeFileMode) {
+        cmdKeyHeldRef.current = true;
+        const coords = lastMouseCoordsRef.current;
+        if (coords) {
+          const rect = view.contentDOM.getBoundingClientRect();
+          if (coords.x >= rect.left && coords.x <= rect.right && coords.y >= rect.top && coords.y <= rect.bottom) {
+            const posNow = view.posAtCoords(coords);
+            const linkRange = posNow !== null ? resolveCmdLinkRange(view, posNow) : null;
+            if (linkRange) {
+              applyCmdLink(view, linkRange);
+            } else {
+              clearCmdHover(view);
+            }
+          }
+        }
+      }
+    };
     const onGlobalKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Meta' || e.key === 'Control') {
         cmdKeyHeldRef.current = false;
@@ -1322,11 +1580,44 @@ export function CodeEditor({
     };
     const onWindowBlur = () => {
       cmdKeyHeldRef.current = false;
+      lastMouseCoordsRef.current = null;
       clearCmdHover(view);
       setHoverDef(null);
     };
+    const onGutterMouseMove = (e: MouseEvent) => {
+      const anchorLn = gutterDragAnchorLineRef.current;
+      if (anchorLn === null) return;
+      const pos = view.posAtCoords({ x: view.contentDOM.getBoundingClientRect().left + 12, y: e.clientY });
+      if (pos === null) return;
+      const curLn = view.state.doc.lineAt(pos).number;
+      const startLn = Math.min(anchorLn, curLn);
+      const endLn = Math.max(anchorLn, curLn);
+      const from = view.state.doc.line(startLn).from;
+      const to = Math.min(view.state.doc.length, view.state.doc.line(endLn).to + (endLn < view.state.doc.lines ? 1 : 0));
+      view.dispatch({ selection: { anchor: from, head: to } });
+    };
+    const onGutterMouseUp = () => {
+      gutterDragAnchorLineRef.current = null;
+    };
+    const onGutterMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('.cm-lineNumbers .cm-gutterElement')) return;
+      const pos = view.posAtCoords({ x: view.contentDOM.getBoundingClientRect().left + 12, y: e.clientY });
+      if (pos === null) return;
+      const ln = view.state.doc.lineAt(pos);
+      e.preventDefault();
+      gutterDragAnchorLineRef.current = ln.number;
+      const to = Math.min(view.state.doc.length, ln.to + (ln.number < view.state.doc.lines ? 1 : 0));
+      view.dispatch({ selection: { anchor: ln.from, head: to } });
+      view.focus();
+    };
+    view.dom.addEventListener('mousedown', onGutterMouseDown);
     view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true });
+    window.addEventListener('keydown', onGlobalKeyDown);
     window.addEventListener('keyup', onGlobalKeyUp);
+    window.addEventListener('mousemove', onGutterMouseMove);
+    window.addEventListener('mouseup', onGutterMouseUp);
     window.addEventListener('blur', onWindowBlur);
 
     if (jumpLine && jumpLine > 0 && jumpLine <= view.state.doc.lines) {
@@ -1444,9 +1735,21 @@ export function CodeEditor({
         anchor: view.state.selection.main.anchor,
         head: view.state.selection.main.head,
       });
+      view.dom.removeEventListener('mousedown', onGutterMouseDown);
       view.scrollDOM.removeEventListener('scroll', onEditorScroll);
+      window.removeEventListener('keydown', onGlobalKeyDown);
       window.removeEventListener('keyup', onGlobalKeyUp);
+      window.removeEventListener('mousemove', onGutterMouseMove);
+      window.removeEventListener('mouseup', onGutterMouseUp);
       window.removeEventListener('blur', onWindowBlur);
+      if (normalHoverTimerRef.current) {
+        window.clearTimeout(normalHoverTimerRef.current);
+        normalHoverTimerRef.current = null;
+      }
+      if (docSyncTimerRef.current) {
+        window.clearTimeout(docSyncTimerRef.current);
+        docSyncTimerRef.current = null;
+      }
       if (chordKTimerRef.current) {
         window.clearTimeout(chordKTimerRef.current);
         chordKTimerRef.current = null;
@@ -1491,11 +1794,17 @@ export function CodeEditor({
           createEditorTheme(settings.syntaxTheme || 'github-dark-default', isDark, settings.fontSize),
         ),
         wrapComp.current.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []),
-        tabSizeComp.current.reconfigure(EditorState.tabSize.of(settings.tabSize)),
+        tabSizeComp.current.reconfigure(
+          EditorState.tabSize.of(fileInfo.editorConfig?.indentSize || settings.tabSize),
+        ),
+        wsComp.current.reconfigure(buildWhitespaceExtension(Boolean(settings.renderWhitespace))),
         phrasesComp.current.reconfigure(getSearchPhrases(locale)),
         extrasComp.current.reconfigure(
           buildCursorExtras({
-            settings,
+            settings: {
+              ...settings,
+              tabSize: fileInfo.editorConfig?.indentSize || settings.tabSize,
+            },
             language: fileInfo.language,
             absPath,
             repoRoot: repoPath,
@@ -1511,6 +1820,9 @@ export function CodeEditor({
     settings.fontSize,
     settings.wordWrap,
     settings.tabSize,
+    fileInfo?.editorConfig?.indentSize,
+    settings.renderWhitespace,
+    settings.rulerColumn,
     settings.indentRainbow,
     settings.indentGuides,
     settings.highlightMatchingTag,
@@ -2061,6 +2373,13 @@ export function CodeEditor({
                   ))}
                 </div>
               )}
+              {settings.rulerColumn > 0 && !fileInfo.largeFileMode && (
+                <div
+                  class="cm-ruler-line"
+                  style={{ left: `calc(54px + ${settings.rulerColumn}ch)` }}
+                  aria-hidden="true"
+                />
+              )}
               <div ref={hostRef} class="cm-host-wrap" />
             </div>
             {isMarkdown && (mdMode === 'split' || mdMode === 'preview') && (
@@ -2278,6 +2597,81 @@ export function CodeEditor({
               <FormatIcon size={13} />
               <span>格式化文档 (⇧⌥F)</span>
             </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                void handleFormatSelection();
+              }}
+            >
+              <FormatIcon size={13} />
+              <span>仅格式化选中区域</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  joinSelectedLines(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>↵</span>
+              <span>合并行 (⌃J)</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  sortSelectedLines(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>↑</span>
+              <span>行排序 (升序)</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  sortSelectedLinesDesc(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>↓</span>
+              <span>行排序 (降序)</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  dedupSelectedLines(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>≡</span>
+              <span>删除重复行</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  transformSelectionCase(viewRef.current, 'camelSnake');
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>aA</span>
+              <span>camelCase / snake_case 互转</span>
+            </button>
             {settings.turboConsoleLog && (
               <>
                 <button
@@ -2442,6 +2836,33 @@ export function CodeEditor({
                 )}
                 <div class="context-menu-sep" />
               </>
+            )}
+            {onOpenLocalHistory && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  setMoreMenuPos(null);
+                  onOpenLocalHistory(absPath, relPath);
+                }}
+              >
+                <span style={{ width: '13px', textAlign: 'center' }}>◷</span>
+                <span>本地时间线 (Local History)</span>
+              </button>
+            )}
+            {onOpenGitFileHistory && repoPath && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  setMoreMenuPos(null);
+                  onOpenGitFileHistory(repoPath, relPath, absPath);
+                }}
+              >
+                <span style={{ width: '13px', textAlign: 'center' }}>⎇</span>
+                <span>Git 文件历史 (--follow)</span>
+              </button>
+            )}
+            {(onOpenLocalHistory || (onOpenGitFileHistory && repoPath)) && (
+              <div class="context-menu-sep" />
             )}
             <button
               class="context-menu-item"

@@ -46,6 +46,7 @@ interface Props {
   viewMode: ChangesViewMode;
   hygieneGuardEnabled: boolean;
   activeDiffAbsPath?: string;
+  viewedPaths?: Set<string>;
   onChangeViewMode: (mode: ChangesViewMode) => void;
   onOpenDiff: (file: GitChangedFile, diffMode: 'working' | 'staged' | 'branch', compareRef?: string) => void;
   onOpenSource?: (absPath: string, repoPath?: string, repoColor?: string) => void;
@@ -86,6 +87,7 @@ export function SourceControl({
   viewMode,
   hygieneGuardEnabled,
   activeDiffAbsPath,
+  viewedPaths,
   onChangeViewMode,
   onOpenDiff,
   onOpenSource,
@@ -121,6 +123,9 @@ export function SourceControl({
   const [commitCtxMenu, setCommitCtxMenu] = useState<{ x: number; y: number; repoPath: string; commit: CommitLogItem } | null>(null);
   const [createBranchCommit, setCreateBranchCommit] = useState<{ repoPath: string; hash: string; shortHash: string } | null>(null);
   const [commitBranchName, setCommitBranchName] = useState('');
+  const [createTagCommit, setCreateTagCommit] = useState<{ repoPath: string; hash: string; shortHash: string } | null>(null);
+  const [tagName, setTagName] = useState('');
+  const [tagMessage, setTagMessage] = useState('');
   const commitHistIdxRef = useRef<Record<string, number>>({});
   const commitHistDraftRef = useRef<Record<string, string>>({});
 
@@ -788,6 +793,9 @@ export function SourceControl({
           )}
         </span>
 
+        {viewedPaths?.has(f.absPath) && (
+          <span class="diff-viewed-check" data-tip="已审阅">✓</span>
+        )}
         <span class={`git-badge ${badge}`}>{badge}</span>
       </div>
     );
@@ -1351,45 +1359,75 @@ export function SourceControl({
                           </div>
                           {historyOpen && (
                             <div style={{ paddingBottom: '4px' }}>
-                              {commitList.map((c) => {
-                                const cKey = `${r.repo.path}:${c.hash}`;
-                                const cFiles = expandedCommitFiles[cKey];
-                                return (
-                                  <div key={c.hash}>
-                                    <div
-                                      class="tree-row"
-                                      style={{ paddingLeft: '8px', fontSize: '11px' }}
-                                      onClick={() => void toggleCommitFiles(r.repo.path, c.hash)}
-                                      onContextMenu={(e) => {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 210));
-                                        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 170));
-                                        setCommitCtxMenu({ x, y, repoPath: r.repo.path, commit: c });
-                                      }}
-                                    >
-                                      <ChevronIcon open={Boolean(cFiles)} size={10} />
-                                      <span class="kbd" style={{ fontSize: '9.5px', padding: '0 4px' }}>{c.shortHash}</span>
-                                      <span class="tree-row-label" data-tip={`${c.subject}\n${c.author} · ${c.date}`}>
-                                        {c.subject}
-                                      </span>
+                              {(() => {
+                                const graphColors = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
+                                const lanes: Array<string | null> = [];
+                                return commitList.map((c) => {
+                                  const cKey = `${r.repo.path}:${c.hash}`;
+                                  const cFiles = expandedCommitFiles[cKey];
+                                  let lane = lanes.indexOf(c.hash);
+                                  if (lane === -1) {
+                                    lane = lanes.indexOf(null);
+                                    if (lane === -1) { lane = lanes.length; lanes.push(c.hash); }
+                                    else lanes[lane] = c.hash;
+                                  }
+                                  const parents = c.parents || [];
+                                  const activeCountBefore = Math.max(lane + 1, lanes.length);
+                                  const color = graphColors[lane % graphColors.length];
+                                  lanes[lane] = parents[0] || null;
+                                  for (let pi = 1; pi < parents.length; pi++) {
+                                    if (!lanes.includes(parents[pi])) {
+                                      const free = lanes.indexOf(null);
+                                      if (free !== -1) lanes[free] = parents[pi];
+                                      else if (lanes.length < 4) lanes.push(parents[pi]);
+                                    }
+                                  }
+                                  const svgW = Math.min(48, Math.max(18, Math.max(activeCountBefore, lane + 1) * 10 + 8));
+                                  const cx = 6 + lane * 10;
+                                  return (
+                                    <div key={c.hash}>
+                                      <div
+                                        class="tree-row"
+                                        style={{ paddingLeft: '4px', fontSize: '11px' }}
+                                        onClick={() => void toggleCommitFiles(r.repo.path, c.hash)}
+                                        onContextMenu={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 210));
+                                          const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 210));
+                                          setCommitCtxMenu({ x, y, repoPath: r.repo.path, commit: c });
+                                        }}
+                                      >
+                                        <svg class="git-graph-svg" width={svgW} height={24} viewBox={`0 0 ${svgW} 24`} aria-hidden="true">
+                                          <line x1={cx} y1={0} x2={cx} y2={24} stroke={color} stroke-width="1.4" opacity="0.65" />
+                                          {parents.length > 1 && (
+                                            <line x1={cx} y1={12} x2={Math.min(svgW - 4, cx + 10)} y2={24} stroke={graphColors[(lane + 1) % graphColors.length]} stroke-width="1.2" opacity="0.75" />
+                                          )}
+                                          <circle cx={cx} cy={12} r="3" fill={color} />
+                                        </svg>
+                                        <ChevronIcon open={Boolean(cFiles)} size={10} />
+                                        <span class="kbd" style={{ fontSize: '9.5px', padding: '0 4px' }}>{c.shortHash}</span>
+                                        <span class="tree-row-label" data-tip={`${c.subject}\n${c.author} · ${c.date}`}>
+                                          {c.subject}
+                                        </span>
+                                      </div>
+                                      {cFiles &&
+                                        cFiles.map((cf) => (
+                                          <div
+                                            key={`${c.hash}:${cf.relPath}`}
+                                            class="tree-row"
+                                            style={{ paddingLeft: '24px', fontSize: '11px' }}
+                                            onClick={() => onOpenCommitDiff?.(r.repo.path, c.hash, cf.relPath, r.repo.color)}
+                                          >
+                                            <FileIcon name={cf.relPath.split('/').pop() || cf.relPath} />
+                                            <span class="tree-row-label" data-tip={cf.relPath}>{cf.relPath}</span>
+                                            <span class={`git-badge ${cf.status}`}>{cf.status}</span>
+                                          </div>
+                                        ))}
                                     </div>
-                                    {cFiles &&
-                                      cFiles.map((cf) => (
-                                        <div
-                                          key={`${c.hash}:${cf.relPath}`}
-                                          class="tree-row"
-                                          style={{ paddingLeft: '24px', fontSize: '11px' }}
-                                          onClick={() => onOpenCommitDiff?.(r.repo.path, c.hash, cf.relPath, r.repo.color)}
-                                        >
-                                          <FileIcon name={cf.relPath.split('/').pop() || cf.relPath} />
-                                          <span class="tree-row-label" data-tip={cf.relPath}>{cf.relPath}</span>
-                                          <span class={`git-badge ${cf.status}`}>{cf.status}</span>
-                                        </div>
-                                      ))}
-                                  </div>
-                                );
-                              })}
+                                  );
+                                });
+                              })()}
                             </div>
                           )}
                         </div>
@@ -1631,6 +1669,18 @@ export function SourceControl({
             >
               从此提交创建分支...
             </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                const { repoPath: rp, commit } = commitCtxMenu;
+                setCommitCtxMenu(null);
+                setTagName('');
+                setTagMessage('');
+                setCreateTagCommit({ repoPath: rp, hash: commit.hash, shortHash: commit.shortHash });
+              }}
+            >
+              创建标签 (Tag)...
+            </button>
             <div class="context-menu-sep" />
             <button
               class="context-menu-item"
@@ -1748,6 +1798,66 @@ export function SourceControl({
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '8px' }}>
                   <button type="button" class="btn-secondary" onClick={() => setCreateBranchCommit(null)}>{t(locale, 'cancel')}</button>
                   <button type="submit" class="btn-primary" disabled={!commitBranchName.trim()}>创建并切换</button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Create Tag From Commit Modal */}
+      {createTagCommit &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setCreateTagCommit(null)}>
+            <div class="modal-box" style={{ maxWidth: '380px' }} onClick={(e) => e.stopPropagation()}>
+              <div class="modal-header">
+                <span>为提交 {createTagCommit.shortHash} 创建标签</span>
+                <button class="icon-btn" onClick={() => setCreateTagCommit(null)}><XIcon size={13} /></button>
+              </div>
+              <form
+                class="modal-body"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const name = tagName.trim();
+                  if (!name) return;
+                  const target = createTagCommit;
+                  const msg = tagMessage.trim() || undefined;
+                  setCreateTagCommit(null);
+                  setBusyRepo(target.repoPath);
+                  try {
+                    const res = await bridge.callTool<GitActionResult>('agy_git_create_tag', {
+                      repoPath: target.repoPath,
+                      tagName: name,
+                      ref: target.hash,
+                      message: msg,
+                    });
+                    if (!res.ok) throw new Error(res.message || res.stderr || '创建标签失败');
+                    onToast(`已创建标签 ${name}`, 'success');
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : String(err), 'error');
+                  } finally {
+                    setBusyRepo(null);
+                  }
+                }}
+              >
+                <input
+                  class="sc-input"
+                  autoFocus
+                  value={tagName}
+                  onInput={(e) => setTagName((e.target as HTMLInputElement).value)}
+                  placeholder="v1.0.0"
+                />
+                <input
+                  class="sc-input"
+                  style={{ marginTop: '6px' }}
+                  value={tagMessage}
+                  onInput={(e) => setTagMessage((e.target as HTMLInputElement).value)}
+                  placeholder="标签说明（可选，留空创建轻量标签）"
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '8px' }}>
+                  <button type="button" class="btn-secondary" onClick={() => setCreateTagCommit(null)}>{t(locale, 'cancel')}</button>
+                  <button type="submit" class="btn-primary" disabled={!tagName.trim()}>创建标签</button>
                 </div>
               </form>
             </div>

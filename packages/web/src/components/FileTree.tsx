@@ -1,7 +1,7 @@
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot } from '@shared/types';
+import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot, SymbolItem } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
@@ -52,6 +52,9 @@ interface Props {
   ) => void;
   onOpenDiff: (absPath: string, relPath: string, repoPath: string, repoName: string, repoColor: string) => void;
   onCompareFiles?: (leftAbsPath: string, rightAbsPath: string) => void;
+  onOpenLocalHistory?: (absPath: string, relPath: string) => void;
+  onOpenGitFileHistory?: (repoPath: string, relPath: string, absPath: string) => void;
+  onJumpToLine?: (line: number) => void;
   onFindInFolder: (includePath: string) => void;
   onOpenTerminal: (dirPath: string) => void;
   onOpenExternalTerminal: (dirPath: string) => void;
@@ -116,6 +119,9 @@ export function FileTree({
   onOpenFileSplit,
   onOpenDiff,
   onCompareFiles,
+  onOpenLocalHistory,
+  onOpenGitFileHistory,
+  onJumpToLine,
   onFindInFolder,
   onOpenTerminal,
   onOpenExternalTerminal,
@@ -151,11 +157,41 @@ export function FileTree({
   const [renameValue, setRenameValue] = useState('');
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
+  const [sortMode, setSortMode] = useState<'name' | 'mtime' | 'ext'>('name');
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null);
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
   const [showFilter, setShowFilter] = useState(false);
   const [filterText, setFilterText] = useState('');
+  const [filterHighlightOnly, setFilterHighlightOnly] = useState(false);
   const [compareSource, setCompareSource] = useState<string | null>(null);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [outlineSymbols, setOutlineSymbols] = useState<SymbolItem[]>([]);
+  const [outlineLoading, setOutlineLoading] = useState(false);
+
+  useEffect(() => {
+    if (!outlineOpen || !activeFilePath) {
+      if (!activeFilePath) setOutlineSymbols([]);
+      return;
+    }
+    let cancelled = false;
+    setOutlineLoading(true);
+    void bridge
+      .callTool<{ symbols: SymbolItem[] }>('agy_fs_list_symbols', { absPath: activeFilePath })
+      .then((res) => {
+        if (!cancelled) setOutlineSymbols(res.symbols || []);
+      })
+      .catch(() => {
+        if (!cancelled) setOutlineSymbols([]);
+      })
+      .finally(() => {
+        if (!cancelled) setOutlineLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [outlineOpen, activeFilePath, snapshot?.rev]);
 
   const statusEntries: Array<{ path: string; status: GitFileStatusCode }> = [];
   if (snapshot) {
@@ -493,25 +529,87 @@ export function FileTree({
     repoColor?: string,
   ) => {
     onRequestConfirm({
-      title: isDir ? '确认删除文件夹' : '确认删除文件',
+      title: isDir ? '确认移至废纸篓' : '确认移至废纸篓',
       message: isDir
-        ? `确定要永久删除文件夹 "${name}" 及其内部所有文件吗？此操作无法撤销。`
-        : `确定要永久删除文件 "${name}" 吗？此操作无法撤销。`,
+        ? `确定将文件夹 "${name}" 移至废纸篓吗？`
+        : `确定将文件 "${name}" 移至废纸篓吗？`,
       detail: absPath,
-      confirmLabel: '确认删除',
+      confirmLabel: '移至废纸篓',
       danger: true,
       onConfirm: async () => {
         try {
-          await bridge.callTool('agy_fs_delete', { absPath });
+          const res = await bridge.callTool<{ trashed?: boolean; trashPath?: string }>('agy_fs_delete', { absPath, permanent: false });
           onEntryDeleted(absPath, isDir);
+          setSelectedPaths((prev) => prev.filter((p) => p !== absPath));
           await loadDir(parentDir, repoPath, repoColor, showIgnored);
           onRefresh();
-          onToast(`已删除 ${name}`, 'info');
+          onToast(res?.trashed ? `已移至废纸篓: ${name}` : `已删除 ${name}`, 'info');
         } catch (err) {
           onToast(err instanceof Error ? err.message : String(err), 'error');
         }
       },
     });
+  };
+
+  const requestBatchDelete = (paths: string[]) => {
+    if (paths.length === 0) return;
+    onRequestConfirm({
+      title: `批量移至废纸篓 (${paths.length} 项)`,
+      message: `确定将选中的 ${paths.length} 个文件/文件夹移至废纸篓吗？`,
+      detail: paths.slice(0, 6).join('\n') + (paths.length > 6 ? `\n…等 ${paths.length} 项` : ''),
+      confirmLabel: '全部移至废纸篓',
+      danger: true,
+      onConfirm: async () => {
+        const parents = new Set<string>();
+        let okCount = 0;
+        for (const p of paths) {
+          try {
+            await bridge.callTool('agy_fs_delete', { absPath: p, permanent: false });
+            const isDir = flatItems.find((i) => i.absPath === p)?.isDir ?? false;
+            onEntryDeleted(p, isDir);
+            const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+            if (idx > 0) parents.add(p.slice(0, idx));
+            okCount++;
+          } catch (err) {
+            onToast(err instanceof Error ? err.message : String(err), 'error');
+          }
+        }
+        setSelectedPaths([]);
+        for (const dir of parents) await loadDir(dir, undefined, undefined, showIgnored);
+        onRefresh();
+        if (okCount > 0) onToast(`已移至废纸篓 ${okCount} 项`, 'info');
+      },
+    });
+  };
+
+  const sortNodes = (nodes: FileTreeNode[]): FileTreeNode[] => {
+    const copy = [...nodes];
+    copy.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      if (sortMode === 'mtime') {
+        const diff = (b.mtimeMs || 0) - (a.mtimeMs || 0);
+        if (diff !== 0) return diff;
+      } else if (sortMode === 'ext' && !a.isDir && !b.isDir) {
+        const ea = a.name.includes('.') ? a.name.slice(a.name.lastIndexOf('.') + 1).toLowerCase() : '';
+        const eb = b.name.includes('.') ? b.name.slice(b.name.lastIndexOf('.') + 1).toLowerCase() : '';
+        if (ea !== eb) return ea.localeCompare(eb);
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return copy;
+  };
+
+  const renderHighlightedName = (name: string): JSX.Element | string => {
+    if (!normFilter) return name;
+    const idx = name.toLowerCase().indexOf(normFilter);
+    if (idx < 0) return name;
+    return (
+      <>
+        {name.slice(0, idx)}
+        <mark class="tree-filter-hl">{name.slice(idx, idx + normFilter.length)}</mark>
+        {name.slice(idx + normFilter.length)}
+      </>
+    );
   };
 
   const normFilter = filterText.trim().toLowerCase();
@@ -571,7 +669,7 @@ export function FileTree({
       return parts.join(' · ');
     };
 
-    for (const rawNode of nodes) {
+    for (const rawNode of sortNodes(nodes)) {
       const chain: FileTreeNode[] = [rawNode];
       if (rawNode.isDir && !normFilter) {
         let cur = rawNode;
@@ -593,7 +691,8 @@ export function FileTree({
       const isCompact = chain.length > 1;
       const effectiveParent = isCompact ? chain[chain.length - 2].absPath : parentDir;
       const isOpen = !!expanded[node.absPath];
-      const matchesFilter = !normFilter || node.name.toLowerCase().includes(normFilter) || node.isDir;
+      const nameMatches = !normFilter || node.name.toLowerCase().includes(normFilter);
+      const matchesFilter = !normFilter || filterHighlightOnly || nameMatches || node.isDir;
       if (!matchesFilter) continue;
 
       flatItems.push({
@@ -606,7 +705,8 @@ export function FileTree({
         repoColor,
       });
 
-      const isSelected = activeFilePath === node.absPath || focusedPath === node.absPath;
+      const isMultiSelected = selectedPaths.includes(node.absPath);
+      const isSelected = isMultiSelected || activeFilePath === node.absPath || focusedPath === node.absPath;
       const isDrop = dropTargetDir === node.absPath;
       const statusColor =
         node.gitStatus === 'U'
@@ -672,7 +772,32 @@ export function FileTree({
               // ignore
             }
           }}
-          onClick={() => {
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey) {
+              e.stopPropagation();
+              setSelectedPaths((prev) =>
+                prev.includes(node.absPath)
+                  ? prev.filter((p) => p !== node.absPath)
+                  : [...prev, node.absPath],
+              );
+              setSelectionAnchor(node.absPath);
+              setFocusedPath(node.absPath);
+              return;
+            }
+            if (e.shiftKey && selectionAnchor) {
+              e.stopPropagation();
+              const anchorIdx = flatItems.findIndex((i) => i.absPath === selectionAnchor);
+              const curIdx = flatItems.findIndex((i) => i.absPath === node.absPath);
+              if (anchorIdx >= 0 && curIdx >= 0) {
+                const start = Math.min(anchorIdx, curIdx);
+                const end = Math.max(anchorIdx, curIdx);
+                setSelectedPaths(flatItems.slice(start, end + 1).filter((i) => !i.isRoot).map((i) => i.absPath));
+              }
+              setFocusedPath(node.absPath);
+              return;
+            }
+            if (selectedPaths.length > 0) setSelectedPaths([]);
+            setSelectionAnchor(node.absPath);
             setFocusedPath(node.absPath);
             if (node.isDir) toggleDir(node.absPath, repoPath, repoColor);
             else onOpenFile(node.absPath, repoPath, repoColor, { preview: true });
@@ -747,7 +872,7 @@ export function FileTree({
             </span>
           ) : (
             <span class="tree-row-label" style={{ color: statusColor }} data-tip={formatNodeTip(node)}>
-              {node.name}
+              {renderHighlightedName(node.name)}
             </span>
           )}
 
@@ -857,6 +982,15 @@ export function FileTree({
         </span>
         <div style={{ display: 'flex', gap: '2px', flexShrink: 0 }}>
           <button
+            class="icon-btn"
+            data-tip={`排序方式: ${sortMode === 'name' ? '名称' : sortMode === 'mtime' ? '修改时间' : '扩展名'} (点击切换)`}
+            onClick={() => setSortMode((m) => (m === 'name' ? 'mtime' : m === 'mtime' ? 'ext' : 'name'))}
+          >
+            <span style={{ fontSize: '10px', fontWeight: 700, lineHeight: 1 }}>
+              {sortMode === 'name' ? 'A-Z' : sortMode === 'mtime' ? '时' : '类'}
+            </span>
+          </button>
+          <button
             class={`icon-btn ${showFilter ? 'active' : ''}`}
             data-tip="过滤文件 (/)"
             onClick={() => {
@@ -910,6 +1044,14 @@ export function FileTree({
               }
             }}
           />
+          <button
+            class={`tab-icon-btn ${filterHighlightOnly ? 'active' : ''}`}
+            data-tip={filterHighlightOnly ? '当前仅高亮匹配项（点击切换为隐藏不匹配项）' : '当前隐藏不匹配项（点击切换为仅高亮）'}
+            onClick={() => setFilterHighlightOnly((v) => !v)}
+            style={{ fontSize: '10px', width: 'auto', padding: '0 4px', whiteSpace: 'nowrap' }}
+          >
+            高亮
+          </button>
           <button class="tab-icon-btn" onClick={() => { setFilterText(''); setShowFilter(false); }}>
             <XIcon size={11} />
           </button>
@@ -1009,11 +1151,82 @@ export function FileTree({
         )}
       </div>
 
+      {/* Collapsible File Outline Section */}
+      <div class={`outline-section ${outlineOpen ? 'open' : ''}`}>
+        <button
+          class="outline-header"
+          onClick={() => setOutlineOpen((v) => !v)}
+          data-tip={outlineOpen ? '折叠当前文件符号大纲' : '展开当前文件符号大纲'}
+        >
+          <ChevronIcon open={outlineOpen} />
+          <span class="outline-title">大纲 (OUTLINE)</span>
+          {activeFilePath && outlineSymbols.length > 0 && (
+            <span class="outline-count">{outlineSymbols.length}</span>
+          )}
+        </button>
+        {outlineOpen && (
+          <div class="outline-body">
+            {!activeFilePath ? (
+              <div class="outline-empty">未打开文件</div>
+            ) : outlineLoading ? (
+              <div class="outline-empty">解析符号中...</div>
+            ) : outlineSymbols.length === 0 ? (
+              <div class="outline-empty">未检测到符号</div>
+            ) : (
+              outlineSymbols.map((sym, i) => (
+                <button
+                  key={`${sym.name}:${sym.line}:${i}`}
+                  class="outline-item"
+                  data-tip={`${sym.kind} · 第 ${sym.line} 行`}
+                  onClick={() => onJumpToLine?.(sym.line)}
+                >
+                  <span class={`outline-kind outline-kind-${sym.kind}`}>
+                    {sym.kind === 'function' ? 'ƒ' : sym.kind === 'class' ? 'C' : sym.kind === 'interface' ? 'I' : sym.kind === 'type' ? 'T' : '•'}
+                  </span>
+                  <span class="outline-name">{sym.name}</span>
+                  <span class="outline-line">:{sym.line}</span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Portaled Right-click Context Menu */}
       {ctxMenu &&
         typeof document !== 'undefined' &&
         createPortal(
           <div class="context-menu" style={{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }} onClick={(e) => e.stopPropagation()}>
+            {selectedPaths.length > 1 && selectedPaths.includes(ctxMenu.absPath) && (
+              <>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    const targets = [...selectedPaths];
+                    setCtxMenu(null);
+                    for (const p of targets) {
+                      const item = flatItems.find((i) => i.absPath === p);
+                      onAttachPath(p, item?.isDir ?? false, item?.name || p.split(/[\\/]/).pop() || p);
+                    }
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
+                  <span>批量引用到对话 ({selectedPaths.length})</span>
+                </button>
+                <button
+                  class="context-menu-item danger"
+                  onClick={() => {
+                    const targets = [...selectedPaths];
+                    setCtxMenu(null);
+                    requestBatchDelete(targets);
+                  }}
+                >
+                  <TrashIcon size={13} />
+                  <span>批量移至废纸篓 ({selectedPaths.length})</span>
+                </button>
+                <div class="context-menu-sep" />
+              </>
+            )}
             {ctxMenu.isDir ? (
               <>
                 <button class="context-menu-item" onClick={() => { onFindInFolder(ctxMenu.relFromProject); setCtxMenu(null); }}>
@@ -1047,6 +1260,16 @@ export function FileTree({
                 {ctxMenu.repoPath && (
                   <button class="context-menu-item" onClick={() => { onOpenDiff(ctxMenu.absPath, ctxMenu.relFromRepo, ctxMenu.repoPath!, ctxMenu.repoName || '', ctxMenu.repoColor || '#38BDF8'); setCtxMenu(null); }}>
                     <DiffIcon size={13} /><span>{t(locale, 'viewDiff')}</span>
+                  </button>
+                )}
+                {onOpenLocalHistory && (
+                  <button class="context-menu-item" onClick={() => { const t = ctxMenu; setCtxMenu(null); onOpenLocalHistory(t.absPath, t.relFromRepo); }}>
+                    <span style={{ width: '13px', textAlign: 'center' }}>⏱</span><span>本地时间线 (Local History)</span>
+                  </button>
+                )}
+                {onOpenGitFileHistory && ctxMenu.repoPath && (
+                  <button class="context-menu-item" onClick={() => { const t = ctxMenu; setCtxMenu(null); onOpenGitFileHistory(t.repoPath!, t.relFromRepo, t.absPath); }}>
+                    <span style={{ width: '13px', textAlign: 'center' }}>⎇</span><span>Git 文件历史 (--follow)</span>
                   </button>
                 )}
                 {onCompareFiles && (

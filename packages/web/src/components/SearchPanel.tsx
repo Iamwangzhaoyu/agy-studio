@@ -23,6 +23,7 @@ interface Props {
   folderScopePreset?: { includePath: string; nonce: number } | null;
   queryPreset?: { query: string; nonce: number } | null;
   onOpenMatch: (ctx: GlobalSearchMatchContext) => void;
+  onExportResults?: (query: string, matches: SearchMatch[]) => void;
   onClearHighlight?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onReplaced: () => void;
@@ -53,7 +54,7 @@ function loadHist(key: string): string[] {
   try {
     const raw = localStorage.getItem(key);
     const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 20) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 30) : [];
   } catch {
     return [];
   }
@@ -61,7 +62,7 @@ function loadHist(key: string): string[] {
 function pushHist(key: string, prev: string[], val: string): string[] {
   const v = val.trim();
   if (!v) return prev;
-  const next = [v, ...prev.filter((x) => x !== v)].slice(0, 20);
+  const next = [v, ...prev.filter((x) => x !== v)].slice(0, 30);
   try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
   return next;
 }
@@ -74,6 +75,7 @@ export function SearchPanel({
   folderScopePreset,
   queryPreset,
   onOpenMatch,
+  onExportResults,
   onClearHighlight,
   onRequestConfirm,
   onReplaced,
@@ -427,6 +429,15 @@ export function SearchPanel({
           >
             <RefreshIcon size={13} />
           </button>
+          {onExportResults && allActiveMatches.length > 0 && (
+            <button
+              class="icon-btn"
+              data-tip="导出搜索结果到只读标签页"
+              onClick={() => onExportResults(query, allActiveMatches)}
+            >
+              <span style={{ fontSize: '11px' }}>↗</span>
+            </button>
+          )}
           <button
             class="icon-btn"
             data-tip={t(locale, 'clearSearch')}

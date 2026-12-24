@@ -4,17 +4,28 @@ import type { JSX } from 'preact';
 import {
   DEFAULT_SETTINGS,
   type ActivityTab,
+  type CommitLogItem,
+  type EditorDiagnostic,
   type EditorFeatureSettings,
   type FileTreeNode,
   type GitChangedFile,
   type GlobalSearchMatchContext,
+  type HistoryEntry,
   type PersistedState,
   type ProjectSnapshot,
   type ProjectTabConfig,
+  type SearchMatch,
   type SplitDirection,
   type TerminalSessionInfo,
 } from '@shared/types';
-import { bridge, type BootStageInfo } from './api';
+import { bridge, copyToClipboard, type BootStageInfo } from './api';
+import {
+  BottomPanelTabs,
+  OutputPanel,
+  ProblemsPanel,
+  type BottomTab,
+  type FileDiagnosticsGroup,
+} from './components/BottomPanelTabs';
 import { CodeEditor } from './components/CodeEditor';
 import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
 import { DiffEditor } from './components/DiffEditor';
@@ -108,6 +119,34 @@ export function App(): JSX.Element {
   const [lineEnding, setLineEnding] = useState<'LF' | 'CRLF'>('LF');
   const [lineEndingToggleNonce, setLineEndingToggleNonce] = useState(0);
   const [searchHighlight, setSearchHighlight] = useState<{ absPath: string; spec: GlobalSearchHighlightSpec } | null>(null);
+
+  // Batch 6 states: Bottom panel tabs, Problems diagnostics, Viewed paths, Same-file split sync, Zen mode, History & Search Export modals
+  const [bottomTab, setBottomTab] = useState<BottomTab>('terminal');
+  const [diagnosticsByFile, setDiagnosticsByFile] = useState<Record<string, FileDiagnosticsGroup>>({});
+  const [viewedPaths, setViewedPaths] = useState<Set<string>>(() => new Set());
+  const [docSyncPacket, setDocSyncPacket] = useState<{
+    absPath: string;
+    content: string;
+    sha256?: string;
+    saved?: boolean;
+    sourcePane: PaneId;
+    nonce: number;
+  } | null>(null);
+  const docSyncNonceRef = useRef(0);
+  const [zenMode, setZenMode] = useState(false);
+  const zenChordRef = useRef(0);
+  const escPressRef = useRef(0);
+  const [historyModal, setHistoryModal] = useState<{
+    kind: 'local' | 'git';
+    absPath: string;
+    relPath: string;
+    repoPath?: string;
+    loading: boolean;
+    localEntries: HistoryEntry[];
+    gitCommits: CommitLogItem[];
+    compareDiff: { title: string; leftText: string; rightText: string } | null;
+  } | null>(null);
+  const [searchExportModal, setSearchExportModal] = useState<{ title: string; text: string } | null>(null);
 
   // Bottom Integrated Multi-Terminal Dock (supports create / split / close / resize)
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -286,6 +325,7 @@ export function App(): JSX.Element {
         updateProjectRuntime(projectId, (cur) => ({ ...cur, snapshot: res.snapshot }));
         if (changedBranches.length > 0) {
           setReloadNonce((n) => n + 1);
+          setViewedPaths(new Set());
           if (opts?.notifyBranchChange) {
             showToast(`${t(locale, 'branchChanged')}: ${changedBranches.join(', ')}`, 'info');
           }
@@ -296,6 +336,87 @@ export function App(): JSX.Element {
     } finally {
       snapshotInFlightRef.current.delete(projectId);
     }
+  };
+
+  const handleDiagnosticsChange = (absPath: string, relPath: string, diagnostics: EditorDiagnostic[]) => {
+    setDiagnosticsByFile((prev) => {
+      if (diagnostics.length === 0) {
+        if (!prev[absPath]) return prev;
+        const next = { ...prev };
+        delete next[absPath];
+        return next;
+      }
+      return { ...prev, [absPath]: { absPath, relPath, diagnostics } };
+    });
+  };
+
+  const toggleViewedPath = (absPath: string) => {
+    setViewedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(absPath)) next.delete(absPath);
+      else next.add(absPath);
+      return next;
+    });
+  };
+
+  const openLocalHistoryModal = (absPath: string, relPath: string) => {
+    setHistoryModal({
+      kind: 'local',
+      absPath,
+      relPath,
+      loading: true,
+      localEntries: [],
+      gitCommits: [],
+      compareDiff: null,
+    });
+    void bridge
+      .callTool<{ entries: HistoryEntry[] }>('agy_history_list', { absPath })
+      .then((res) => {
+        setHistoryModal((m) =>
+          m && m.kind === 'local' && m.absPath === absPath
+            ? { ...m, loading: false, localEntries: res.entries ?? [] }
+            : m,
+        );
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err), 'error');
+        setHistoryModal((m) => (m && m.kind === 'local' && m.absPath === absPath ? { ...m, loading: false } : m));
+      });
+  };
+
+  const openGitFileHistoryModal = (repoPath: string, relPath: string, absPath: string) => {
+    setHistoryModal({
+      kind: 'git',
+      absPath,
+      relPath,
+      repoPath,
+      loading: true,
+      localEntries: [],
+      gitCommits: [],
+      compareDiff: null,
+    });
+    void bridge
+      .callTool<{ commits: CommitLogItem[] }>('agy_git_file_history', { repoPath, relPath, limit: 30 })
+      .then((res) => {
+        setHistoryModal((m) =>
+          m && m.kind === 'git' && m.absPath === absPath
+            ? { ...m, loading: false, gitCommits: res.commits ?? [] }
+            : m,
+        );
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err), 'error');
+        setHistoryModal((m) => (m && m.kind === 'git' && m.absPath === absPath ? { ...m, loading: false } : m));
+      });
+  };
+
+  const handleExportSearchResults = (query: string, matches: SearchMatch[]) => {
+    const lines = matches.map((m) => `${m.relPath}:${m.line}:${m.column}: ${m.lineText}`);
+    const header = `# 搜索结果: "${query}" (${matches.length} 条命中)\n\n`;
+    setSearchExportModal({
+      title: `搜索结果导出 · "${query}" (${matches.length})`,
+      text: header + lines.join('\n'),
+    });
   };
 
   // Sync boot stages into persistent frame-0 glass overlay and smoothly dismiss once ready
@@ -733,6 +854,37 @@ export function App(): JSX.Element {
         const grp = terminalGroupsRef.current.find((g) => g.id === activeTermGroupId);
         const focused = grp?.panes.find((p) => p.sessionId === grp.focusedSessionId) ?? grp?.panes[0];
         void handleSplitTerminal(activeTermGroupId, focused?.cwd);
+        return;
+      }
+
+      if (e.key === 'Escape' && zenMode && !quickOpenVisible && !settingsOpen && !confirmRequest && !historyModal) {
+        const now = Date.now();
+        if (now - escPressRef.current < 500) {
+          setZenMode(false);
+          escPressRef.current = 0;
+          return;
+        }
+        escPressRef.current = now;
+      }
+
+      if (mod && !e.shiftKey && !e.altKey && (keyLower === 'k' || e.code === 'KeyK')) {
+        zenChordRef.current = Date.now();
+      } else if (!mod && !e.shiftKey && !e.altKey && (keyLower === 'z' || e.code === 'KeyZ') && Date.now() - zenChordRef.current < 1200) {
+        e.preventDefault();
+        zenChordRef.current = 0;
+        setZenMode((v) => !v);
+        return;
+      }
+
+      if (e.key === 'F4') {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { delta: e.shiftKey ? -1 : 1 } }));
+        return;
+      }
+
+      if (mod && !e.shiftKey && (keyLower === 't' || e.code === 'KeyT')) {
+        e.preventDefault();
+        if (activeProject) { setQuickOpenPrefix('#'); setQuickOpenVisible(true); }
         return;
       }
 
@@ -2099,6 +2251,30 @@ export function App(): JSX.Element {
                       )
                   : undefined
               }
+              onDiagnosticsChange={handleDiagnosticsChange}
+              onOpenLocalHistory={openLocalHistoryModal}
+              onOpenGitFileHistory={openGitFileHistoryModal}
+              onDocSyncOut={(docAbsPath, content, sha256, saved) => {
+                setDocSyncPacket({
+                  absPath: docAbsPath,
+                  content,
+                  sha256,
+                  saved,
+                  sourcePane: pane,
+                  nonce: ++docSyncNonceRef.current,
+                });
+              }}
+              onNextSearchMatch={() =>
+                window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { delta: 1 } }))
+              }
+              onPrevSearchMatch={() =>
+                window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { delta: -1 } }))
+              }
+              docSyncIn={
+                docSyncPacket && docSyncPacket.sourcePane !== pane && docSyncPacket.absPath === activeTab.absPath
+                  ? docSyncPacket
+                  : null
+              }
               onRequestConfirm={setConfirmRequest}
               onToast={showToast}
             />
@@ -2150,6 +2326,8 @@ export function App(): JSX.Element {
                     handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, line, pane)
                   }
                   onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
+                  isViewed={viewedPaths.has(activeTab.absPath)}
+                  onToggleViewed={() => toggleViewedPath(activeTab.absPath)}
                   onRequestConfirm={setConfirmRequest}
                   onToast={showToast}
                 />
@@ -2181,7 +2359,7 @@ export function App(): JSX.Element {
   };
 
   return (
-    <div class="agy-shell">
+    <div class={`agy-shell ${zenMode ? 'zen-mode' : ''}`}>
       <ProjectTabs
         locale={locale}
         isDark={isDark}
@@ -2394,6 +2572,8 @@ export function App(): JSX.Element {
                     onRefresh={() => void refreshProjectSnapshot(activeProject.id, true)}
                     onEntryDeleted={handleEntryDeleted}
                     onEntryRenamed={handleEntryRenamed}
+                    onOpenLocalHistory={openLocalHistoryModal}
+                    onOpenGitFileHistory={openGitFileHistoryModal}
                     onRequestConfirm={setConfirmRequest}
                     onToast={showToast}
                   />
@@ -2422,6 +2602,7 @@ export function App(): JSX.Element {
                       });
                       handleOpenFile(ctx.absPath, ctx.repoPath, ctx.repoColor, ctx.line);
                     }}
+                    onExportResults={handleExportSearchResults}
                     onClearHighlight={() => setSearchHighlight(null)}
                     onRequestConfirm={setConfirmRequest}
                     onReplaced={() => {
@@ -2439,6 +2620,7 @@ export function App(): JSX.Element {
                     viewMode={settings.changesViewMode}
                     hygieneGuardEnabled={settings.hygieneGuard}
                     activeDiffAbsPath={focusedTab?.kind === 'diff' ? focusedTab.absPath : undefined}
+                    viewedPaths={viewedPaths}
                     onChangeViewMode={(m) => void handleUpdateSettings({ changesViewMode: m })}
                     onOpenDiff={handleOpenDiff}
                     onOpenSource={(abs, rp, color) => handleOpenFile(abs, rp, color)}
@@ -2522,6 +2704,31 @@ export function App(): JSX.Element {
                   groups={terminalGroups}
                   activeGroupId={activeTermGroupId}
                   height={terminalMaximized ? Math.max(360, Math.floor(window.innerHeight * 0.72)) : terminalHeight}
+                  headerTabs={
+                    <BottomPanelTabs
+                      activeTab={bottomTab}
+                      onSelectTab={setBottomTab}
+                      diagnosticsByFile={diagnosticsByFile}
+                      onJumpToProblem={(absPath, line, col) => {
+                        const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
+                        handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
+                      }}
+                      onToast={showToast}
+                    />
+                  }
+                  altContent={
+                    bottomTab === 'problems' ? (
+                      <ProblemsPanel
+                        diagnosticsByFile={diagnosticsByFile}
+                        onJumpToProblem={(absPath, line, col) => {
+                          const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
+                          handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
+                        }}
+                      />
+                    ) : bottomTab === 'output' ? (
+                      <OutputPanel onToast={showToast} />
+                    ) : null
+                  }
                   onStartResize={startTerminalResize}
                   onToggleMaximize={() => setTerminalMaximized((v) => !v)}
                   onSelectGroup={(gid) => setActiveTermGroupId(gid)}
@@ -2685,11 +2892,17 @@ export function App(): JSX.Element {
             { id: 'autosave', label: settings.autoSave ? '关闭自动保存' : '开启自动保存', run: () => void handleUpdateSettings({ autoSave: !settings.autoSave }) },
             { id: 'theme-toggle', label: isDark ? '切换浅色主题' : '切换深色主题', run: () => void handleUpdateSettings({ theme: isDark ? 'light' : 'dark', syntaxTheme: isDark ? 'github-light-default' : 'github-dark-default' }) },
             { id: 'refresh-git', label: '刷新项目目录与 Git 状态', run: () => void refreshProjectSnapshot(activeProject.id, true, { notifyBranchChange: true }) },
+            { id: 'zen-mode', label: zenMode ? '退出禅模式 (Exit Zen Mode)' : '切换禅模式 (Toggle Zen Mode)', shortcut: '⌘K Z', run: () => setZenMode((v) => !v) },
+            { id: 'ws-symbols', label: '搜索工作区符号 (#symbol)', shortcut: '⌘T', run: () => { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } },
             { id: 'settings', label: '打开设置抽屉', run: () => setSettingsOpen(true) },
           ]}
           onClose={() => setQuickOpenVisible(false)}
           onSelect={(item) => handleOpenFile(item.absPath, item.repoPath, item.repoColor, item.line, undefined, undefined, false)}
           onSelectSplit={(item, dir) => handleOpenFile(item.absPath, item.repoPath, item.repoColor, item.line, 'secondary', dir, false)}
+          onSelectWorkspaceSymbol={(sym) => {
+            const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(sym.absPath, r.repo.path))?.repo;
+            handleOpenFile(sym.absPath, matchedRepo?.path, matchedRepo?.color, sym.line, undefined, undefined, false);
+          }}
           onJumpLine={(line) => {
             const pane = currentRuntime.focusedPane;
             const list = pane === 'secondary' ? currentRuntime.splitTabs : currentRuntime.tabs;
@@ -2835,6 +3048,242 @@ export function App(): JSX.Element {
           </div>,
           document.body,
         )}
+
+      {zenMode && (
+        <button
+          type="button"
+          class="zen-exit-pill"
+          onClick={() => setZenMode(false)}
+          title="退出禅模式 (Esc Esc)"
+        >
+          退出禅模式 (Esc Esc)
+        </button>
+      )}
+
+      {historyModal && (
+        <div class="modal-backdrop" onClick={() => setHistoryModal(null)}>
+          <div
+            class="modal-card history-modal"
+            style={{ width: 'min(760px, 92vw)', maxHeight: '82vh', display: 'flex', flexDirection: 'column' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="modal-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <strong style={{ fontSize: '13.5px' }}>
+                {historyModal.kind === 'local' ? '本地时间线 (Local History)' : 'Git 文件历史 (--follow)'} · {historyModal.relPath}
+              </strong>
+              <button type="button" class="btn-ghost" onClick={() => setHistoryModal(null)}>✕</button>
+            </div>
+            {historyModal.compareDiff ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px' }}>
+                  <span>{historyModal.compareDiff.title}</span>
+                  <button
+                    type="button"
+                    class="btn-ghost"
+                    onClick={() => setHistoryModal((m) => (m ? { ...m, compareDiff: null } : null))}
+                  >
+                    ← 返回列表
+                  </button>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, flex: 1, minHeight: 0, overflow: 'auto', fontSize: '11.5px', fontFamily: 'var(--font-mono)' }}>
+                  <pre style={{ margin: 0, padding: 8, border: '1px solid var(--border)', borderRadius: 6, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+                    {historyModal.compareDiff.leftText || '(空)'}
+                  </pre>
+                  <pre style={{ margin: 0, padding: 8, border: '1px solid var(--border)', borderRadius: 6, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+                    {historyModal.compareDiff.rightText || '(当前内容为空)'}
+                  </pre>
+                </div>
+              </div>
+            ) : historyModal.loading ? (
+              <div style={{ padding: 20, fontSize: '12.5px', opacity: 0.7 }}>正在加载历史记录…</div>
+            ) : historyModal.kind === 'local' ? (
+              historyModal.localEntries.length === 0 ? (
+                <div style={{ padding: 20, fontSize: '12.5px', opacity: 0.7 }}>暂无本地历史快照（每次保存文件且内容变化时自动记录）。</div>
+              ) : (
+                <div style={{ overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {historyModal.localEntries.map((entry) => (
+                    <div
+                      key={entry.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '8px 10px',
+                        border: '1px solid var(--border)',
+                        borderRadius: 6,
+                        fontSize: '12px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span>{new Date(entry.timestamp).toLocaleString()}</span>
+                        <span style={{ fontSize: '11px', opacity: 0.65 }}>{entry.size} B · {entry.id}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          class="btn-ghost"
+                          onClick={async () => {
+                            try {
+                              const [snapRes, curRes] = await Promise.all([
+                                bridge.callTool<{ content: string }>('agy_history_read', {
+                                  absPath: historyModal.absPath,
+                                  id: entry.id,
+                                }),
+                                bridge.callTool<{ content: string }>('agy_fs_read', {
+                                  absPath: historyModal.absPath,
+                                }).catch(() => ({ content: '' })),
+                              ]);
+                              setHistoryModal((m) =>
+                                m
+                                  ? {
+                                      ...m,
+                                      compareDiff: {
+                                        title: `左侧：${new Date(entry.timestamp).toLocaleString()}  vs  右侧：当前磁盘版本`,
+                                        leftText: snapRes.content ?? '',
+                                        rightText: curRes.content ?? '',
+                                      },
+                                    }
+                                  : null,
+                              );
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : String(err), 'error');
+                            }
+                          }}
+                        >
+                          与当前对比
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-primary"
+                          onClick={() => {
+                            setConfirmRequest({
+                              title: '恢复本地历史版本',
+                              message: `确定将 ${historyModal.relPath} 恢复到 ${new Date(entry.timestamp).toLocaleString()} 的快照吗？（当前内容会先自动备份到历史时间线）`,
+                              confirmLabel: '恢复',
+                              onConfirm: async () => {
+                                try {
+                                  await bridge.callTool('agy_history_restore', {
+                                    absPath: historyModal.absPath,
+                                    id: entry.id,
+                                  });
+                                  showToast('已恢复到此版本', 'success');
+                                  setHistoryModal(null);
+                                  triggerReloadOpenEditors();
+                                  if (activeProject) void refreshProjectSnapshot(activeProject.id);
+                                } catch (err) {
+                                  showToast(err instanceof Error ? err.message : String(err), 'error');
+                                }
+                              },
+                            });
+                          }}
+                        >
+                          恢复到此版本
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : historyModal.gitCommits.length === 0 ? (
+              <div style={{ padding: 20, fontSize: '12.5px', opacity: 0.7 }}>暂无 Git 提交历史。</div>
+            ) : (
+              <div style={{ overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {historyModal.gitCommits.map((c) => (
+                  <div
+                    key={c.hash}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '8px 10px',
+                      border: '1px solid var(--border)',
+                      borderRadius: 6,
+                      fontSize: '12px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                      <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <code style={{ marginRight: 6 }}>{c.shortHash}</code>
+                        {c.subject}
+                      </span>
+                      <span style={{ fontSize: '11px', opacity: 0.65 }}>
+                        {c.author} · {c.date}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-ghost"
+                      onClick={() => {
+                        if (!activeProject || !historyModal.repoPath) return;
+                        const matchedRepo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === historyModal.repoPath)?.repo;
+                        openEditorTab(activeProject.id, {
+                          key: `diff:commit:${c.hash}:${historyModal.absPath}`,
+                          kind: 'diff',
+                          absPath: historyModal.absPath,
+                          relPath: historyModal.relPath,
+                          fileName: historyModal.relPath.split('/').pop() || historyModal.relPath,
+                          repoPath: historyModal.repoPath,
+                          repoName: matchedRepo?.name,
+                          repoColor: matchedRepo?.color,
+                          diffMode: 'branch',
+                          commitHash: c.hash,
+                        });
+                        setHistoryModal(null);
+                      }}
+                    >
+                      Diff 对比
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {searchExportModal && (
+        <div class="modal-backdrop" onClick={() => setSearchExportModal(null)}>
+          <div
+            class="modal-card"
+            style={{ width: 'min(760px, 92vw)', maxHeight: '82vh', display: 'flex', flexDirection: 'column', gap: 10 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <strong style={{ fontSize: '13.5px' }}>{searchExportModal.title}</strong>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  onClick={async () => {
+                    await copyToClipboard(searchExportModal.text);
+                    showToast('已复制搜索结果', 'success');
+                  }}
+                >
+                  复制全部
+                </button>
+                <button type="button" class="btn-ghost" onClick={() => setSearchExportModal(null)}>✕</button>
+              </div>
+            </div>
+            <pre
+              style={{
+                margin: 0,
+                padding: 10,
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                overflow: 'auto',
+                flex: 1,
+                fontSize: '11.5px',
+                fontFamily: 'var(--font-mono)',
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {searchExportModal.text}
+            </pre>
+          </div>
+        </div>
+      )}
 
       {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}
       <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />

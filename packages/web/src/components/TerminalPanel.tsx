@@ -58,6 +58,8 @@ interface Props {
   onCommandFinished: () => void;
   onHidePanel: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+  headerTabs?: JSX.Element;
+  altContent?: JSX.Element | null;
 }
 
 const DARK_XTERM_THEME: ITheme = {
@@ -797,6 +799,8 @@ export function TerminalPanel({
   onCommandFinished,
   onHidePanel,
   onToast,
+  headerTabs,
+  altContent,
 }: Props): JSX.Element {
   const [showSideList, setShowSideList] = useState(true);
   const [sideWidth, setSideWidth] = useState(172);
@@ -909,24 +913,27 @@ export function TerminalPanel({
 
       <div class="terminal-header">
         <div class="terminal-tabs">
-          <span class="terminal-badge-title">
-            <TerminalIcon size={13} />
-            <span>{locale === 'zh-CN' ? '终端' : 'Terminal'}</span>
-            {focusedPane?.mode === 'pty' ? (
-              <span class="term-pty-tag" data-tip="真交互式 PTY 终端：已自动加载您的 ~/.zshrc、Powerlevel10k 皮肤与命令补全">
-                PTY
-              </span>
-            ) : focusedPane ? (
-              <span
-                class="term-pty-tag compat"
-                data-tip="检测到后台 MCP 进程仍为旧版（未重启）。重启后自动启用真 PTY 终端"
-              >
-                兼容模式
-              </span>
-            ) : null}
-          </span>
+          {headerTabs}
+          {!headerTabs && (
+            <span class="terminal-badge-title">
+              <TerminalIcon size={13} />
+              <span>{locale === 'zh-CN' ? '终端' : 'Terminal'}</span>
+              {focusedPane?.mode === 'pty' ? (
+                <span class="term-pty-tag" data-tip="真交互式 PTY 终端：已自动加载您的 ~/.zshrc、Powerlevel10k 皮肤与命令补全">
+                  PTY
+                </span>
+              ) : focusedPane ? (
+                <span
+                  class="term-pty-tag compat"
+                  data-tip="检测到后台 MCP 进程仍为旧版（未重启）。重启后自动启用真 PTY 终端"
+                >
+                  兼容模式
+                </span>
+              ) : null}
+            </span>
+          )}
           {/* Show group pills ONLY when right side-list is collapsed (eliminates duplicate tab row!) */}
-          {!showSideList &&
+          {!altContent && !showSideList &&
             groups.map((g, idx) => {
               const isActive = activeGroup?.id === g.id;
               const first = g.panes[0];
@@ -1031,7 +1038,8 @@ export function TerminalPanel({
         </div>
       </div>
 
-      <div class="terminal-main-row">
+      {altContent && <div class="terminal-alt-body" style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>{altContent}</div>}
+      <div class="terminal-main-row" style={altContent ? { display: 'none' } : undefined}>
         <div class="terminal-stage">
           {groups.length === 0 ? (
             <div class="empty-editor" style={{ padding: '14px' }}>

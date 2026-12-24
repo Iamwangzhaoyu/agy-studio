@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   DefinitionLocation,
   DefinitionResult,
   DiffResult,
+  EditorConfigSettings,
   EditorDiagnostic,
   FileReadResult,
   FileTreeNode,
@@ -18,8 +20,10 @@ import type {
   SearchMatch,
   SearchResult,
   SymbolItem,
+  WorkspaceSymbolItem,
 } from '@shared/types';
 import { discoverReposInProject, pickRepoColor } from './discovery';
+import type { HistoryEngine } from './history-engine';
 import { assertWithinAllowedRoots, execGit, execSafeBinary } from './security';
 import type { StateStore } from './state';
 
@@ -239,7 +243,94 @@ function matchesPathRule(
 }
 
 export class FsEngine {
-  constructor(private readonly state: StateStore) {}
+  constructor(
+    private readonly state: StateStore,
+    private readonly history?: HistoryEngine,
+  ) {}
+
+  private parseEditorConfig(filePath: string): EditorConfigSettings | null {
+    const ext = path.extname(filePath).toLowerCase();
+    const baseName = path.basename(filePath);
+    const allowedRoots = this.getAllowedRoots();
+    const resolvedRoots = allowedRoots
+      .map((r) => {
+        try {
+          return fs.realpathSync(path.resolve(r));
+        } catch {
+          return path.resolve(r);
+        }
+      });
+
+    let cur = path.dirname(filePath);
+    const result: EditorConfigSettings = {};
+    let foundAny = false;
+
+    for (let depth = 0; depth < 4; depth++) {
+      const cfgPath = path.join(cur, '.editorconfig');
+      if (fs.existsSync(cfgPath)) {
+        try {
+          const text = fs.readFileSync(cfgPath, 'utf8');
+          const lines = text.split(/\r?\n/);
+          let activeSection = false;
+          let isRoot = false;
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+            if (line.startsWith('[') && line.endsWith(']')) {
+              const pat = line.slice(1, -1).trim();
+              if (pat === '*' || pat === '**') {
+                activeSection = true;
+              } else if (pat.startsWith('*.')) {
+                const exts = pat
+                  .slice(1)
+                  .replace(/[{}]/g, '')
+                  .split(',')
+                  .map((s) => (s.startsWith('.') ? s.toLowerCase() : `.${s.toLowerCase()}`));
+                activeSection = exts.includes(ext);
+              } else {
+                activeSection = pat === baseName;
+              }
+              continue;
+            }
+            const eq = line.indexOf('=');
+            if (eq === -1) continue;
+            const k = line.slice(0, eq).trim().toLowerCase();
+            const v = line.slice(eq + 1).trim().toLowerCase();
+            if (k === 'root' && v === 'true') {
+              isRoot = true;
+              continue;
+            }
+            if (!activeSection) continue;
+            if (k === 'indent_style' && (v === 'space' || v === 'tab') && !result.indentStyle) {
+              result.indentStyle = v;
+              foundAny = true;
+            } else if (k === 'indent_size' && result.indentSize === undefined) {
+              const n = Number(v);
+              if (Number.isInteger(n) && n >= 1 && n <= 8) {
+                result.indentSize = n;
+                foundAny = true;
+              }
+            } else if (k === 'trim_trailing_whitespace' && (v === 'true' || v === 'false') && result.trimTrailingWhitespace === undefined) {
+              result.trimTrailingWhitespace = v === 'true';
+              foundAny = true;
+            } else if (k === 'insert_final_newline' && (v === 'true' || v === 'false') && result.insertFinalNewline === undefined) {
+              result.insertFinalNewline = v === 'true';
+              foundAny = true;
+            }
+          }
+          if (isRoot) break;
+        } catch {
+          // ignore unreadable .editorconfig
+        }
+      }
+      if (resolvedRoots.includes(cur)) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+
+    return foundAny ? result : null;
+  }
 
   private getAllowedRoots(): string[] {
     return this.state.getAllAllowedRoots();
@@ -488,6 +579,7 @@ export class FsEngine {
       largeFileMode: largeFileMode || undefined,
       superLongLine: superLongLine || undefined,
       draft,
+      editorConfig: this.parseEditorConfig(realPath),
     };
   }
 
@@ -498,11 +590,12 @@ export class FsEngine {
     force?: boolean;
   }): FileWriteResult {
     const realPath = assertWithinAllowedRoots(params.absPath, this.getAllowedRoots());
+    let prevDiskText: string | null = null;
 
-    if (!params.force && params.expectedSha256 && fs.existsSync(realPath)) {
+    if (fs.existsSync(realPath)) {
       const diskBuf = fs.readFileSync(realPath);
       const diskSha = crypto.createHash('sha256').update(diskBuf).digest('hex');
-      if (diskSha !== params.expectedSha256) {
+      if (!params.force && params.expectedSha256 && diskSha !== params.expectedSha256) {
         const diskStat = fs.statSync(realPath);
         return {
           ok: false,
@@ -512,6 +605,17 @@ export class FsEngine {
           diskContent: diskBuf.toString('utf8'),
           error: 'File was modified on disk (e.g. by Antigravity Agent) since you opened it.',
         };
+      }
+      if (!isBinaryBuffer(diskBuf) && diskBuf.length <= 512 * 1024) {
+        prevDiskText = diskBuf.toString('utf8');
+      }
+    }
+
+    if (prevDiskText !== null && prevDiskText !== params.content && this.history) {
+      try {
+        this.history.saveSnapshot(realPath, prevDiskText);
+      } catch {
+        // non-fatal snapshot failure
       }
     }
 
@@ -571,7 +675,7 @@ export class FsEngine {
     return { absPath: newPath };
   }
 
-  deleteEntry(absPath: string): { ok: boolean } {
+  deleteEntry(absPath: string, options?: { permanent?: boolean; trashDir?: string }): { ok: boolean; trashedTo?: string } {
     const realTarget = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
     for (const r of this.getAllowedRoots()) {
       let realRoot: string;
@@ -584,6 +688,50 @@ export class FsEngine {
         throw new Error('Cannot delete a project root directory.');
       }
     }
+
+    const permanent = Boolean(options?.permanent);
+    let targetLstat: fs.Stats | null = null;
+    try {
+      targetLstat = fs.lstatSync(realTarget);
+    } catch {
+      targetLstat = null;
+    }
+    if (!permanent && targetLstat) {
+      const trashRoot =
+        options?.trashDir ||
+        (process.platform === 'darwin'
+          ? path.join(os.homedir(), '.Trash')
+          : path.join(os.homedir(), '.local', 'share', 'Trash', 'files'));
+      fs.mkdirSync(trashRoot, { recursive: true });
+      const baseName = path.basename(realTarget);
+      const isDotFile = baseName.startsWith('.') && baseName.indexOf('.', 1) === -1;
+      const isDir = targetLstat.isDirectory();
+      const ext = isDir || isDotFile ? '' : path.extname(baseName);
+      const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+      let dest = path.join(trashRoot, baseName);
+      let attempt = 0;
+      const existsInTrash = (p: string) => {
+        try {
+          fs.lstatSync(p);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      while (existsInTrash(dest)) {
+        attempt += 1;
+        dest = path.join(trashRoot, `${stem}-${Date.now()}-${attempt}${ext}`);
+      }
+      try {
+        fs.renameSync(realTarget, dest);
+        this.state.clearDraftsUnder(realTarget);
+        return { ok: true, trashedTo: dest };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Move to Trash failed (${msg}). Pass permanent: true to delete permanently.`);
+      }
+    }
+
     fs.rmSync(realTarget, { recursive: true, force: true });
     this.state.clearDraftsUnder(realTarget);
     return { ok: true };
@@ -2007,6 +2155,90 @@ export class FsEngine {
       if (out.length >= 200) break;
     }
     return out;
+  }
+
+  /**
+   * Lightweight cross-file workspace symbol scan (exports, functions, classes, interfaces, components).
+   * Capped at 200 items, skips ignored directories and large files.
+   */
+  listWorkspaceSymbols(project: ProjectTabConfig, query = '', limit = 200): WorkspaceSymbolItem[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const q = query.trim().toLowerCase();
+    const { repos, nonGitRoots } = discoverReposInProject(project);
+    const rootsToScan: Array<{ base: string; dir: string; repoName?: string; repoColor?: string }> = [
+      ...repos.map((r) => ({ base: r.path, dir: r.path, repoName: r.name, repoColor: r.color })),
+      ...nonGitRoots.map((d) => ({ base: d, dir: d, repoName: path.basename(d) })),
+    ];
+    const codeExts = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.py', '.md']);
+    const results: WorkspaceSymbolItem[] = [];
+    const visited = new Set<string>();
+    const MAX_FILES = 600;
+    const MAX_FILE_BYTES = 512 * 1024;
+    let scannedFiles = 0;
+
+    const walk = (base: string, curDir: string, repoName?: string, repoColor?: string) => {
+      if (results.length >= safeLimit || scannedFiles >= MAX_FILES) return;
+      let realCur: string;
+      try {
+        realCur = fs.realpathSync(curDir);
+        if (visited.has(realCur)) return;
+        visited.add(realCur);
+      } catch {
+        return;
+      }
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(realCur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (results.length >= safeLimit || scannedFiles >= MAX_FILES) break;
+        if (entry.name.startsWith('.') && entry.name !== '.github') continue;
+        const full = path.join(realCur, entry.name);
+        if (entry.isDirectory()) {
+          if (HEAVY_IGNORE_DIRS.has(entry.name)) continue;
+          walk(base, full, repoName, repoColor);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!codeExts.has(ext)) continue;
+          try {
+            const st = fs.statSync(full);
+            if (st.size > MAX_FILE_BYTES) continue;
+          } catch {
+            continue;
+          }
+          scannedFiles++;
+          const relPath = path.relative(base, full).replace(/\\/g, '/');
+          let syms: SymbolItem[] = [];
+          try {
+            syms = this.listSymbols(full);
+          } catch {
+            continue;
+          }
+          for (const s of syms) {
+            if (q && !s.name.toLowerCase().includes(q) && !relPath.toLowerCase().includes(q)) {
+              continue;
+            }
+            results.push({
+              ...s,
+              absPath: full,
+              relPath,
+              repoName,
+              repoColor,
+            });
+            if (results.length >= safeLimit) break;
+          }
+        }
+      }
+    };
+
+    for (const r of rootsToScan) {
+      if (results.length >= safeLimit || scannedFiles >= MAX_FILES) break;
+      walk(r.base, r.dir, r.repoName, r.repoColor);
+    }
+
+    return results;
   }
 
   /**

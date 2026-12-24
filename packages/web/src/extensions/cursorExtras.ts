@@ -39,6 +39,7 @@ import {
   EditorView,
   gutter,
   GutterMarker,
+  highlightWhitespace,
   keymap,
   rectangularSelection,
   scrollPastEnd,
@@ -1655,6 +1656,24 @@ export function sortSelectedLines(view: EditorView): boolean {
   const to = doc.line(endLine).to;
   view.dispatch({ changes: { from, to, insert: lines.join('\n') } });
   return true;
+}
+
+export function sortSelectedLinesDesc(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const main = selection.main;
+  const startLine = main.empty ? 1 : doc.lineAt(main.from).number;
+  const endLine = main.empty ? doc.lines : doc.lineAt(main.to).number;
+  const lines: string[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) lines.push(doc.line(ln).text);
+  lines.sort((a, b) => b.localeCompare(a));
+  const from = doc.line(startLine).from;
+  const to = doc.line(endLine).to;
+  view.dispatch({ changes: { from, to, insert: lines.join('\n') } });
+  return true;
+}
+
+export function buildWhitespaceExtension(enabled: boolean): Extension {
+  return enabled ? highlightWhitespace() : [];
 }
 
 export function dedupSelectedLines(view: EditorView): boolean {
