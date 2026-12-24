@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { StateStore } from '../packages/server/state';
 import { TerminalEngine } from '../packages/server/terminal-engine';
 
-describe('TerminalEngine multi-session & cwd persistence', () => {
+describe('TerminalEngine multi-session, PTY & fallback pipe mode', () => {
   let tmpDir: string;
   let projDir: string;
   let subDir: string;
@@ -27,16 +27,15 @@ describe('TerminalEngine multi-session & cwd persistence', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('creates sessions inside allowed roots, runs commands, persists cd, and closes cleanly', async () => {
-    const sess = terminal.createSession(projDir);
+  it('creates pipe fallback sessions, runs commands, persists cd, and closes cleanly', async () => {
+    const sess = terminal.createSession(projDir, undefined, { preferPty: false });
+    expect(sess.mode).toBe('pipe');
     expect(sess.cwd).toBe(fs.realpathSync(projDir));
 
-    // Test built-in cd persistence
     terminal.execCommand(sess.id, 'cd sub');
     let poll = terminal.pollOutput(sess.id, 0);
     expect(poll.cwd).toBe(fs.realpathSync(subDir));
 
-    // Test real shell command execution & incremental output
     terminal.execCommand(sess.id, 'echo hello-agy-terminal');
     for (let i = 0; i < 30; i++) {
       poll = terminal.pollOutput(sess.id, 0);
@@ -47,7 +46,31 @@ describe('TerminalEngine multi-session & cwd persistence', () => {
     expect(poll.running).toBe(false);
     expect(poll.exitCode).toBe(0);
 
-    // Test close
+    expect(terminal.closeSession(sess.id).ok).toBe(true);
+    expect(terminal.listSessions().length).toBe(0);
+  });
+
+  it('spawns real interactive PTY shell with resize, raw keystroke I/O, and low-latency long-poll', async () => {
+    if (process.platform === 'win32') return;
+    const sess = terminal.createSession(projDir, undefined, { cols: 90, rows: 24, preferPty: true });
+    expect(sess.mode).toBe('pty');
+    expect(sess.running).toBe(true);
+    expect(sess.fontFamily).toBeTruthy();
+
+    expect(terminal.resizeSession(sess.id, 110, 28).ok).toBe(true);
+
+    // Send an interactive command and collect via long-poll
+    terminal.writeInput(sess.id, 'echo __AGY_PTY_OK__\r');
+    let acc = '';
+    let seq = 0;
+    for (let i = 0; i < 12; i++) {
+      const p = await terminal.pollOutputAsync(sess.id, seq, 400);
+      seq = p.seq;
+      acc += p.chunk;
+      if (acc.includes('__AGY_PTY_OK__')) break;
+    }
+    expect(acc).toContain('__AGY_PTY_OK__');
+
     expect(terminal.closeSession(sess.id).ok).toBe(true);
     expect(terminal.listSessions().length).toBe(0);
   });

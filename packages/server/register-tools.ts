@@ -1409,17 +1409,62 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_term_create',
     {
-      description: 'Create a new built-in terminal session anchored to a workspace directory',
+      description: 'Create a new interactive PTY (or fallback pipe) terminal session anchored to a workspace directory',
       inputSchema: {
         cwd: z.string().optional(),
         title: z.string().optional(),
+        cols: z.number().int().min(20).max(400).optional(),
+        rows: z.number().int().min(4).max(120).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const session = terminal.createSession(args.cwd, args.title);
+        const session = terminal.createSession(args.cwd, args.title, {
+          cols: args.cols,
+          rows: args.rows,
+        });
         return okResult({ session });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_write',
+    {
+      description: 'Write raw interactive keystrokes or pasted text to a PTY terminal session',
+      inputSchema: {
+        sessionId: z.string().min(1),
+        data: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const session = terminal.writeInput(args.sessionId, args.data);
+        return okResult({ session });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_resize',
+    {
+      description: 'Resize a PTY terminal session window dimensions (cols x rows)',
+      inputSchema: {
+        sessionId: z.string().min(1),
+        cols: z.number().int().min(20).max(400),
+        rows: z.number().int().min(4).max(120),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        return okResult(terminal.resizeSession(args.sessionId, args.cols, args.rows));
       } catch (err) {
         return errResult(err);
       }
@@ -1449,16 +1494,17 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_term_poll',
     {
-      description: 'Poll incremental output chunk and running status for a terminal session',
+      description: 'Poll incremental ANSI output chunk (with optional low-latency long-poll waitMs) for a terminal session',
       inputSchema: {
         sessionId: z.string().min(1),
         sinceSeq: z.number().int().min(0).default(0),
+        waitMs: z.number().int().min(0).max(1500).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const poll = terminal.pollOutput(args.sessionId, args.sinceSeq);
+        const poll = await terminal.pollOutputAsync(args.sessionId, args.sinceSeq, args.waitMs ?? 0);
         return okResult({ poll });
       } catch (err) {
         return errResult(err);

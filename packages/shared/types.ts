@@ -327,6 +327,10 @@ export interface TerminalSessionInfo {
   id: string;
   title: string;
   cwd: string;
+  mode: 'pty' | 'pipe';
+  shellName: string;
+  processTitle?: string;
+  fontFamily?: string;
   running: boolean;
   exitCode: number | null;
   seq: number;
@@ -335,6 +339,8 @@ export interface TerminalSessionInfo {
 export interface TerminalPollResult {
   id: string;
   cwd: string;
+  mode: 'pty' | 'pipe';
+  processTitle?: string;
   running: boolean;
   exitCode: number | null;
   seq: number;

@@ -12,7 +12,7 @@ import {
   type SplitDirection,
   type TerminalSessionInfo,
 } from '@shared/types';
-import { bridge } from './api';
+import { bridge, type BootStageInfo } from './api';
 import { CodeEditor } from './components/CodeEditor';
 import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
 import { DiffEditor } from './components/DiffEditor';
@@ -67,7 +67,12 @@ export function App(): JSX.Element {
     settings: { ...DEFAULT_SETTINGS },
   });
   const [booting, setBooting] = useState(true);
-  const [bootStage, setBootStage] = useState('正在启动 AGY Studio...');
+  const [bootStage, setBootStage] = useState<BootStageInfo>({
+    label: '引擎已就绪，正在连接 Antigravity 宿主...',
+    percent: 36,
+    step: 1,
+  });
+  const [bootElapsedSec, setBootElapsedSec] = useState('0.0');
   const [hostTheme, setHostTheme] = useState<'dark' | 'light'>('dark');
   const [connected, setConnected] = useState(false);
 
@@ -183,6 +188,29 @@ export function App(): JSX.Element {
     }
   };
 
+  // Seamless boot progress timer carrying over from app.html frame-0 splash
+  useEffect(() => {
+    const win = window as unknown as {
+      __AGY_BOOT_T0__?: number;
+      __AGY_BOOT_STOP__?: () => void;
+    };
+    win.__AGY_BOOT_STOP__?.();
+    if (!booting) return;
+    const t0 =
+      typeof win.__AGY_BOOT_T0__ === 'number'
+        ? win.__AGY_BOOT_T0__
+        : typeof performance !== 'undefined'
+          ? performance.now()
+          : Date.now();
+    const tick = () => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      setBootElapsedSec(((now - t0) / 1000).toFixed(1));
+    };
+    tick();
+    const timer = window.setInterval(tick, 100);
+    return () => window.clearInterval(timer);
+  }, [booting]);
+
   // Bootstrap MCP App connection cleanly with instant state hydration
   useEffect(() => {
     const offStage = bridge.onStage((s) => setBootStage(s));
@@ -234,6 +262,7 @@ export function App(): JSX.Element {
           try {
             const hostWorkspace = bridge.getDetectedHostWorkspace();
             if (hostWorkspace) {
+              setBootStage({ label: '已检测到当前项目，正在自动关联...', percent: 82, step: 2 });
               const added = await bridge.callTool<{ project: ProjectTabConfig; state: PersistedState }>(
                 'agy_add_project',
                 { dirPath: hostWorkspace },
@@ -246,6 +275,7 @@ export function App(): JSX.Element {
                 return;
               }
             }
+            setBootStage({ label: '正在加载项目目录与 Git 仓库状态...', percent: 86, step: 3 });
             const res = await bridge.callTool<{
               state: PersistedState;
               initialSnapshot?: ProjectSnapshot | null;
@@ -773,17 +803,21 @@ export function App(): JSX.Element {
       const targetCwd = cwd || activeProject?.roots[0];
       const res = await bridge.callTool<{ session: TerminalSessionInfo }>('agy_term_create', {
         cwd: targetCwd,
+        cols: 100,
+        rows: 22,
       });
       const s = res.session;
       return {
         sessionId: s.id,
         title: s.title,
         cwd: s.cwd,
+        mode: s.mode,
+        shellName: s.shellName,
+        processTitle: s.processTitle,
+        fontFamily: s.fontFamily,
         running: s.running,
         exitCode: s.exitCode,
-        output: `[AGY Terminal] ${s.cwd}\n`,
         seq: s.seq,
-        history: [],
       };
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error');
@@ -869,12 +903,13 @@ export function App(): JSX.Element {
   const handleOpenExternalTerminal = async (dirPath?: string) => {
     try {
       const targetCwd = dirPath || activeProject?.roots[0];
-      const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_term_open_external', {
+      const res = await bridge.callTool<{ ok: boolean; appName?: string; error?: string }>('agy_term_open_external', {
         cwd: targetCwd,
       });
-      if (!res.ok) throw new Error(res.error || '无法打开系统终端');
+      if (!res.ok) throw new Error(res.error || '无法打开外部终端');
       const folderName = (targetCwd || '').split(/[\\/]/).pop() || 'Terminal';
-      showToast(`已在系统终端打开: ${folderName}`, 'success');
+      const appLabel = res.appName || '系统终端';
+      showToast(`已在 ${appLabel} 中打开: ${folderName}`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -1315,8 +1350,45 @@ export function App(): JSX.Element {
 
       {booting ? (
         <div class="agy-boot-splash">
-          <div class="agy-boot-spinner" />
-          <div>{bootStage}</div>
+          <div class="agy-boot-card">
+            <div class="agy-boot-head">
+              <div class="agy-boot-logo">
+                <div class="agy-boot-spinner" />
+              </div>
+              <div>
+                <div class="agy-boot-title">AGY Studio</div>
+                <div class="agy-boot-sub">轻量多项目 IDE · Git 工作台 · 真终端</div>
+              </div>
+            </div>
+            <div class="agy-boot-bar-wrap">
+              <div class="agy-boot-meta">
+                <span class="agy-boot-stage-text">{bootStage.label}</span>
+                <span class="agy-boot-nums">
+                  {bootStage.percent}% · {bootElapsedSec}s
+                </span>
+              </div>
+              <div class="agy-boot-track">
+                <div class="agy-boot-fill" style={{ width: `${bootStage.percent}%` }} />
+              </div>
+            </div>
+            <div class="agy-boot-steps">
+              {['加载运行引擎', '连接宿主通道', '探测当前项目', '同步目录与 Git'].map((stepLabel, i) => {
+                const cls =
+                  i < bootStage.step ? 'done' : i === bootStage.step ? 'active' : '';
+                return (
+                  <div key={stepLabel} class={`agy-boot-step ${cls}`}>
+                    <span class="agy-boot-dot" />
+                    <span>{stepLabel}</span>
+                  </div>
+                );
+              })}
+            </div>
+            {Number(bootElapsedSec) >= 3.5 && (
+              <div class="agy-boot-tip">
+                首次冷启动正在初始化宿主通道与扫描仓库，请稍候片刻，后续打开将瞬间就绪。
+              </div>
+            )}
+          </div>
         </div>
       ) : !activeProject ? (
         <WelcomeView
@@ -1485,9 +1557,11 @@ export function App(): JSX.Element {
               {renderDropPreview()}
             </main>
 
-            {terminalOpen && (
+            {(terminalOpen || terminalGroups.length > 0) && (
               <TerminalPanel
                 locale={locale}
+                isDark={isDark}
+                visible={terminalOpen}
                 groups={terminalGroups}
                 activeGroupId={activeTermGroupId}
                 height={terminalHeight}
@@ -1503,6 +1577,13 @@ export function App(): JSX.Element {
                 onClosePane={handleCloseTerminalPane}
                 onOpenExternal={(cwd) => void handleOpenExternalTerminal(cwd)}
                 onUpdatePane={handleUpdateTerminalPane}
+                onAttachText={async (label, text) => {
+                  const res = await bridge.attachContextPill(label, text);
+                  showToast(
+                    res === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'),
+                    'success',
+                  );
+                }}
                 onCommandFinished={() => {
                   if (activeProject) {
                     void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });

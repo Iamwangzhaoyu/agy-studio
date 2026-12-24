@@ -598,3 +598,13 @@ export function StopIcon({ size = 12 }: IconProps): JSX.Element {
     </svg>
   );
 }
+
+export function CollapseFoldersIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <rect x="2.2" y="2.2" width="8.6" height="8.6" rx="1.5" stroke="currentColor" stroke-width="1.3" />
+      <path d="M5 6.5h3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      <path d="M5.5 13.4h6.4A1.6 1.6 0 0 0 13.5 11.8V5.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+    </svg>
+  );
+}

@@ -12,9 +12,15 @@ export interface HostCapabilitiesSummary {
   theme: 'dark' | 'light';
 }
 
+export interface BootStageInfo {
+  label: string;
+  percent: number;
+  step: number; // 0: engine, 1: host, 2: workspace, 3: project/git
+}
+
 type ToolResultHandler = (payload: OpenToolResult) => void;
 type ThemeChangeHandler = (theme: 'dark' | 'light') => void;
-type StageHandler = (stage: string) => void;
+type StageHandler = (stage: BootStageInfo) => void;
 
 // Zero-zod StandardSchema passthrough to avoid bundling zod v4 (~300KB) into the webview HTML
 const PASSTHROUGH_SCHEMA = {
@@ -25,7 +31,8 @@ const PASSTHROUGH_SCHEMA = {
   },
 };
 
-const MAX_CONCURRENT_TOOL_CALLS = 8; // Host hard cap is 24; keep wide safety margin!
+const MAX_CONCURRENT_TOOL_CALLS = 8; // Regular tool calls cap
+const MAX_CONCURRENT_TERM_POLLS = 4; // Separate cap for terminal long-polls so typing/UI NEVER queues behind polls (8+4=12 << host cap 24)
 const DEDUPE_READ_TOOLS = new Set([
   'agy_poll_rev',
   'agy_project_snapshot',
@@ -33,7 +40,6 @@ const DEDUPE_READ_TOOLS = new Set([
   'agy_git_branches',
   'agy_git_blame',
   'agy_fs_npm_deps',
-  'agy_term_poll',
 ]);
 
 class AgyBridge {
@@ -46,6 +52,8 @@ class AgyBridge {
   private bootStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   private inFlight = 0;
   private waitQueue: Array<() => void> = [];
+  private pollInFlight = 0;
+  private pollWaitQueue: Array<() => void> = [];
   private dedupeMap = new Map<string, Promise<unknown>>();
   public capabilities: HostCapabilitiesSummary = {
     canCallServer: false,
@@ -69,8 +77,9 @@ class AgyBridge {
     return undefined;
   }
 
-  private emitStage(stage: string) {
-    for (const fn of this.stageListeners) fn(stage);
+  private emitStage(label: string, percent: number, step: number) {
+    const info: BootStageInfo = { label, percent, step };
+    for (const fn of this.stageListeners) fn(info);
   }
 
   onStage(cb: StageHandler): () => void {
@@ -80,10 +89,10 @@ class AgyBridge {
 
   async init(): Promise<void> {
     if (this.connected) return;
-    this.emitStage('正在连接 Antigravity 宿主...');
+    this.emitStage('引擎已就绪，正在连接 Antigravity 宿主...', 42, 1);
     // Disable autoResize & webMcpBridge to avoid layout thrashing and extra startup probing
     const app = new App(
-      { name: 'AGY Studio', version: '1.2.0' },
+      { name: 'AGY Studio', version: '1.2.2' },
       {},
       { autoResize: false, webMcpBridge: false },
     );
@@ -91,12 +100,13 @@ class AgyBridge {
 
     // Register handlers BEFORE connect() per MCP Apps spec
     app.ontoolinput = () => {
-      this.emitStage('正在接收工作区上下文...');
+      this.emitStage('正在接收当前对话工作区上下文...', 58, 2);
     };
 
     app.ontoolresult = (result) => {
       const parsed = extractStructured<OpenToolResult>(result);
       if (parsed) {
+        this.emitStage('工作区已就绪，正在渲染界面...', 96, 3);
         this.pendingInitialPayload = parsed;
         for (const fn of this.toolResultListeners) fn(parsed);
       }
@@ -116,7 +126,7 @@ class AgyBridge {
     try {
       await app.connect();
       this.connected = true;
-      this.emitStage('正在加载项目与文件树...');
+      this.emitStage('已连接宿主，正在探测当前项目与文件树...', 72, 2);
       const ctx = app.getHostContext();
       if (ctx?.theme) {
         applyDocumentTheme(ctx.theme);
@@ -152,7 +162,19 @@ class AgyBridge {
     return () => this.themeListeners.delete(cb);
   }
 
-  private acquireSlot(): Promise<void> {
+  private acquireSlot(isTermPoll: boolean): Promise<void> {
+    if (isTermPoll) {
+      if (this.pollInFlight < MAX_CONCURRENT_TERM_POLLS) {
+        this.pollInFlight++;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        this.pollWaitQueue.push(() => {
+          this.pollInFlight++;
+          resolve();
+        });
+      });
+    }
     if (this.inFlight < MAX_CONCURRENT_TOOL_CALLS) {
       this.inFlight++;
       return Promise.resolve();
@@ -165,7 +187,13 @@ class AgyBridge {
     });
   }
 
-  private releaseSlot(): void {
+  private releaseSlot(isTermPoll: boolean): void {
+    if (isTermPoll) {
+      this.pollInFlight = Math.max(0, this.pollInFlight - 1);
+      const next = this.pollWaitQueue.shift();
+      if (next) next();
+      return;
+    }
     this.inFlight = Math.max(0, this.inFlight - 1);
     const next = this.waitQueue.shift();
     if (next) next();
@@ -184,8 +212,9 @@ class AgyBridge {
       return this.dedupeMap.get(dedupeKey) as Promise<T>;
     }
 
+    const isTermPoll = name === 'agy_term_poll';
     const task = (async (): Promise<T> => {
-      await this.acquireSlot();
+      await this.acquireSlot(isTermPoll);
       try {
         const res = await this.app!.callServerTool({ name, arguments: args });
         const data = extractStructured<T & { error?: string }>(res);
@@ -194,7 +223,7 @@ class AgyBridge {
         }
         return (data ?? {}) as T;
       } finally {
-        this.releaseSlot();
+        this.releaseSlot(isTermPoll);
         if (dedupeKey) this.dedupeMap.delete(dedupeKey);
       }
     })();

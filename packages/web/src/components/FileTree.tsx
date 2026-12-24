@@ -6,6 +6,7 @@ import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import {
   ChevronIcon,
+  CollapseFoldersIcon,
   CopyIcon,
   DiffIcon,
   ExternalIcon,
@@ -274,6 +275,22 @@ export function FileTree({
     }
   };
 
+  const collapseAllFolders = () => {
+    const rootSet = new Set(roots.map((r) => r.path));
+    const hasOpenSubDir = Object.entries(expandedRef.current).some(
+      ([dir, open]) => open && !rootSet.has(dir),
+    );
+    const next: Record<string, boolean> = {};
+    if (roots.length === 1 && hasOpenSubDir) {
+      // Single-root project: keep the single repo root open while collapsing all subfolders
+      next[roots[0].path] = true;
+    } else {
+      // Multi-root project (or already collapsed subdirs): collapse every folder cleanly
+      for (const r of roots) next[r.path] = false;
+    }
+    setExpanded(next);
+  };
+
   const startCreateIn = (dir: string, isDir: boolean, repoPath?: string, repoColor?: string) => {
     setExpanded((prev) => ({ ...prev, [dir]: true }));
     if (!childrenMap[dir]) {
@@ -292,9 +309,9 @@ export function FileTree({
   const openMenu = (e: MouseEvent, info: Omit<ContextMenuState, 'x' | 'y'>) => {
     e.preventDefault();
     e.stopPropagation();
-    const x = Math.min(e.clientX, window.innerWidth - 220);
-    const y = Math.min(e.clientY, window.innerHeight - 330);
-    setCtxMenu({ ...info, x: Math.max(4, x), y: Math.max(4, y) });
+    const x = Math.min(e.clientX, Math.max(6, window.innerWidth - 210));
+    const y = Math.min(e.clientY, Math.max(6, window.innerHeight - 330));
+    setCtxMenu({ ...info, x: Math.max(6, x), y: Math.max(6, y) });
   };
 
   const handleCreateSubmit = async (e: Event, repoPath?: string, repoColor?: string) => {
@@ -582,6 +599,13 @@ export function FileTree({
           <button class="icon-btn" data-tip={t(locale, 'addFolderToProject')} onClick={onAddFolderToProject}>
             <FolderPlusIcon size={13} />
           </button>
+          <button
+            class="icon-btn"
+            data-tip={t(locale, 'collapseAllFolders')}
+            onClick={collapseAllFolders}
+          >
+            <CollapseFoldersIcon size={13} />
+          </button>
           <button class="icon-btn" data-tip={t(locale, 'refresh')} onClick={onRefresh}>
             <RefreshIcon size={13} />
           </button>
@@ -590,8 +614,14 @@ export function FileTree({
 
       <div class="sidebar-scroll">
         {!snapshot ? (
-          <div class="empty-editor" style={{ padding: '24px 12px', fontSize: '12px' }}>
-            正在扫描目录与仓库...
+          <div class="tree-skeleton">
+            <div class="tree-skel-row" style={{ width: '68%' }} />
+            <div class="tree-skel-row" style={{ width: '54%', marginLeft: '14px' }} />
+            <div class="tree-skel-row" style={{ width: '76%', marginLeft: '14px' }} />
+            <div class="tree-skel-row" style={{ width: '62%', marginLeft: '28px' }} />
+            <div class="tree-skel-row" style={{ width: '70%' }} />
+            <div class="tree-skel-row" style={{ width: '58%', marginLeft: '14px' }} />
+            <div class="tree-skel-hint">正在扫描目录与 Git 仓库状态...</div>
           </div>
         ) : (
           roots.map((root) => {
@@ -699,7 +729,7 @@ export function FileTree({
                 }}
               >
                 <ExternalIcon size={13} />
-                <span>{locale === 'zh-CN' ? '在系统终端中打开' : 'Open in External Terminal'}</span>
+                <span>{locale === 'zh-CN' ? '在 iTerm2 / 系统终端中打开' : 'Open in iTerm2 / External Terminal'}</span>
               </button>
               <div class="context-menu-sep" />
               <button
