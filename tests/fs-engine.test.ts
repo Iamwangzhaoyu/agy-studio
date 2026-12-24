@@ -158,4 +158,25 @@ describe('FsEngine, shadow drafts & VS Code-grade search', () => {
     );
     expect(conflictDiags.some((d) => d.source === 'git' && d.line === 2)).toBe(true);
   });
+
+  it('allows valid filenames containing double dots while blocking traversal, and migrates/cleans drafts on rename/delete', () => {
+    const valid = fsEngine.createEntry(projectDir, 'foo..bar.ts', false);
+    expect(fs.existsSync(valid.absPath)).toBe(true);
+    expect(() => fsEngine.createEntry(projectDir, '../escape.ts', false)).toThrow();
+
+    // Save draft under src/components/Button.vue, then rename directory `components` -> `ui`
+    const btnPath = fs.realpathSync(path.join(projectDir, 'src', 'components', 'Button.vue'));
+    const btnInfo = fsEngine.readFile(btnPath, projectDir);
+    state.saveDraft(btnPath, '<template>draft edit</template>', btnInfo.sha256);
+
+    const compDir = path.join(projectDir, 'src', 'components');
+    const renamedDir = fsEngine.renameEntry(compDir, 'ui');
+    const movedBtnPath = path.join(renamedDir.absPath, 'Button.vue');
+    expect(state.getDraft(btnPath)).toBeNull();
+    expect(state.getDraft(movedBtnPath)?.content).toBe('<template>draft edit</template>');
+
+    // Deleting directory clears nested file drafts
+    fsEngine.deleteEntry(renamedDir.absPath);
+    expect(state.getDraft(movedBtnPath)).toBeNull();
+  });
 });

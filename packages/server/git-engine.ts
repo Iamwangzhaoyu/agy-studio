@@ -462,15 +462,25 @@ export class GitEngine {
       const untracked: string[] = [];
       const tracked: string[] = [];
 
-      const status = await execGit({ cwd: realRepo, args: ['status', '--porcelain=v1', '-z'] });
+      // CRITICAL: pass -uall so untracked files inside newly created directories are listed individually
+      // (matching getRepoStatus), preventing false "pathspec did not match" errors on discard!
+      const status = await execGit({ cwd: realRepo, args: ['status', '--porcelain=v1', '-z', '-uall'] });
       const untrackedSet = new Set<string>();
       for (const tok of status.stdout.split('\0')) {
         if (tok.startsWith('?? ')) untrackedSet.add(tok.slice(3));
       }
 
       if (relPaths.length === 0) {
-        const res1 = await execGit({ cwd: realRepo, args: ['checkout', '--', '.'] });
+        const hasIndexEntries =
+          (await execGit({ cwd: realRepo, args: ['ls-files', '--'] })).stdout.trim().length > 0;
+        let res1: { code: number; stdout: string; stderr: string } = { code: 0, stdout: '', stderr: '' };
+        if (hasIndexEntries) {
+          res1 = await execGit({ cwd: realRepo, args: ['checkout', '--', '.'] });
+        }
         const res2 = await execGit({ cwd: realRepo, args: ['clean', '-fd'] });
+        if (res1.code === 0 && res2.code === 0) {
+          this.state.clearDraftsUnder(realRepo);
+        }
         return res1.code === 0 ? toActionResult(res2) : toActionResult(res1);
       }
 
@@ -483,10 +493,15 @@ export class GitEngine {
       if (tracked.length > 0) {
         const res = await execGit({ cwd: realRepo, args: ['checkout', '--', ...tracked] });
         if (res.code !== 0) return toActionResult(res);
+        for (const rel of tracked) {
+          const { absPath } = this.ensureFileInRepo(realRepo, rel);
+          this.state.clearDraft(absPath);
+        }
       }
       for (const rel of untracked) {
         const { absPath } = this.ensureFileInRepo(realRepo, rel);
         fs.rmSync(absPath, { recursive: true, force: true });
+        this.state.clearDraftsUnder(absPath);
       }
       return { ok: true };
     });
@@ -529,6 +544,10 @@ export class GitEngine {
       }
 
       const applyRes = await execGit({ cwd: realRepo, args: applyArgs, input: patch });
+      if (applyRes.code === 0 && params.action === 'revert') {
+        const { absPath } = this.ensureFileInRepo(realRepo, gitRel);
+        this.state.clearDraft(absPath);
+      }
       return toActionResult(applyRes);
     });
   }
@@ -588,16 +607,26 @@ export class GitEngine {
     });
   }
 
-  async scanCommitHygiene(repoPath: string): Promise<HygieneIssue[]> {
+  async scanCommitHygiene(repoPath: string, includeWorkingTreeIfNoStaged = false): Promise<HygieneIssue[]> {
     const realRepo = this.ensureRepoAllowed(repoPath);
     const issues: HygieneIssue[] = [];
 
-    // Check staged files list
+    // Check staged files list first
     const stagedList = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--name-only', '-z'] });
     const stagedFiles = stagedList.stdout.split('\0').filter(Boolean);
+    const scanWorktree = stagedFiles.length === 0 && includeWorkingTreeIfNoStaged;
+
+    let filesToSizeCheck = stagedFiles;
+    if (scanWorktree) {
+      const wtList = await execGit({ cwd: realRepo, args: ['status', '--porcelain=v1', '-z', '-uall'] });
+      filesToSizeCheck = wtList.stdout
+        .split('\0')
+        .filter((t) => t.length > 3)
+        .map((t) => t.slice(3));
+    }
 
     // 1. Large file check (> 5MB)
-    for (const rel of stagedFiles) {
+    for (const rel of filesToSizeCheck) {
       const abs = path.join(realRepo, rel);
       try {
         const st = fs.statSync(abs);
@@ -606,7 +635,7 @@ export class GitEngine {
             severity: 'warning',
             kind: 'large-file',
             file: rel,
-            message: `Large staged file (${(st.size / (1024 * 1024)).toFixed(1)} MB > 5 MB)`,
+            message: `Large file to be committed (${(st.size / (1024 * 1024)).toFixed(1)} MB > 5 MB)`,
           });
         }
       } catch {
@@ -614,8 +643,13 @@ export class GitEngine {
       }
     }
 
-    // 2. Scan added lines in staged diff
-    const diffRes = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--unified=0', '--no-color'] });
+    // 2. Scan added lines in staged diff (or working tree diff when auto-staging on commit)
+    const diffRes = await execGit({
+      cwd: realRepo,
+      args: scanWorktree
+        ? ['diff', '--unified=0', '--no-color']
+        : ['diff', '--cached', '--unified=0', '--no-color'],
+    });
     if (diffRes.code === 0 && diffRes.stdout) {
       let currentFile = '';
       let currentLine = 0;

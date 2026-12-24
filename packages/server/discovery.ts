@@ -192,6 +192,22 @@ export function resolveGitDir(repoPath: string): string | null {
 }
 
 /**
+ * Resolve the common .git directory for worktrees (where refs/ and packed-refs live).
+ */
+export function resolveGitCommonDir(gitDir: string): string {
+  const commonFile = path.join(gitDir, 'commondir');
+  try {
+    if (fs.existsSync(commonFile) && fs.statSync(commonFile).isFile()) {
+      const rel = fs.readFileSync(commonFile, 'utf8').trim();
+      if (rel) return path.resolve(gitDir, rel);
+    }
+  } catch {
+    // ignore
+  }
+  return gitDir;
+}
+
+/**
  * Lightweight change revision fingerprint for active project polling.
  * Avoids running expensive `git status` when neither `.git` metadata nor top-level mtimes changed.
  */
@@ -201,6 +217,7 @@ export function computeProjectRev(project: ProjectTabConfig): string {
 
   for (const repo of repos) {
     const gitDir = resolveGitDir(repo.path);
+    const commonDir = gitDir ? resolveGitCommonDir(gitDir) : null;
     const probes = [
       repo.path,
       gitDir ? path.join(gitDir, 'index') : '',
@@ -208,8 +225,10 @@ export function computeProjectRev(project: ProjectTabConfig): string {
       gitDir ? path.join(gitDir, 'MERGE_HEAD') : '',
       gitDir ? path.join(gitDir, 'REBASE_HEAD') : '',
       gitDir ? path.join(gitDir, 'CHERRY_PICK_HEAD') : '',
-      gitDir ? path.join(gitDir, 'refs', 'heads') : '',
-      gitDir ? path.join(gitDir, 'refs', 'remotes') : '',
+      gitDir ? path.join(gitDir, 'REVERT_HEAD') : '',
+      commonDir ? path.join(commonDir, 'packed-refs') : '',
+      commonDir ? path.join(commonDir, 'refs', 'heads') : '',
+      commonDir ? path.join(commonDir, 'refs', 'remotes') : '',
     ];
 
     for (const p of probes) {
@@ -222,16 +241,24 @@ export function computeProjectRev(project: ProjectTabConfig): string {
       }
     }
 
-    // Also include HEAD ref target file mtime if symbolic ref
+    // Include HEAD content and resolved ref commit hash (handles branch switches, resets & worktrees)
     if (gitDir) {
       try {
         const headText = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
         parts.push(`head:${headText}`);
         if (headText.startsWith('ref:')) {
-          const refPath = path.join(gitDir, headText.slice(4).trim());
-          if (fs.existsSync(refPath)) {
-            const st = fs.statSync(refPath);
-            parts.push(`ref:${st.mtimeMs}:${st.size}`);
+          const refRel = headText.slice(4).trim();
+          const candidates = [path.join(gitDir, refRel)];
+          if (commonDir && commonDir !== gitDir) {
+            candidates.push(path.join(commonDir, refRel));
+          }
+          for (const refPath of candidates) {
+            if (fs.existsSync(refPath)) {
+              const st = fs.statSync(refPath);
+              const refHash = fs.readFileSync(refPath, 'utf8').trim().slice(0, 40);
+              parts.push(`ref:${refPath}:${st.mtimeMs}:${refHash}`);
+              break;
+            }
           }
         }
       } catch {
@@ -346,6 +373,88 @@ export async function pickFolderNative(promptTitle = 'Select Project Folder'): P
     return { path: kdialog.stdout.trim() };
   }
   return { path: null, error: 'No native folder dialog found. Please paste the folder path.' };
+}
+
+/**
+ * Open a native OS terminal window rooted at the given directory.
+ * Strictly passes dirPath via argv (zero shell interpolation) to prevent command injection.
+ */
+export async function openTerminalInDir(dirPath: string): Promise<{
+  ok: boolean;
+  terminal?: string;
+  error?: string;
+}> {
+  const platform = process.platform;
+
+  if (platform === 'darwin') {
+    const termRes = await execSafeBinary('open', ['-a', 'Terminal', dirPath], dirPath, 10_000);
+    if (termRes.code === 0) {
+      return { ok: true, terminal: 'Terminal' };
+    }
+    const itermRes = await execSafeBinary('open', ['-a', 'iTerm', dirPath], dirPath, 10_000);
+    if (itermRes.code === 0) {
+      return { ok: true, terminal: 'iTerm' };
+    }
+    return {
+      ok: false,
+      error: termRes.stderr.trim() || itermRes.stderr.trim() || 'Could not launch macOS Terminal',
+    };
+  }
+
+  if (platform === 'win32') {
+    const wtRes = await execSafeBinary('wt.exe', ['-d', dirPath], dirPath, 10_000);
+    if (wtRes.code === 0) {
+      return { ok: true, terminal: 'Windows Terminal' };
+    }
+    const cmdRes = await execSafeBinary(
+      'cmd.exe',
+      ['/c', 'start', '', '/D', dirPath, 'cmd.exe'],
+      dirPath,
+      10_000,
+    );
+    if (cmdRes.code === 0) {
+      return { ok: true, terminal: 'Command Prompt' };
+    }
+    return { ok: false, error: cmdRes.stderr.trim() || 'Could not launch Windows terminal' };
+  }
+
+  // Linux: spawn detached terminal emulator with safe argv
+  const { spawn } = await import('node:child_process');
+  const candidates: Array<{ bin: string; args: string[]; label: string }> = [
+    { bin: 'x-terminal-emulator', args: [], label: 'Terminal' },
+    { bin: 'gnome-terminal', args: [`--working-directory=${dirPath}`], label: 'GNOME Terminal' },
+    { bin: 'konsole', args: ['--workdir', dirPath], label: 'Konsole' },
+    { bin: 'xfce4-terminal', args: [`--working-directory=${dirPath}`], label: 'XFCE Terminal' },
+    { bin: 'alacritty', args: ['--working-directory', dirPath], label: 'Alacritty' },
+    { bin: 'kitty', args: ['--directory', dirPath], label: 'Kitty' },
+  ];
+
+  for (const c of candidates) {
+    const launched = await new Promise<boolean>((resolve) => {
+      try {
+        const child = spawn(c.bin, c.args, { cwd: dirPath, detached: true, stdio: 'ignore' });
+        let settled = false;
+        child.once('error', () => {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        });
+        child.once('spawn', () => {
+          child.unref();
+          if (!settled) {
+            settled = true;
+            resolve(true);
+          }
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+    if (launched) return { ok: true, terminal: c.label };
+  }
+
+  return { ok: false, error: 'No supported terminal emulator found on this system.' };
 }
 
 export async function detectMergeState(repoPath: string): Promise<RepoInfo['mergeState']> {

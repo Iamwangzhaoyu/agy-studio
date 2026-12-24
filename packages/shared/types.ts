@@ -323,6 +323,25 @@ export interface FormatFileResult {
   error?: string;
 }
 
+export interface TerminalSessionInfo {
+  id: string;
+  title: string;
+  cwd: string;
+  running: boolean;
+  exitCode: number | null;
+  seq: number;
+}
+
+export interface TerminalPollResult {
+  id: string;
+  cwd: string;
+  running: boolean;
+  exitCode: number | null;
+  seq: number;
+  chunk: string;
+  cleared?: boolean;
+}
+
 export interface OpenToolResult {
   workspacePath?: string;
   tab?: ActivityTab;

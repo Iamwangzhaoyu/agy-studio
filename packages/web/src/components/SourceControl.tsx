@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type {
   BranchInfo,
@@ -13,6 +13,7 @@ import type {
 import { bridge } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
+import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -96,8 +97,41 @@ export function SourceControl({
 
   const [pendingHygiene, setPendingHygiene] = useState<PendingHygieneCommit | null>(null);
   const [repoError, setRepoError] = useState<RepoErrorBanner | null>(null);
+  const branchReqSeqRef = useRef(0);
 
   const repos = snapshot?.repos || [];
+
+  // Reset modal/compare state when switching projects
+  useEffect(() => {
+    setBranchModalRepo(null);
+    setBranches([]);
+    setCompareResults({});
+    setRepoError(null);
+    setPendingHygiene(null);
+  }, [snapshot?.project.id]);
+
+  // Keep branch-compare list fresh when branch or files change while in branch compare mode
+  useEffect(() => {
+    if (compareMode === 'branch' && repos.length > 0) {
+      void runBranchCompare(compareRef);
+    }
+  }, [snapshot?.rev, compareMode]);
+
+  // Keep open branch switcher modal synced if external terminal switched branches
+  const modalRepoBranch = branchModalRepo
+    ? repos.find((r) => r.repo.path === branchModalRepo)?.repo.branch
+    : undefined;
+
+  useEffect(() => {
+    if (!branchModalRepo || !modalRepoBranch) return;
+    const seq = ++branchReqSeqRef.current;
+    void bridge
+      .callTool<{ branches: BranchInfo[] }>('agy_git_branches', { repoPath: branchModalRepo })
+      .then((res) => {
+        if (seq === branchReqSeqRef.current) setBranches(res.branches || []);
+      })
+      .catch(() => {});
+  }, [branchModalRepo, modalRepoBranch]);
 
   const runBranchCompare = async (targetRef: string) => {
     setCompareRef(targetRef);
@@ -124,11 +158,16 @@ export function SourceControl({
   const openBranchModal = async (repoPath: string) => {
     setBranchModalRepo(repoPath);
     setNewBranchName('');
+    const seq = ++branchReqSeqRef.current;
     try {
       const res = await bridge.callTool<{ branches: BranchInfo[] }>('agy_git_branches', { repoPath });
-      setBranches(res.branches || []);
+      if (seq === branchReqSeqRef.current) {
+        setBranches(res.branches || []);
+      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      if (seq === branchReqSeqRef.current) {
+        onToast(err instanceof Error ? err.message : String(err), 'error');
+      }
     }
   };
 
@@ -243,12 +282,14 @@ export function SourceControl({
     try {
       const repoState = repos.find((r) => r.repo.path === repoPath);
       const willAutoStage = Boolean(repoState && repoState.staged.length === 0 && repoState.changes.length > 0);
-      if (willAutoStage) {
-        await bridge.callTool('agy_git_stage', { repoPath, relPaths: [] });
-      }
 
+      // Run hygiene guard WITHOUT mutating user's Git index first!
+      // If user cancels the hygiene modal, their staging area stays 100% untouched.
       if (hygieneGuardEnabled && !opts.skipHygiene) {
-        const scan = await bridge.callTool<{ issues: HygieneIssue[] }>('agy_git_hygiene_scan', { repoPath });
+        const scan = await bridge.callTool<{ issues: HygieneIssue[] }>('agy_git_hygiene_scan', {
+          repoPath,
+          includeWorkingTree: willAutoStage,
+        });
         if (scan.issues && scan.issues.length > 0) {
           setPendingHygiene({
             repoPath,
@@ -267,7 +308,7 @@ export function SourceControl({
         message,
         amend: opts.amend,
         noVerify: opts.noVerify,
-        stageAllIfEmpty: false,
+        stageAllIfEmpty: willAutoStage,
       });
 
       if (!res.ok) {
@@ -526,7 +567,22 @@ export function SourceControl({
         class="tree-row"
         style={{ paddingLeft: `${padLeft}px` }}
         draggable
-        onDragStart={(e) => e.dataTransfer?.setData('text/plain', f.absPath)}
+        onDragStart={(e) => {
+          setInternalDragActive(true);
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = 'copyMove';
+            e.dataTransfer.setData(
+              AGY_DRAG_MIME,
+              JSON.stringify({
+                source: 'tree',
+                absPath: f.absPath,
+                repoPath: f.repoPath,
+                repoColor: f.repoColor,
+              }),
+            );
+          }
+        }}
+        onDragEnd={() => setInternalDragActive(false)}
         onClick={() =>
           onOpenDiff(
             f,
@@ -775,6 +831,19 @@ export function SourceControl({
 
                 {!collapsed && (
                   <>
+                    {r.repo.detached && (
+                      <div class="inline-banner warning">
+                        <span>⚠️ 当前处于游离 HEAD（无法直接 Pull/Push）</span>
+                        <button
+                          class="btn-primary"
+                          style={{ height: '22px', fontSize: '11px' }}
+                          onClick={() => void openBranchModal(r.repo.path)}
+                        >
+                          切回分支
+                        </button>
+                      </div>
+                    )}
+
                     {r.repo.mergeState !== 'none' && (
                       <div class="inline-banner danger">
                         <span>{r.repo.mergeState.toUpperCase()} 进行中</span>
@@ -953,7 +1022,15 @@ export function SourceControl({
                               class="btn-secondary"
                               data-tip={t(locale, 'amend')}
                               disabled={isBusy}
-                              onClick={() => void executeCommit(r.repo.path, msg, { amend: true })}
+                              onClick={() =>
+                                onRequestConfirm({
+                                  title: '确认修订上次提交 (Amend)',
+                                  message: `确定将当前更改合并进 "${r.repo.name}" 最近一次提交中吗？这将改写 HEAD 的提交哈希（若已 Push 过远程请注意影响）。`,
+                                  confirmLabel: '确认 Amend',
+                                  danger: true,
+                                  onConfirm: () => executeCommit(r.repo.path, msg, { amend: true }),
+                                })
+                              }
                             >
                               <PencilIcon size={12} />
                             </button>

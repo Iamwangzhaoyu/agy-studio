@@ -2,7 +2,7 @@ import type { JSX } from 'preact';
 import type { Locale, ProjectTabConfig } from '@shared/types';
 import { t } from '../i18n';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
-import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, XIcon } from './Icons';
+import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, TerminalIcon, XIcon } from './Icons';
 
 export interface ProjectBadgeInfo {
   changes: number;
@@ -14,10 +14,12 @@ interface Props {
   locale: Locale;
   isDark: boolean;
   sidebarCollapsed: boolean;
+  terminalOpen: boolean;
   projects: ProjectTabConfig[];
   activeProjectId: string | null;
   badges: Record<string, ProjectBadgeInfo>;
   onToggleSidebar: () => void;
+  onToggleTerminal: () => void;
   onToggleThemeReveal: (e: MouseEvent) => void;
   onSelectProject: (id: string) => void;
   onCloseProject: (id: string) => void;
@@ -32,10 +34,12 @@ export function ProjectTabs({
   locale,
   isDark,
   sidebarCollapsed,
+  terminalOpen,
   projects,
   activeProjectId,
   badges,
   onToggleSidebar,
+  onToggleTerminal,
   onToggleThemeReveal,
   onSelectProject,
   onCloseProject,
@@ -118,6 +122,13 @@ export function ProjectTabs({
       </div>
 
       <div class="project-bar-actions">
+        <button
+          class={`icon-btn ${terminalOpen ? 'active' : ''}`}
+          onClick={onToggleTerminal}
+          data-tip={locale === 'zh-CN' ? '打开 / 收起底部终端面板 (⌘J)' : 'Toggle Bottom Terminal (⌘J)'}
+        >
+          <TerminalIcon size={14} />
+        </button>
         <button class="icon-btn" onClick={onOpenQuickOpen} data-tip={t(locale, 'quickOpen')}>
           <span class="kbd">⌘P</span>
         </button>

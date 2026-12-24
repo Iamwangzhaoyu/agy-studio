@@ -80,6 +80,10 @@ export function CodeEditor({
   const diskContentRef = useRef<string>('');
   const draftTimerRef = useRef<number | null>(null);
   const lintTimerRef = useRef<number | null>(null);
+  const loadSeqRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const lastAbsPathRef = useRef(absPath);
+  const lastReloadNonceRef = useRef(reloadNonce);
   const onCloseSelfRef = useRef(onCloseSelf);
   onCloseSelfRef.current = onCloseSelf;
   const settingsRef = useRef(settings);
@@ -95,6 +99,7 @@ export function CodeEditor({
   const [fileInfo, setFileInfo] = useState<FileReadResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
+  dirtyRef.current = dirty;
   const [saving, setSaving] = useState(false);
   const [formatting, setFormatting] = useState(false);
   const [diagCount, setDiagCount] = useState({ errors: 0, warnings: 0 });
@@ -106,13 +111,52 @@ export function CodeEditor({
   const fileName = relPath.split('/').pop() || absPath.split('/').pop() || '';
   const isMarkdown = fileInfo?.language === 'markdown';
 
-  const loadFile = async () => {
+  const flushPendingDraft = () => {
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+      const view = viewRef.current;
+      if (view) {
+        const text = view.state.doc.toString();
+        if (text !== diskContentRef.current) {
+          void bridge
+            .callTool('agy_draft_save', {
+              absPath,
+              content: text,
+              baseSha256: shaRef.current,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+  };
+
+  const loadFile = async (preserveDirtyOnReload = false) => {
+    const seq = ++loadSeqRef.current;
+
+    // If an external reload (e.g. branch switch / another file save) fires while the user has unsaved edits,
+    // never wipe in-memory edits silently: check disk sha first and surface conflict banner if disk changed.
+    if (preserveDirtyOnReload && dirtyRef.current && viewRef.current) {
+      try {
+        const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', { absPath, repoPath });
+        if (seq !== loadSeqRef.current) return;
+        const info = res.file;
+        if (info.sha256 && info.sha256 !== shaRef.current) {
+          setDiskConflict({ diskContent: info.content, diskSha256: info.sha256 });
+        }
+      } catch {
+        // ignore transient errors during background reload check
+      }
+      return;
+    }
+
     setLoading(true);
     setDiskConflict(null);
     setRecoveredDraft(false);
     setDiagCount({ errors: 0, warnings: 0 });
     try {
       const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', { absPath, repoPath });
+      if (seq !== loadSeqRef.current) return;
       const info = res.file;
       setFileInfo(info);
       shaRef.current = info.sha256;
@@ -120,34 +164,35 @@ export function CodeEditor({
       const hasDraft = Boolean(info.draft && info.draft.content !== info.content);
       setRecoveredDraft(hasDraft);
       setDirty(hasDraft);
+      dirtyRef.current = hasDraft;
       onDirtyChange(hasDraft);
       onCursorChange(1, 1, info.language);
       if (info.language === 'markdown') {
         setMdHtml(renderMarkdownSafe(hasDraft && info.draft ? info.draft.content : info.content));
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    setPreviewMode(false);
-    if (draftTimerRef.current) {
-      window.clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = null;
+    const isSameFileReload =
+      lastAbsPathRef.current === absPath && lastReloadNonceRef.current !== reloadNonce;
+    lastAbsPathRef.current = absPath;
+    lastReloadNonceRef.current = reloadNonce;
+    if (!isSameFileReload) {
+      setPreviewMode(false);
     }
     if (lintTimerRef.current) {
       window.clearTimeout(lintTimerRef.current);
       lintTimerRef.current = null;
     }
-    void loadFile();
+    void loadFile(isSameFileReload);
     return () => {
-      if (draftTimerRef.current) {
-        window.clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
-      }
+      flushPendingDraft();
       if (lintTimerRef.current) {
         window.clearTimeout(lintTimerRef.current);
         lintTimerRef.current = null;
@@ -424,7 +469,7 @@ export function CodeEditor({
       view.destroy();
       viewRef.current = null;
     };
-  }, [loading, fileInfo?.absPath, fileInfo?.mtimeMs]);
+  }, [loading, fileInfo?.absPath, fileInfo?.sha256, fileInfo?.mtimeMs]);
 
   // Zero-rebuild Compartment updates for theme / fontSize / wrap / tabSize / locale / cursor features
   useEffect(() => {
@@ -492,7 +537,7 @@ export function CodeEditor({
     return () => {
       cancelled = true;
     };
-  }, [loading, fileInfo?.absPath, fileInfo?.mtimeMs, settings.gitBlameInline, repoPath]);
+  }, [loading, fileInfo?.absPath, fileInfo?.sha256, fileInfo?.mtimeMs, settings.gitBlameInline, repoPath]);
 
   // Toggle ErrorLens on/off dynamically
   useEffect(() => {

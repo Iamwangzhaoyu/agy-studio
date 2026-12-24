@@ -10,6 +10,7 @@ import {
   FileIcon,
   RefreshIcon,
   ReplaceIcon,
+  SearchNavIcon,
   SettingsIcon,
   XIcon,
 } from './Icons';
@@ -56,19 +57,62 @@ export function SearchPanel({
   const [result, setResult] = useState<SearchResult | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [dismissedFiles, setDismissedFiles] = useState<Record<string, boolean>>({});
+  const searchSeqRef = useRef(0);
+  const debounceTimerRef = useRef<number | null>(null);
+  const lastProjectIdRef = useRef<string | null>(projectId);
+
+  useEffect(() => {
+    if (lastProjectIdRef.current !== projectId) {
+      lastProjectIdRef.current = projectId;
+      searchSeqRef.current++;
+      if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
+      setLoading(false);
+      setResult(null);
+      setCollapsedFiles({});
+      setDismissedFiles({});
+      setIncludePattern('');
+    }
+  }, [projectId]);
 
   useEffect(() => {
     if (!folderScopePreset) return;
     setIncludePattern(folderScopePreset.includePath);
     setShowDetails(true);
     setOnlyOpenFiles(false);
+    if (query) {
+      void runSearch({ includeOverride: folderScopePreset.includePath, onlyOpenOverride: false });
+    }
     window.setTimeout(() => {
       queryRef.current?.focus();
       queryRef.current?.select();
     }, 30);
   }, [folderScopePreset?.nonce]);
 
+  // Automatic 280ms debounced search as the user types (matches Cursor / VS Code instant search!)
+  useEffect(() => {
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (!projectId || !query) {
+      searchSeqRef.current++;
+      setResult(null);
+      setLoading(false);
+      return;
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      void runSearch();
+    }, 280);
+    return () => {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [query, includePattern, excludePattern, projectId]);
+
   const runSearch = async (overrides?: {
+    queryOverride?: string;
     includeOverride?: string;
     excludeOverride?: string;
     caseOverride?: boolean;
@@ -77,23 +121,25 @@ export function SearchPanel({
     onlyOpenOverride?: boolean;
     useIgnoreOverride?: boolean;
   }) => {
-    if (!projectId || !query) return;
+    const activeQuery = overrides?.queryOverride ?? query;
+    if (!projectId || !activeQuery) return;
     const useRe = overrides?.regexOverride ?? regex;
     if (useRe) {
       try {
-        new RegExp(query);
+        new RegExp(activeQuery);
       } catch (e) {
         onToast(`正则表达式语法错误: ${e instanceof Error ? e.message : String(e)}`, 'error');
         return;
       }
     }
 
+    const seq = ++searchSeqRef.current;
     setLoading(true);
     setDismissedFiles({});
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
-        query,
+        query: activeQuery,
         regex: useRe,
         caseSensitive: overrides?.caseOverride ?? caseSensitive,
         wholeWord: overrides?.wholeWordOverride ?? wholeWord,
@@ -103,12 +149,14 @@ export function SearchPanel({
         onlyOpenFiles: overrides?.onlyOpenOverride ?? onlyOpenFiles,
         openFilePaths: (overrides?.onlyOpenOverride ?? onlyOpenFiles) ? openFilePaths : undefined,
       });
+      if (seq !== searchSeqRef.current) return;
       setResult(res.result);
       setCollapsedFiles({});
     } catch (err) {
+      if (seq !== searchSeqRef.current) return;
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      setLoading(false);
+      if (seq === searchSeqRef.current) setLoading(false);
     }
   };
 
@@ -280,6 +328,15 @@ export function SearchPanel({
                   }}
                 >
                   .*
+                </button>
+                <button
+                  type="button"
+                  class="search-opt-btn"
+                  data-tip="立即执行搜索 (Enter)"
+                  disabled={!query || loading}
+                  onClick={() => void runSearch()}
+                >
+                  <SearchNavIcon size={12} />
                 </button>
               </div>
             </div>

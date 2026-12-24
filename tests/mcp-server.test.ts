@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -116,5 +117,64 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
     const structured3 = backToFirst.structuredContent as { state?: { activeProjectId: string; projects: Array<{ id: string; name: string }> } };
     expect(structured3?.state?.activeProjectId).toBe(firstProj?.id);
     expect(structured3?.state?.projects.length).toBe(2);
+  });
+
+  it('invalidates warmCache immediately when branch is switched externally and blocks out-of-root agy_open_terminal', async () => {
+    const repoDir = path.join(tmpDir, 'ext-branch-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    const gitRun = (args: string[]) =>
+      execFileSync('git', args, { cwd: repoDir, stdio: 'pipe', encoding: 'utf8' });
+
+    gitRun(['init', '-b', 'main']);
+    gitRun(['config', 'user.email', 'test@example.com']);
+    gitRun(['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'hello\n');
+    gitRun(['add', '.']);
+    gitRun(['commit', '-m', 'init']);
+    gitRun(['branch', 'feat/external']);
+
+    const opened = await client.callTool({
+      name: 'open_agy_studio',
+      arguments: { workspacePath: repoDir },
+    });
+    const st = opened.structuredContent as { state: { activeProjectId: string } };
+    const projectId = st.state.activeProjectId;
+
+    // Populate warmCache on branch `main`
+    const snap1 = await client.callTool({
+      name: 'agy_project_snapshot',
+      arguments: { projectId },
+    });
+    const s1 = snap1.structuredContent as { snapshot: { rev: string; repos: Array<{ repo: { branch: string } }> } };
+    expect(s1.snapshot.repos[0].repo.branch).toBe('main');
+
+    // External terminal switches branch to `feat/external`
+    gitRun(['checkout', 'feat/external']);
+
+    // poll_rev must reflect the branch switch immediately
+    const poll = await client.callTool({ name: 'agy_poll_rev', arguments: { projectId } });
+    const pollData = poll.structuredContent as { rev: string; exists: boolean };
+    expect(pollData.exists).toBe(true);
+    expect(pollData.rev).not.toBe(s1.snapshot.rev);
+
+    // open_agy_studio & agy_get_state must NOT serve stale warmCache from `main`
+    const stateRes = await client.callTool({ name: 'agy_get_state', arguments: {} });
+    const stateData = stateRes.structuredContent as { initialSnapshot: unknown };
+    expect(stateData.initialSnapshot).toBeNull();
+
+    // Subsequent live snapshot returns the new branch
+    const snap2 = await client.callTool({
+      name: 'agy_project_snapshot',
+      arguments: { projectId },
+    });
+    const s2 = snap2.structuredContent as { snapshot: { repos: Array<{ repo: { branch: string } }> } };
+    expect(s2.snapshot.repos[0].repo.branch).toBe('feat/external');
+
+    // Security check: agy_open_terminal refuses paths outside registered roots
+    const blocked = await client.callTool({
+      name: 'agy_open_terminal',
+      arguments: { dirPath: os.tmpdir() },
+    });
+    expect(blocked.isError).toBe(true);
   });
 });

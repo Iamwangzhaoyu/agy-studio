@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
@@ -19,6 +19,7 @@ import {
   SearchNavIcon,
   SplitHIcon,
   SplitVIcon,
+  TerminalIcon,
   TrashIcon,
 } from './Icons';
 
@@ -47,9 +48,13 @@ interface Props {
   ) => void;
   onOpenDiff: (absPath: string, relPath: string, repoPath: string, repoName: string, repoColor: string) => void;
   onFindInFolder: (includePath: string) => void;
+  onOpenTerminal: (dirPath: string) => void;
+  onOpenExternalTerminal: (dirPath: string) => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
   onAddFolderToProject: () => void;
   onRefresh: () => void;
+  onEntryDeleted: (absPath: string, isDir: boolean) => void;
+  onEntryRenamed: (oldPath: string, newPath: string, isDir: boolean) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -79,13 +84,20 @@ export function FileTree({
   onOpenFileSplit,
   onOpenDiff,
   onFindInFolder,
+  onOpenTerminal,
+  onOpenExternalTerminal,
   onAttachPath,
   onAddFolderToProject,
   onRefresh,
+  onEntryDeleted,
+  onEntryRenamed,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const expandedRef = useRef<Record<string, boolean>>({});
+  expandedRef.current = expanded;
+  const lastProjectIdRef = useRef<string | undefined>(snapshot?.project.id);
   const [childrenMap, setChildrenMap] = useState<Record<string, FileTreeNode[]>>(
     () => initialRootDirs ?? {},
   );
@@ -156,14 +168,6 @@ export function FileTree({
     }
   };
 
-  // Reset directory cache cleanly when switching active project (hydrate from pre-warmed initialRootDirs if present)
-  useEffect(() => {
-    setExpanded({});
-    setChildrenMap(initialRootDirs ? { ...initialRootDirs } : {});
-    setCreatingIn(null);
-    setRenamingPath(null);
-  }, [snapshot?.project.id]);
-
   // Hydrate pre-warmed root dirs if they arrive after mount
   useEffect(() => {
     if (!initialRootDirs) return;
@@ -185,32 +189,57 @@ export function FileTree({
     };
   }, [ctxMenu]);
 
-  // Auto-expand roots & keep expanded dirs fresh
+  // Auto-expand roots & keep expanded dirs fresh (cleanly resets on project switch without leaking stale dirs)
   useEffect(() => {
     if (!snapshot) return;
-    const nextExpanded: Record<string, boolean> = { ...expanded };
-    for (const r of roots) {
-      if (nextExpanded[r.path] === undefined) {
-        nextExpanded[r.path] = true;
-      }
+    const switchedProject = lastProjectIdRef.current !== snapshot.project.id;
+    lastProjectIdRef.current = snapshot.project.id;
+
+    let baseExpanded: Record<string, boolean>;
+    if (switchedProject) {
+      baseExpanded = {};
+      setChildrenMap(initialRootDirs ? { ...initialRootDirs } : {});
+      setCreatingIn(null);
+      setRenamingPath(null);
+    } else {
+      baseExpanded = { ...expandedRef.current };
     }
-    setExpanded(nextExpanded);
 
     for (const r of roots) {
-      if (nextExpanded[r.path]) {
-        // Skip redundant root RPC on first frame if pre-warmed initialRootDirs already provided nodes
-        if (!showIgnored && initialRootDirs && initialRootDirs[r.path] && !childrenMap[r.path]) {
+      if (baseExpanded[r.path] === undefined) {
+        baseExpanded[r.path] = true;
+      }
+    }
+    setExpanded(baseExpanded);
+
+    // Batch directory refreshes (max 3 concurrent) to avoid hitting MCP host 24 in-flight cap
+    const queue: Array<{ dir: string; repoPath?: string; color?: string }> = [];
+    for (const r of roots) {
+      if (baseExpanded[r.path]) {
+        if (switchedProject && !showIgnored && initialRootDirs && initialRootDirs[r.path]) {
           setChildrenMap((prev) => ({ ...prev, [r.path]: initialRootDirs[r.path] }));
         } else {
-          void loadDir(r.path, r.repoPath, r.color, showIgnored);
+          queue.push({ dir: r.path, repoPath: r.repoPath, color: r.color });
         }
       }
-      for (const [dir, isOpen] of Object.entries(nextExpanded)) {
-        if (isOpen && dir !== r.path && dir.startsWith(r.path + '/')) {
-          void loadDir(dir, r.repoPath, r.color, showIgnored);
+      for (const [dir, isOpen] of Object.entries(baseExpanded)) {
+        if (isOpen && dir !== r.path && (dir.startsWith(r.path + '/') || dir.startsWith(r.path + '\\'))) {
+          queue.push({ dir, repoPath: r.repoPath, color: r.color });
         }
       }
     }
+    let cancelled = false;
+    void (async () => {
+      const BATCH = 3;
+      for (let i = 0; i < queue.length; i += BATCH) {
+        if (cancelled) break;
+        const slice = queue.slice(i, i + BATCH);
+        await Promise.all(slice.map((item) => loadDir(item.dir, item.repoPath, item.color, showIgnored)));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [snapshot?.project.id, snapshot?.rev, showIgnored]);
 
   // Auto-reveal active file ancestors
@@ -264,7 +293,7 @@ export function FileTree({
     e.preventDefault();
     e.stopPropagation();
     const x = Math.min(e.clientX, window.innerWidth - 220);
-    const y = Math.min(e.clientY, window.innerHeight - 280);
+    const y = Math.min(e.clientY, window.innerHeight - 330);
     setCtxMenu({ ...info, x: Math.max(4, x), y: Math.max(4, y) });
   };
 
@@ -295,6 +324,7 @@ export function FileTree({
     e: Event,
     absPath: string,
     parentDir: string,
+    isDir: boolean,
     repoPath?: string,
     repoColor?: string,
   ) => {
@@ -304,8 +334,14 @@ export function FileTree({
       return;
     }
     try {
-      await bridge.callTool('agy_fs_rename', { absPath, newName: renameValue.trim() });
+      const res = await bridge.callTool<{ absPath: string }>('agy_fs_rename', {
+        absPath,
+        newName: renameValue.trim(),
+      });
       setRenamingPath(null);
+      if (res.absPath && res.absPath !== absPath) {
+        onEntryRenamed(absPath, res.absPath, isDir);
+      }
       await loadDir(parentDir, repoPath, repoColor, showIgnored);
       onRefresh();
     } catch (err) {
@@ -332,6 +368,7 @@ export function FileTree({
       onConfirm: async () => {
         try {
           await bridge.callTool('agy_fs_delete', { absPath });
+          onEntryDeleted(absPath, isDir);
           await loadDir(parentDir, repoPath, repoColor, showIgnored);
           onRefresh();
           onToast(`已删除 ${name}`, 'info');
@@ -452,7 +489,7 @@ export function FileTree({
             <form
               style={{ flex: 1 }}
               onClick={(e) => e.stopPropagation()}
-              onSubmit={(e) => handleRenameSubmit(e, node.absPath, parentDir, repoPath, repoColor)}
+              onSubmit={(e) => handleRenameSubmit(e, node.absPath, parentDir, node.isDir, repoPath, repoColor)}
             >
               <input
                 class="sc-input"
@@ -643,6 +680,26 @@ export function FileTree({
               >
                 <SearchNavIcon size={13} />
                 <span>{t(locale, 'findInFolder')}</span>
+              </button>
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  onOpenTerminal(ctxMenu.absPath);
+                  setCtxMenu(null);
+                }}
+              >
+                <TerminalIcon size={13} />
+                <span>{locale === 'zh-CN' ? '在内置终端中打开' : 'Open in Integrated Terminal'}</span>
+              </button>
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  onOpenExternalTerminal(ctxMenu.absPath);
+                  setCtxMenu(null);
+                }}
+              >
+                <ExternalIcon size={13} />
+                <span>{locale === 'zh-CN' ? '在系统终端中打开' : 'Open in External Terminal'}</span>
               </button>
               <div class="context-menu-sep" />
               <button

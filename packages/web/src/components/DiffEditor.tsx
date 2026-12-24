@@ -70,10 +70,15 @@ export function DiffEditor({
   const shaRef = useRef<string>('');
   const origModifiedRef = useRef<string>('');
   const draftTimerRef = useRef<number | null>(null);
+  const loadSeqRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const lastTargetKeyRef = useRef(`${repoPath}:${relPath}:${mode}:${compareRef || ''}`);
+  const lastReloadNonceRef = useRef(reloadNonce);
 
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
+  dirtyRef.current = dirty;
   const [saving, setSaving] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string } | null>(null);
 
@@ -84,7 +89,48 @@ export function DiffEditor({
     return unifiedRef.current;
   };
 
-  const loadDiff = async () => {
+  const flushPendingDraft = () => {
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+      const view = getRightView();
+      if (view) {
+        const text = view.state.doc.toString();
+        if (text !== origModifiedRef.current) {
+          void bridge
+            .callTool('agy_draft_save', {
+              absPath,
+              content: text,
+              baseSha256: shaRef.current,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+  };
+
+  const loadDiff = async (preserveDirtyOnReload = false) => {
+    const seq = ++loadSeqRef.current;
+
+    if (preserveDirtyOnReload && dirtyRef.current && getRightView()) {
+      try {
+        const res = await bridge.callTool<{ diff: DiffResult }>('agy_git_diff', {
+          repoPath,
+          relPath,
+          mode,
+          compareRef,
+          ignoreWhitespace: settings.diffIgnoreWhitespace,
+        });
+        if (seq !== loadSeqRef.current) return;
+        if (res.diff.sha256 && res.diff.sha256 !== shaRef.current) {
+          setDiskConflict({ diskContent: res.diff.modifiedContent });
+        }
+      } catch {
+        // ignore transient error
+      }
+      return;
+    }
+
     setLoading(true);
     setDiskConflict(null);
     try {
@@ -95,23 +141,31 @@ export function DiffEditor({
         compareRef,
         ignoreWhitespace: settings.diffIgnoreWhitespace,
       });
+      if (seq !== loadSeqRef.current) return;
       setDiff(res.diff);
       shaRef.current = res.diff.sha256;
       origModifiedRef.current = res.diff.modifiedContent;
       const hasDraft = Boolean(res.diff.draft && res.diff.draft.content !== res.diff.modifiedContent);
       setDirty(hasDraft);
+      dirtyRef.current = hasDraft;
       onDirtyChange(hasDraft);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadDiff();
+    const targetKey = `${repoPath}:${relPath}:${mode}:${compareRef || ''}`;
+    const isSameTargetReload =
+      lastTargetKeyRef.current === targetKey && lastReloadNonceRef.current !== reloadNonce;
+    lastTargetKeyRef.current = targetKey;
+    lastReloadNonceRef.current = reloadNonce;
+    void loadDiff(isSameTargetReload);
     return () => {
-      if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+      flushPendingDraft();
     };
   }, [repoPath, relPath, mode, compareRef, settings.diffIgnoreWhitespace, reloadNonce]);
 
@@ -148,6 +202,10 @@ export function DiffEditor({
   };
 
   const handleHunkAction = async (hunkIndex: number, action: 'stage' | 'unstage' | 'revert') => {
+    if (dirty && diff?.editable) {
+      onToast('右侧存在未保存编辑，请先按 ⌘S 保存后再操作修改块（避免覆盖未保存代码）', 'info');
+      return;
+    }
     try {
       const res = await bridge.callTool<GitActionResult>('agy_git_hunk_action', {
         repoPath,

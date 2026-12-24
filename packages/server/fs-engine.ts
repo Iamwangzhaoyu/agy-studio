@@ -155,7 +155,7 @@ interface PathMatcher {
 function parseFilterList(pattern?: string): PathMatcher[] {
   if (!pattern || !pattern.trim()) return [];
   return pattern
-    .split(',')
+    .split(/[,，]/)
     .map((s) => s.trim())
     .filter(Boolean)
     .map((raw) => {
@@ -473,7 +473,12 @@ export class FsEngine {
   createEntry(parentDir: string, name: string, isDir: boolean): { absPath: string } {
     const realParent = assertWithinAllowedRoots(parentDir, this.getAllowedRoots());
     const cleanName = name.trim();
-    if (!cleanName || cleanName.includes('..')) {
+    const segments = cleanName.split(/[\\/]/);
+    if (
+      !cleanName ||
+      path.isAbsolute(cleanName) ||
+      segments.some((seg) => seg === '' || seg === '.' || seg === '..')
+    ) {
       throw new Error('Invalid file or folder name');
     }
     const target = assertWithinAllowedRoots(path.resolve(realParent, cleanName), [realParent]);
@@ -492,7 +497,7 @@ export class FsEngine {
   renameEntry(absPath: string, newName: string): { absPath: string } {
     const realOld = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
     const cleanName = newName.trim();
-    if (!cleanName || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '..') {
+    if (!cleanName || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
       throw new Error('Invalid target name');
     }
     const newPath = assertWithinAllowedRoots(
@@ -503,6 +508,7 @@ export class FsEngine {
       throw new Error(`Target already exists: ${cleanName}`);
     }
     fs.renameSync(realOld, newPath);
+    this.state.moveDrafts(realOld, newPath);
     return { absPath: newPath };
   }
 
@@ -518,7 +524,7 @@ export class FsEngine {
       }
     }
     fs.rmSync(realTarget, { recursive: true, force: true });
-    this.state.clearDraft(realTarget);
+    this.state.clearDraftsUnder(realTarget);
     return { ok: true };
   }
 
@@ -625,10 +631,20 @@ export class FsEngine {
     return [];
   }
 
+  private isInsideAllowedRoots(dirPath: string): boolean {
+    try {
+      assertWithinAllowedRoots(dirPath, this.getAllowedRoots());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private findLocalBin(startDir: string, binName: string): { binPath: string; projectDir: string } | null {
     let cur = path.resolve(startDir);
     const suffix = process.platform === 'win32' ? `${binName}.cmd` : binName;
     for (let i = 0; i < 8; i++) {
+      if (!this.isInsideAllowedRoots(cur)) break;
       const candidate = path.join(cur, 'node_modules', '.bin', suffix);
       if (fs.existsSync(candidate)) {
         return { binPath: candidate, projectDir: cur };
@@ -789,6 +805,7 @@ export class FsEngine {
   private resolveAliasRoot(startDir: string): string {
     let cur = path.resolve(startDir);
     for (let i = 0; i < 6; i++) {
+      if (!this.isInsideAllowedRoots(cur)) break;
       for (const cfg of ['tsconfig.json', 'jsconfig.json']) {
         const cfgPath = path.join(cur, cfg);
         if (fs.existsSync(cfgPath)) {
@@ -798,7 +815,7 @@ export class FsEngine {
             if (m) {
               const mapped = m[1].replace(/\/\*$/, '');
               const candidate = path.resolve(cur, mapped);
-              if (fs.existsSync(candidate)) return candidate;
+              if (fs.existsSync(candidate) && this.isInsideAllowedRoots(candidate)) return candidate;
             }
           } catch {
             // ignore
@@ -895,6 +912,9 @@ export class FsEngine {
         )
       : null;
 
+    const MAX_SEARCH_FILE_BYTES = 1.5 * 1024 * 1024;
+    const scannedPaths = new Set<string>();
+
     const scanFile = (
       absPath: string,
       relFromTarget: string,
@@ -903,6 +923,8 @@ export class FsEngine {
       repoName: string,
       repoColor: string,
     ) => {
+      if (scannedPaths.has(absPath)) return;
+      scannedPaths.add(absPath);
       if (matches.length >= maxMatches) {
         truncated = true;
         return;
@@ -917,7 +939,7 @@ export class FsEngine {
 
       try {
         const st = fs.statSync(absPath);
-        if (!st.isFile() || st.size > MAX_EDITABLE_BYTES) return;
+        if (!st.isFile() || st.size > MAX_SEARCH_FILE_BYTES) return;
         const buf = fs.readFileSync(absPath);
         if (isBinaryBuffer(buf)) return;
         const content = buf.toString('utf8');
@@ -1054,6 +1076,46 @@ export class FsEngine {
         }
       };
       walk(target.dir);
+    }
+
+    // Also scan top-level/non-repo files sitting directly under project.roots (outside discovered sub-repos)
+    if (!openSet && matches.length < maxMatches) {
+      const repoDirSet = new Set(repos.map((r) => r.path));
+      for (const rootDir of params.project.roots) {
+        if (repoDirSet.has(rootDir) || nonGitRoots.includes(rootDir)) continue;
+        const rootName = path.basename(rootDir);
+        const rootColor = pickRepoColor(rootDir);
+        const walkExtra = (curDir: string) => {
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            return;
+          }
+          if (repoDirSet.has(curDir)) return;
+          let entries: fs.Dirent[];
+          try {
+            entries = fs.readdirSync(curDir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const entry of entries) {
+            if (matches.length >= maxMatches) {
+              truncated = true;
+              break;
+            }
+            if (entry.name === '.git') continue;
+            const full = path.join(curDir, entry.name);
+            if (entry.isDirectory()) {
+              if (repoDirSet.has(full)) continue;
+              if (useIgnoreFiles && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
+              walkExtra(full);
+            } else {
+              const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+              scanFile(full, rel, rel, undefined, rootName, rootColor);
+            }
+          }
+        };
+        walkExtra(rootDir);
+      }
     }
 
     return { matches, truncated, totalFiles: fileSet.size, engine };

@@ -5,6 +5,7 @@ import { GitEngine } from './git-engine';
 import { RepoWriteQueue } from './queue';
 import { registerAgyStudioCapabilities, type ServerServices } from './register-tools';
 import { StateStore } from './state';
+import { TerminalEngine } from './terminal-engine';
 
 export interface CreateServerOptions {
   dataDir?: string;
@@ -19,11 +20,12 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
   const queue = new RepoWriteQueue();
   const git = new GitEngine(state, queue);
   const fs = new FsEngine(state);
+  const terminal = new TerminalEngine(state);
 
   const mcp = new McpServer(
     {
       name: 'agy-studio',
-      version: '1.1.0',
+      version: '1.2.0',
     },
     {
       capabilities: {
@@ -33,7 +35,7 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
     },
   );
 
-  const services: ServerServices = { state, queue, git, fs };
+  const services: ServerServices = { state, queue, git, fs, terminal };
   registerAgyStudioCapabilities(mcp, services, options.htmlPath);
   return { mcp, services };
 }
@@ -54,7 +56,11 @@ const isDirectRun =
 
 if (isDirectRun) {
   const dataDir = parseDataDirArg(process.argv.slice(2));
-  const { mcp } = createAgyStudioServer({ dataDir });
+  const { mcp, services } = createAgyStudioServer({ dataDir });
+  const cleanup = () => services.terminal.disposeAll();
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => { cleanup(); process.exit(0); });
+  process.on('SIGTERM', () => { cleanup(); process.exit(0); });
   const transport = new StdioServerTransport();
   mcp.connect(transport).catch((err) => {
     process.stderr.write(`[agy-studio] Fatal startup error: ${err instanceof Error ? err.stack : String(err)}\n`);

@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ActivityTab, FileTreeNode, GitFileStatusCode, OpenToolResult, ProjectSnapshot } from '@shared/types';
-import { computeProjectRev, invalidateDiscoveryCache, pickFolderNative } from './discovery';
+import { computeProjectRev, invalidateDiscoveryCache, openTerminalInDir, pickFolderNative } from './discovery';
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
 import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots } from './security';
 import { StateStore } from './state';
+import { TerminalEngine } from './terminal-engine';
 
 export const APP_RESOURCE_URI = 'ui://agy-studio/app.html';
 export const APP_RESOURCE_MIME = 'text/html;profile=mcp-app';
@@ -38,6 +39,7 @@ export interface ServerServices {
   queue: RepoWriteQueue;
   git: GitEngine;
   fs: FsEngine;
+  terminal: TerminalEngine;
 }
 
 function okResult<T extends Record<string, unknown>>(data: T) {
@@ -154,13 +156,47 @@ export function registerAgyStudioCapabilities(
   services: ServerServices,
   htmlPathOverride?: string,
 ): void {
-  const { state, git, fs: fsEngine } = services;
+  const { state, git, fs: fsEngine, terminal } = services;
 
   let htmlCache: { path: string; mtimeMs: number; html: string } | null = null;
   const warmCache = new Map<
     string,
     { ts: number; snapshot: ProjectSnapshot; rootDirs: Record<string, FileTreeNode[]> }
   >();
+
+  const invalidateWarmCache = (projectId?: string) => {
+    if (projectId) warmCache.delete(projectId);
+    else warmCache.clear();
+  };
+
+  /**
+   * Return cached pre-warmed snapshot ONLY if it is fresh (<= 20s) AND its revision fingerprint
+   * still matches disk (catches external terminal branch switches & file edits immediately).
+   */
+  const getFreshWarmForProject = (projectId: string | null) => {
+    if (!projectId) return undefined;
+    const warm = warmCache.get(projectId);
+    if (!warm || Date.now() - warm.ts >= 20_000) {
+      if (warm) warmCache.delete(projectId);
+      return undefined;
+    }
+    const project = state.getProject(projectId);
+    if (!project) {
+      warmCache.delete(projectId);
+      return undefined;
+    }
+    try {
+      const currentRev = computeProjectRev(project);
+      if (currentRev !== warm.snapshot.rev) {
+        warmCache.delete(projectId);
+        return undefined;
+      }
+    } catch {
+      warmCache.delete(projectId);
+      return undefined;
+    }
+    return warm;
+  };
 
   const buildRootDirsForSnapshot = (snap: ProjectSnapshot): Record<string, FileTreeNode[]> => {
     const statusMap = new Map<string, GitFileStatusCode>();
@@ -294,9 +330,8 @@ export function registerAgyStudioCapabilities(
         const currentState = state.getState();
         const active = currentState.projects.find((p) => p.id === currentState.activeProjectId);
 
-        // If we already have a fresh pre-warmed snapshot (<=20s), attach it directly for instant 1-frame render!
-        const warm = active ? warmCache.get(active.id) : undefined;
-        const freshWarm = warm && Date.now() - warm.ts < 20_000 ? warm : undefined;
+        // Attach pre-warmed snapshot only if rev still matches disk (never serve stale branch/status!)
+        const freshWarm = active ? getFreshWarmForProject(active.id) : undefined;
         if (active && !freshWarm) {
           warmActiveProjectAsync(active.id);
         }
@@ -339,8 +374,7 @@ export function registerAgyStudioCapabilities(
     },
     async () => {
       const st = state.getState();
-      const warm = st.activeProjectId ? warmCache.get(st.activeProjectId) : undefined;
-      const freshWarm = warm && Date.now() - warm.ts < 20_000 ? warm : undefined;
+      const freshWarm = getFreshWarmForProject(st.activeProjectId);
       return okResult({
         state: st,
         drafts: state.listDrafts(),
@@ -362,6 +396,29 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       const res = await pickFolderNative(args.prompt);
       return okResult(res as unknown as Record<string, unknown>);
+    },
+  );
+
+  mcp.registerTool(
+    'agy_open_terminal',
+    {
+      description: 'Open native OS terminal in a folder inside registered project roots',
+      inputSchema: {
+        dirPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const real = assertWithinAllowedRoots(args.dirPath, state.getAllAllowedRoots());
+        const stat = fs.statSync(real);
+        const targetDir = stat.isDirectory() ? real : path.dirname(real);
+        const res = await openTerminalInDir(targetDir);
+        if (!res.ok) throw new Error(res.error || 'Failed to open terminal');
+        return okResult({ ok: true, dirPath: targetDir, terminal: res.terminal });
+      } catch (err) {
+        return errResult(err);
+      }
     },
   );
 
@@ -397,7 +454,10 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult({ state: state.appendRootToProject(args.projectId, args.dirPath) });
+        const res = state.appendRootToProject(args.projectId, args.dirPath);
+        invalidateDiscoveryCache(args.projectId);
+        invalidateWarmCache(args.projectId);
+        return okResult({ state: res });
       } catch (err) {
         return errResult(err);
       }
@@ -416,7 +476,10 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult({ state: state.removeRootFromProject(args.projectId, args.dirPath) });
+        const res = state.removeRootFromProject(args.projectId, args.dirPath);
+        invalidateDiscoveryCache(args.projectId);
+        invalidateWarmCache(args.projectId);
+        return okResult({ state: res });
       } catch (err) {
         return errResult(err);
       }
@@ -573,6 +636,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.stageFiles(args.repoPath, args.relPaths);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -593,6 +657,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.unstageFiles(args.repoPath, args.relPaths);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -613,6 +678,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.discardFiles(args.repoPath, args.relPaths);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -635,6 +701,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.applyHunkAction(args);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -645,15 +712,16 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_git_hygiene_scan',
     {
-      description: 'Pre-commit static guard scanning staged diff for secrets, conflict markers, debug logs, and large files',
+      description: 'Pre-commit static guard scanning staged (or working tree) diff for secrets, conflict markers, debug logs, and large files',
       inputSchema: {
         repoPath: z.string().min(1),
+        includeWorkingTree: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const issues = await git.scanCommitHygiene(args.repoPath);
+        const issues = await git.scanCommitHygiene(args.repoPath, Boolean(args.includeWorkingTree));
         return okResult({ issues });
       } catch (err) {
         return errResult(err);
@@ -677,6 +745,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.commit(args);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -696,6 +765,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.undoLastCommit(args.repoPath);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -737,6 +807,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.checkoutBranch(args);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -758,6 +829,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.deleteBranch(args.repoPath, args.branch, args.force);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -774,7 +846,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult((await git.fetchRepo(args.repoPath)) as unknown as Record<string, unknown>);
+        const res = await git.fetchRepo(args.repoPath);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }
@@ -790,7 +864,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult((await git.pullRepo(args.repoPath, args.rebase)) as unknown as Record<string, unknown>);
+        const res = await git.pullRepo(args.repoPath, args.rebase);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }
@@ -806,7 +882,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult((await git.pushRepo(args.repoPath, args.setUpstream)) as unknown as Record<string, unknown>);
+        const res = await git.pushRepo(args.repoPath, args.setUpstream);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }
@@ -828,6 +906,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const results = await git.batchAction(args);
+        invalidateWarmCache();
         return okResult({ results });
       } catch (err) {
         return errResult(err);
@@ -872,6 +951,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.resolveConflictBlock(args);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -892,6 +972,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.continueOrAbortMerge(args.repoPath, args.operation);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -912,6 +993,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = await git.addToGitignore(args.repoPath, args.pattern);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -1037,6 +1119,7 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = fsEngine.writeFile(args);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -1057,7 +1140,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult(fsEngine.createEntry(args.parentDir, args.name, args.isDir));
+        const res = fsEngine.createEntry(args.parentDir, args.name, args.isDir);
+        invalidateWarmCache();
+        return okResult(res);
       } catch (err) {
         return errResult(err);
       }
@@ -1076,7 +1161,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult(fsEngine.renameEntry(args.absPath, args.newName));
+        const res = fsEngine.renameEntry(args.absPath, args.newName);
+        invalidateWarmCache();
+        return okResult(res);
       } catch (err) {
         return errResult(err);
       }
@@ -1094,7 +1181,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult(fsEngine.deleteEntry(args.absPath));
+        const res = fsEngine.deleteEntry(args.absPath);
+        invalidateWarmCache();
+        return okResult(res);
       } catch (err) {
         return errResult(err);
       }
@@ -1182,7 +1271,9 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        return okResult(fsEngine.replaceInFiles(args));
+        const res = fsEngine.replaceInFiles(args);
+        invalidateWarmCache();
+        return okResult(res);
       } catch (err) {
         return errResult(err);
       }
@@ -1307,6 +1398,124 @@ export function registerAgyStudioCapabilities(
       try {
         const diagnostics = await fsEngine.lintFileContent(args.absPath, args.content);
         return okResult({ diagnostics });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- Built-in Multi-Terminal & External Terminal Tools ---
+
+  mcp.registerTool(
+    'agy_term_create',
+    {
+      description: 'Create a new built-in terminal session anchored to a workspace directory',
+      inputSchema: {
+        cwd: z.string().optional(),
+        title: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const session = terminal.createSession(args.cwd, args.title);
+        return okResult({ session });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_exec',
+    {
+      description: 'Execute a shell command (or send stdin line) inside a built-in terminal session',
+      inputSchema: {
+        sessionId: z.string().min(1),
+        command: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const session = terminal.execCommand(args.sessionId, args.command);
+        return okResult({ session });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_poll',
+    {
+      description: 'Poll incremental output chunk and running status for a terminal session',
+      inputSchema: {
+        sessionId: z.string().min(1),
+        sinceSeq: z.number().int().min(0).default(0),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const poll = terminal.pollOutput(args.sessionId, args.sinceSeq);
+        return okResult({ poll });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_interrupt',
+    {
+      description: 'Send SIGINT (Ctrl+C) to stop a running command in a terminal session',
+      inputSchema: {
+        sessionId: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const session = terminal.interruptSession(args.sessionId);
+        return okResult({ session });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_close',
+    {
+      description: 'Terminate and remove a built-in terminal session',
+      inputSchema: {
+        sessionId: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        return okResult(terminal.closeSession(args.sessionId));
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_term_open_external',
+    {
+      description: 'Open native OS Terminal.app / external terminal at the target workspace folder',
+      inputSchema: {
+        cwd: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await terminal.openExternalTerminal(args.cwd);
+        return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }

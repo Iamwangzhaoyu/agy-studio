@@ -228,4 +228,15 @@ describe('GitEngine multi-repo integration', () => {
     const headRef2 = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: backendDir, encoding: 'utf8' }).trim();
     expect(headRef2).toBe('master');
   });
+
+  it('discards untracked file inside a newly created nested directory cleanly', async () => {
+    const nestedDir = path.join(backendDir, 'new-subdir');
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const nestedFile = path.join(nestedDir, 'draft.py');
+    fs.writeFileSync(nestedFile, 'x = 1\n');
+
+    const res = await engine.discardFiles(backendDir, ['new-subdir/draft.py']);
+    expect(res.ok).toBe(true);
+    expect(fs.existsSync(nestedFile)).toBe(false);
+  });
 });

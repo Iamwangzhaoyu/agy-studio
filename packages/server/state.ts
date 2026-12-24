@@ -219,6 +219,50 @@ export class StateStore {
     }
   }
 
+  clearDraftsUnder(targetPath: string): void {
+    if (!fs.existsSync(this.draftsDir)) return;
+    const prefix = targetPath.endsWith(path.sep) ? targetPath : targetPath + path.sep;
+    for (const name of fs.readdirSync(this.draftsDir)) {
+      if (!name.endsWith('.json')) continue;
+      const full = path.join(this.draftsDir, name);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as DraftEntry;
+        if (parsed?.absPath && (parsed.absPath === targetPath || parsed.absPath.startsWith(prefix))) {
+          fs.unlinkSync(full);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  moveDrafts(oldPath: string, newPath: string): void {
+    if (!fs.existsSync(this.draftsDir) || oldPath === newPath) return;
+    const prefix = oldPath.endsWith(path.sep) ? oldPath : oldPath + path.sep;
+    for (const name of fs.readdirSync(this.draftsDir)) {
+      if (!name.endsWith('.json')) continue;
+      const full = path.join(this.draftsDir, name);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as DraftEntry;
+        if (!parsed?.absPath) continue;
+        let nextAbs: string | null = null;
+        if (parsed.absPath === oldPath) {
+          nextAbs = newPath;
+        } else if (parsed.absPath.startsWith(prefix)) {
+          nextAbs = path.join(newPath, parsed.absPath.slice(prefix.length));
+        }
+        if (nextAbs) {
+          this.saveDraft(nextAbs, parsed.content, parsed.baseSha256);
+          if (this.draftKeyPath(nextAbs) !== full && fs.existsSync(full)) {
+            fs.unlinkSync(full);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   listDrafts(): Array<{ absPath: string; updatedAt: number }> {
     if (!fs.existsSync(this.draftsDir)) return [];
     const results: Array<{ absPath: string; updatedAt: number }> = [];

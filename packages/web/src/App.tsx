@@ -10,6 +10,7 @@ import {
   type ProjectSnapshot,
   type ProjectTabConfig,
   type SplitDirection,
+  type TerminalSessionInfo,
 } from '@shared/types';
 import { bridge } from './api';
 import { CodeEditor } from './components/CodeEditor';
@@ -25,6 +26,7 @@ import { SearchPanel } from './components/SearchPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
+import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
 import { WelcomeView } from './components/WelcomeView';
 import { t } from './i18n';
 
@@ -79,6 +81,12 @@ export function App(): JSX.Element {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
 
+  // Bottom Integrated Multi-Terminal Dock (supports create / split / close / resize)
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalHeight, setTerminalHeight] = useState(215);
+  const [terminalGroups, setTerminalGroups] = useState<TerminalGroup[]>([]);
+  const [activeTermGroupId, setActiveTermGroupId] = useState<string | null>(null);
+
   // Modals, confirm dialog & drawers
   const [confirmRequest, setConfirmRequest] = useState<ConfirmDialogRequest | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -91,7 +99,10 @@ export function App(): JSX.Element {
 
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const toastTimer = useRef<number | null>(null);
-  const revRef = useRef<string>('');
+  const revByProjectRef = useRef<Record<string, string>>({});
+  const repoBranchesByProjectRef = useRef<Record<string, Record<string, string>>>({});
+  const snapshotInFlightRef = useRef<Set<string>>(new Set());
+  const lastFocusCheckRef = useRef<number>(0);
   const hydratedFromToolRef = useRef(false);
 
   const showToast = (msg: string, type: 'info' | 'success' | 'error' = 'info') => {
@@ -127,18 +138,48 @@ export function App(): JSX.Element {
     });
   };
 
-  const refreshProjectSnapshot = async (projectId: string, forceRefresh = false) => {
+  const recordProjectBranches = (projectId: string, snap: ProjectSnapshot): string[] => {
+    const prev = repoBranchesByProjectRef.current[projectId];
+    const next: Record<string, string> = {};
+    const changedLabels: string[] = [];
+    for (const r of snap.repos) {
+      const sig = `${r.repo.branch}${r.repo.detached ? '#detached' : ''}`;
+      next[r.repo.path] = sig;
+      if (prev && prev[r.repo.path] && prev[r.repo.path] !== sig) {
+        changedLabels.push(`${r.repo.name} → ${r.repo.branch}`);
+      }
+    }
+    repoBranchesByProjectRef.current[projectId] = next;
+    return changedLabels;
+  };
+
+  const refreshProjectSnapshot = async (
+    projectId: string,
+    forceRefresh = false,
+    opts?: { notifyBranchChange?: boolean },
+  ) => {
+    if (!forceRefresh && snapshotInFlightRef.current.has(projectId)) return;
+    snapshotInFlightRef.current.add(projectId);
     try {
       const res = await bridge.callTool<{ snapshot: ProjectSnapshot }>('agy_project_snapshot', {
         projectId,
         forceRefresh,
       });
       if (res.snapshot) {
-        revRef.current = res.snapshot.rev;
+        revByProjectRef.current[projectId] = res.snapshot.rev;
+        const changedBranches = recordProjectBranches(projectId, res.snapshot);
         updateProjectRuntime(projectId, (cur) => ({ ...cur, snapshot: res.snapshot }));
+        if (changedBranches.length > 0) {
+          setReloadNonce((n) => n + 1);
+          if (opts?.notifyBranchChange) {
+            showToast(`${t(locale, 'branchChanged')}: ${changedBranches.join(', ')}`, 'info');
+          }
+        }
       }
     } catch {
       // ignore transient errors
+    } finally {
+      snapshotInFlightRef.current.delete(projectId);
     }
   };
 
@@ -154,7 +195,8 @@ export function App(): JSX.Element {
         const activeId = payload.state.activeProjectId;
         if (activeId) {
           if (payload.initialSnapshot) {
-            revRef.current = payload.initialSnapshot.rev;
+            revByProjectRef.current[activeId] = payload.initialSnapshot.rev;
+            recordProjectBranches(activeId, payload.initialSnapshot);
           }
           updateProjectRuntime(activeId, (cur) => ({
             ...cur,
@@ -162,9 +204,8 @@ export function App(): JSX.Element {
             snapshot: payload.initialSnapshot ?? cur.snapshot,
             initialRootDirs: payload.initialRootDirs ?? cur.initialRootDirs,
           }));
-          if (!payload.initialSnapshot) {
-            void refreshProjectSnapshot(activeId);
-          }
+          // Always verify live git branch & working tree status when opening/re-opening the panel
+          void refreshProjectSnapshot(activeId, false, { notifyBranchChange: Boolean(payload.initialSnapshot) });
           if (payload.file) {
             const abs = payload.file;
             const fileName = abs.split(/[\\/]/).pop() || abs;
@@ -214,15 +255,18 @@ export function App(): JSX.Element {
               setPersisted(res.state);
               if (res.state.activeProjectId) {
                 if (res.initialSnapshot) {
-                  revRef.current = res.initialSnapshot.rev;
+                  revByProjectRef.current[res.state.activeProjectId] = res.initialSnapshot.rev;
+                  recordProjectBranches(res.state.activeProjectId, res.initialSnapshot);
                   updateProjectRuntime(res.state.activeProjectId, (cur) => ({
                     ...cur,
                     snapshot: res.initialSnapshot ?? cur.snapshot,
                     initialRootDirs: res.initialRootDirs ?? cur.initialRootDirs,
                   }));
-                } else {
-                  void refreshProjectSnapshot(res.state.activeProjectId);
                 }
+                // Always verify live git branch on startup even if pre-warmed snapshot was shown immediately
+                void refreshProjectSnapshot(res.state.activeProjectId, false, {
+                  notifyBranchChange: Boolean(res.initialSnapshot),
+                });
               }
             }
           } catch {
@@ -241,20 +285,21 @@ export function App(): JSX.Element {
     };
   }, []);
 
-  // Load snapshot when switching to a project without cached snapshot
+  // Always refresh live branch & git status when switching active project tab
   useEffect(() => {
     if (!activeProject || !connected) return;
-    if (!runtimeByProject[activeProject.id]?.snapshot) {
-      void refreshProjectSnapshot(activeProject.id);
-    }
+    void refreshProjectSnapshot(activeProject.id, false, {
+      notifyBranchChange: Boolean(runtimeByProject[activeProject.id]?.snapshot),
+    });
   }, [activeProject?.id, connected]);
 
-  // Adaptive low-CPU polling ONLY for active project while visible & focused (4s -> 8s backoff)
+  // Adaptive low-CPU polling + ALWAYS live-check current branch on every focus/wake-up
   useEffect(() => {
     if (!activeProject || !connected) return;
     const projectId = activeProject.id;
     let cancelled = false;
     let unchangedStreak = 0;
+    let wasBlurred = false;
     let timer: number | null = null;
 
     const scheduleNext = () => {
@@ -273,10 +318,10 @@ export function App(): JSX.Element {
         const res = await bridge.callTool<{ rev: string; exists: boolean }>('agy_poll_rev', {
           projectId,
         });
-        if (res.exists && res.rev && res.rev !== revRef.current) {
-          revRef.current = res.rev;
+        if (res.exists && res.rev && res.rev !== revByProjectRef.current[projectId]) {
+          revByProjectRef.current[projectId] = res.rev;
           unchangedStreak = 0;
-          await refreshProjectSnapshot(projectId);
+          await refreshProjectSnapshot(projectId, false, { notifyBranchChange: true });
         } else {
           unchangedStreak = Math.min(unchangedStreak + 1, 10);
         }
@@ -287,20 +332,55 @@ export function App(): JSX.Element {
       }
     };
 
-    const onFocus = () => {
+    const triggerFocusBranchCheck = () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastFocusCheckRef.current < 600) return;
+      lastFocusCheckRef.current = now;
+      wasBlurred = false;
       unchangedStreak = 0;
       if (timer) window.clearTimeout(timer);
-      void poll();
+      void refreshProjectSnapshot(projectId, false, { notifyBranchChange: true }).finally(() => {
+        scheduleNext();
+      });
+    };
+
+    const onBlur = () => {
+      wasBlurred = true;
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerFocusBranchCheck();
+      } else {
+        wasBlurred = true;
+      }
+    };
+
+    const onPanelInteraction = () => {
+      // In embedded WebView/iframe panels, clicking back from another terminal or host chat may fire
+      // pointerdown/focusin even when window.focus is suppressed. Always re-check after blur or >= 2s idle.
+      if (wasBlurred || Date.now() - lastFocusCheckRef.current >= 2000) {
+        triggerFocusBranchCheck();
+      }
     };
 
     scheduleNext();
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onFocus);
+    window.addEventListener('focus', triggerFocusBranchCheck);
+    window.addEventListener('pageshow', triggerFocusBranchCheck);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pointerdown', onPanelInteraction, true);
+    document.addEventListener('focusin', onPanelInteraction, true);
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onFocus);
+      window.removeEventListener('focus', triggerFocusBranchCheck);
+      window.removeEventListener('pageshow', triggerFocusBranchCheck);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pointerdown', onPanelInteraction, true);
+      document.removeEventListener('focusin', onPanelInteraction, true);
     };
   }, [activeProject?.id, connected]);
 
@@ -336,11 +416,14 @@ export function App(): JSX.Element {
       } else if (mod && (keyLower === 'b' || e.code === 'KeyB')) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
+      } else if (mod && (keyLower === 'j' || e.code === 'KeyJ')) {
+        e.preventDefault();
+        void handleToggleTerminalPanel();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey]);
+  }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey, terminalOpen, terminalGroups.length]);
 
   const openEditorTab = (
     projectId: string,
@@ -685,6 +768,225 @@ export function App(): JSX.Element {
     }));
   };
 
+  const createTerminalPane = async (cwd?: string): Promise<TerminalPaneState | null> => {
+    try {
+      const targetCwd = cwd || activeProject?.roots[0];
+      const res = await bridge.callTool<{ session: TerminalSessionInfo }>('agy_term_create', {
+        cwd: targetCwd,
+      });
+      const s = res.session;
+      return {
+        sessionId: s.id,
+        title: s.title,
+        cwd: s.cwd,
+        running: s.running,
+        exitCode: s.exitCode,
+        output: `[AGY Terminal] ${s.cwd}\n`,
+        seq: s.seq,
+        history: [],
+      };
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+      return null;
+    }
+  };
+
+  const handleOpenTerminal = async (dirPath?: string) => {
+    setTerminalOpen(true);
+    const pane = await createTerminalPane(dirPath);
+    if (!pane) return;
+    const gid = `tgrp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setTerminalGroups((prev) => [...prev, { id: gid, panes: [pane], focusedSessionId: pane.sessionId }]);
+    setActiveTermGroupId(gid);
+  };
+
+  const handleSplitTerminal = async (groupId: string, cwd?: string) => {
+    setTerminalOpen(true);
+    const pane = await createTerminalPane(cwd);
+    if (!pane) return;
+    setTerminalGroups((prev) =>
+      prev.map((g) =>
+        g.id === groupId
+          ? { ...g, panes: [...g.panes, pane], focusedSessionId: pane.sessionId }
+          : g,
+      ),
+    );
+    setActiveTermGroupId(groupId);
+  };
+
+  const handleCloseTerminalPane = (groupId: string, sessionId: string) => {
+    void bridge.callTool('agy_term_close', { sessionId }).catch(() => {});
+    setTerminalGroups((prev) => {
+      const next: TerminalGroup[] = [];
+      for (const g of prev) {
+        if (g.id !== groupId) {
+          next.push(g);
+          continue;
+        }
+        const rem = g.panes.filter((p) => p.sessionId !== sessionId);
+        if (rem.length > 0) {
+          next.push({
+            ...g,
+            panes: rem,
+            focusedSessionId:
+              g.focusedSessionId === sessionId ? rem[rem.length - 1].sessionId : g.focusedSessionId,
+          });
+        }
+      }
+      if (next.length === 0) {
+        setTerminalOpen(false);
+        setActiveTermGroupId(null);
+      } else if (!next.some((g) => g.id === activeTermGroupId)) {
+        setActiveTermGroupId(next[next.length - 1].id);
+      }
+      return next;
+    });
+  };
+
+  const handleUpdateTerminalPane = (
+    sessionId: string,
+    updater: (prev: TerminalPaneState) => TerminalPaneState,
+  ) => {
+    setTerminalGroups((prev) =>
+      prev.map((g) => ({
+        ...g,
+        panes: g.panes.map((p) => (p.sessionId === sessionId ? updater(p) : p)),
+      })),
+    );
+  };
+
+  const handleToggleTerminalPanel = async () => {
+    if (terminalOpen) {
+      setTerminalOpen(false);
+      return;
+    }
+    setTerminalOpen(true);
+    if (terminalGroups.length === 0) {
+      await handleOpenTerminal(activeProject?.roots[0]);
+    }
+  };
+
+  const handleOpenExternalTerminal = async (dirPath?: string) => {
+    try {
+      const targetCwd = dirPath || activeProject?.roots[0];
+      const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_term_open_external', {
+        cwd: targetCwd,
+      });
+      if (!res.ok) throw new Error(res.error || '无法打开系统终端');
+      const folderName = (targetCwd || '').split(/[\\/]/).pop() || 'Terminal';
+      showToast(`已在系统终端打开: ${folderName}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const startTerminalResize = (e: MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = terminalHeight;
+    const onMove = (ev: MouseEvent) => {
+      const maxH = Math.max(220, Math.floor(window.innerHeight * 0.65));
+      setTerminalHeight(Math.max(120, Math.min(maxH, startH - (ev.clientY - startY))));
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleEntryDeleted = (deletedPath: string, isDir: boolean) => {
+    if (!activeProject) return;
+    const matchesDeleted = (targetPath: string) =>
+      targetPath === deletedPath ||
+      (isDir && (targetPath.startsWith(`${deletedPath}/`) || targetPath.startsWith(`${deletedPath}\\`)));
+
+    updateProjectRuntime(activeProject.id, (cur) => {
+      const nextPrimary = cur.tabs.filter((tab) => !matchesDeleted(tab.absPath));
+      const nextSecondary = cur.splitTabs.filter((tab) => !matchesDeleted(tab.absPath));
+      const nextActive =
+        cur.activeTabKey && nextPrimary.some((tab) => tab.key === cur.activeTabKey)
+          ? cur.activeTabKey
+          : (nextPrimary[0]?.key ?? null);
+      const nextSplitActive =
+        cur.splitActiveTabKey && nextSecondary.some((tab) => tab.key === cur.splitActiveTabKey)
+          ? cur.splitActiveTabKey
+          : (nextSecondary[0]?.key ?? null);
+
+      if (nextPrimary.length === 0 && nextSecondary.length > 0) {
+        return {
+          ...cur,
+          tabs: nextSecondary,
+          activeTabKey: nextSplitActive,
+          splitTabs: [],
+          splitActiveTabKey: null,
+          focusedPane: 'primary',
+        };
+      }
+      return {
+        ...cur,
+        tabs: nextPrimary,
+        activeTabKey: nextActive,
+        splitTabs: nextSecondary,
+        splitActiveTabKey: nextSplitActive,
+        focusedPane: nextSecondary.length === 0 ? 'primary' : cur.focusedPane,
+      };
+    });
+  };
+
+  const handleEntryRenamed = (oldPath: string, newPath: string, isDir: boolean) => {
+    if (!activeProject) return;
+    const rewriteTab = (tab: OpenEditorTab): OpenEditorTab => {
+      let nextAbs: string | null = null;
+      if (tab.absPath === oldPath) {
+        nextAbs = newPath;
+      } else if (isDir && (tab.absPath.startsWith(`${oldPath}/`) || tab.absPath.startsWith(`${oldPath}\\`))) {
+        nextAbs = newPath + tab.absPath.slice(oldPath.length);
+      }
+      if (!nextAbs) return tab;
+      const nextFileName = nextAbs.split(/[\\/]/).pop() || nextAbs;
+      const nextRelPath =
+        tab.repoPath && nextAbs.startsWith(tab.repoPath)
+          ? nextAbs.slice(tab.repoPath.length).replace(/^[\\/]/, '')
+          : nextAbs.split(/[\\/]/).slice(-2).join('/');
+      const nextKey =
+        tab.kind === 'diff'
+          ? `diff:${tab.diffMode || 'working'}:${tab.compareRef || ''}:${nextAbs}`
+          : `edit:${nextAbs}`;
+      return {
+        ...tab,
+        key: nextKey,
+        absPath: nextAbs,
+        relPath: nextRelPath,
+        fileName: nextFileName,
+      };
+    };
+
+    updateProjectRuntime(activeProject.id, (cur) => {
+      const keyMap = new Map<string, string>();
+      const nextTabs = cur.tabs.map((tab) => {
+        const updated = rewriteTab(tab);
+        if (updated.key !== tab.key) keyMap.set(tab.key, updated.key);
+        return updated;
+      });
+      const nextSplitTabs = cur.splitTabs.map((tab) => {
+        const updated = rewriteTab(tab);
+        if (updated.key !== tab.key) keyMap.set(tab.key, updated.key);
+        return updated;
+      });
+      return {
+        ...cur,
+        tabs: nextTabs,
+        activeTabKey: cur.activeTabKey ? (keyMap.get(cur.activeTabKey) ?? cur.activeTabKey) : null,
+        splitTabs: nextSplitTabs,
+        splitActiveTabKey: cur.splitActiveTabKey
+          ? (keyMap.get(cur.splitActiveTabKey) ?? cur.splitActiveTabKey)
+          : null,
+      };
+    });
+  };
+
   // Drag-and-drop custom horizontal/vertical split handler on editor stage (CAPTURE phase to block CodeMirror text insertion!)
   const handleEditorDragOverCapture = (e: DragEvent) => {
     const isInternal = isInternalDragActive() || Boolean(e.dataTransfer?.types.includes(AGY_DRAG_MIME));
@@ -735,36 +1037,24 @@ export function App(): JSX.Element {
         openEditorTab(activeProject.id, tab, 'secondary', 'horizontal');
       } else if (zone === 'bottom') {
         openEditorTab(activeProject.id, tab, 'secondary', 'vertical');
-      } else if (zone === 'left') {
+      } else if (zone === 'left' || zone === 'top') {
+        const nextDir: SplitDirection = zone === 'left' ? 'horizontal' : 'vertical';
         updateProjectRuntime(activeProject.id, (cur) => {
           const existingPrimary = cur.tabs;
-          const nextSecondary =
-            cur.splitTabs.length > 0 ? cur.splitTabs : existingPrimary;
-          const nextSecActive =
+          const rawSecondary = cur.splitTabs.length > 0 ? cur.splitTabs : existingPrimary;
+          const filteredSecondary = rawSecondary.filter((x) => x.key !== tab.key);
+          const candidateSecActive =
             cur.splitTabs.length > 0 ? cur.splitActiveTabKey : cur.activeTabKey;
+          const nextSecActive =
+            candidateSecActive && filteredSecondary.some((x) => x.key === candidateSecActive)
+              ? candidateSecActive
+              : (filteredSecondary[0]?.key ?? null);
           return {
             ...cur,
-            splitDirection: 'horizontal',
+            splitDirection: nextDir,
             tabs: [tab],
             activeTabKey: tab.key,
-            splitTabs: nextSecondary.filter((x) => x.key !== tab.key),
-            splitActiveTabKey: nextSecActive,
-            focusedPane: 'primary',
-          };
-        });
-      } else if (zone === 'top') {
-        updateProjectRuntime(activeProject.id, (cur) => {
-          const existingPrimary = cur.tabs;
-          const nextSecondary =
-            cur.splitTabs.length > 0 ? cur.splitTabs : existingPrimary;
-          const nextSecActive =
-            cur.splitTabs.length > 0 ? cur.splitActiveTabKey : cur.activeTabKey;
-          return {
-            ...cur,
-            splitDirection: 'vertical',
-            tabs: [tab],
-            activeTabKey: tab.key,
-            splitTabs: nextSecondary.filter((x) => x.key !== tab.key),
+            splitTabs: filteredSecondary,
             splitActiveTabKey: nextSecActive,
             focusedPane: 'primary',
           };
@@ -980,10 +1270,12 @@ export function App(): JSX.Element {
         locale={locale}
         isDark={isDark}
         sidebarCollapsed={sidebarCollapsed}
+        terminalOpen={terminalOpen}
         projects={persisted.projects}
         activeProjectId={persisted.activeProjectId}
         badges={projectBadges}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleTerminal={() => void handleToggleTerminalPanel()}
         onToggleThemeReveal={handleToggleThemeReveal}
         onSelectProject={async (id) => {
           setPersisted((prev) => ({ ...prev, activeProjectId: id }));
@@ -1064,10 +1356,11 @@ export function App(): JSX.Element {
 
                   <button
                     class={`sidebar-tab-btn ${currentRuntime.activity === 'changes' ? 'active' : ''}`}
-                    data-tip="多仓库 Git 更改、暂存、提交与可编辑双栏 Diff"
-                    onClick={() =>
-                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'changes' }))
-                    }
+                    data-tip="多仓库 Git 更改、暂存、提交与可编辑双栏 Diff（点击立即检查最新分支）"
+                    onClick={() => {
+                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'changes' }));
+                      void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
+                    }}
                   >
                     <GitBranchIcon size={13} />
                     <span>{t(locale, 'changes')}</span>
@@ -1106,6 +1399,8 @@ export function App(): JSX.Element {
                       })
                     }
                     onFindInFolder={handleFindInFolder}
+                    onOpenTerminal={(dir) => void handleOpenTerminal(dir)}
+                    onOpenExternalTerminal={(dir) => void handleOpenExternalTerminal(dir)}
                     onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
                     onAddFolderToProject={() => {
                       setAddModalMode('append-root');
@@ -1113,6 +1408,8 @@ export function App(): JSX.Element {
                       setAddModalOpen(true);
                     }}
                     onRefresh={() => void refreshProjectSnapshot(activeProject.id, true)}
+                    onEntryDeleted={handleEntryDeleted}
+                    onEntryRenamed={handleEntryRenamed}
                     onRequestConfirm={setConfirmRequest}
                     onToast={showToast}
                   />
@@ -1159,33 +1456,63 @@ export function App(): JSX.Element {
             </>
           )}
 
-          {/* Multi-file Drag-to-Split Editor Stage (Horizontal & Vertical! Capture phase prevents CodeMirror drop insertion!) */}
-          <main
-            ref={splitContainerRef}
-            class={`editor-split-container ${currentRuntime.splitDirection}`}
-            onDragOverCapture={handleEditorDragOverCapture}
-            onDragLeave={(e) => {
-              if (e.currentTarget === e.target) setDropZone(null);
-            }}
-            onDropCapture={handleEditorDropCapture}
-          >
-            {renderEditorPane('primary', currentRuntime.tabs, primaryActiveTab)}
-            {currentRuntime.splitTabs.length > 0 && (
-              <>
-                <div
-                  class={`${currentRuntime.splitDirection === 'vertical' ? 'pane-resizer-v' : 'pane-resizer-h'} ${draggingSplit ? 'dragging' : ''}`}
-                  data-tip={
-                    currentRuntime.splitDirection === 'vertical'
-                      ? '上下拖拽调整分屏窗口高度比例'
-                      : '左右拖拽调整分屏窗口宽度比例'
+          {/* Right Column: Multi-file Drag-to-Split Editor Stage + Optional Bottom Multi-Terminal Dock */}
+          <div class="editor-main-column">
+            <main
+              ref={splitContainerRef}
+              class={`editor-split-container ${currentRuntime.splitDirection}`}
+              onDragOverCapture={handleEditorDragOverCapture}
+              onDragLeave={(e) => {
+                if (e.currentTarget === e.target) setDropZone(null);
+              }}
+              onDropCapture={handleEditorDropCapture}
+            >
+              {renderEditorPane('primary', currentRuntime.tabs, primaryActiveTab)}
+              {currentRuntime.splitTabs.length > 0 && (
+                <>
+                  <div
+                    class={`${currentRuntime.splitDirection === 'vertical' ? 'pane-resizer-v' : 'pane-resizer-h'} ${draggingSplit ? 'dragging' : ''}`}
+                    data-tip={
+                      currentRuntime.splitDirection === 'vertical'
+                        ? '上下拖拽调整分屏窗口高度比例'
+                        : '左右拖拽调整分屏窗口宽度比例'
+                    }
+                    onMouseDown={startSplitResize}
+                  />
+                  {renderEditorPane('secondary', currentRuntime.splitTabs, secondaryActiveTab)}
+                </>
+              )}
+              {renderDropPreview()}
+            </main>
+
+            {terminalOpen && (
+              <TerminalPanel
+                locale={locale}
+                groups={terminalGroups}
+                activeGroupId={activeTermGroupId}
+                height={terminalHeight}
+                onStartResize={startTerminalResize}
+                onSelectGroup={(gid) => setActiveTermGroupId(gid)}
+                onFocusPane={(gid, sid) =>
+                  setTerminalGroups((prev) =>
+                    prev.map((g) => (g.id === gid ? { ...g, focusedSessionId: sid } : g)),
+                  )
+                }
+                onNewTerminal={(cwd) => void handleOpenTerminal(cwd)}
+                onSplitTerminal={(gid, cwd) => void handleSplitTerminal(gid, cwd)}
+                onClosePane={handleCloseTerminalPane}
+                onOpenExternal={(cwd) => void handleOpenExternalTerminal(cwd)}
+                onUpdatePane={handleUpdateTerminalPane}
+                onCommandFinished={() => {
+                  if (activeProject) {
+                    void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
                   }
-                  onMouseDown={startSplitResize}
-                />
-                {renderEditorPane('secondary', currentRuntime.splitTabs, secondaryActiveTab)}
-              </>
+                }}
+                onHidePanel={() => setTerminalOpen(false)}
+                onToast={showToast}
+              />
             )}
-            {renderDropPreview()}
-          </main>
+          </div>
         </div>
       )}
 

@@ -25,6 +25,17 @@ const PASSTHROUGH_SCHEMA = {
   },
 };
 
+const MAX_CONCURRENT_TOOL_CALLS = 8; // Host hard cap is 24; keep wide safety margin!
+const DEDUPE_READ_TOOLS = new Set([
+  'agy_poll_rev',
+  'agy_project_snapshot',
+  'agy_fs_list_dir',
+  'agy_git_branches',
+  'agy_git_blame',
+  'agy_fs_npm_deps',
+  'agy_term_poll',
+]);
+
 class AgyBridge {
   private app: App | null = null;
   private connected = false;
@@ -33,6 +44,9 @@ class AgyBridge {
   private stageListeners = new Set<StageHandler>();
   private pendingInitialPayload: OpenToolResult | null = null;
   private bootStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  private inFlight = 0;
+  private waitQueue: Array<() => void> = [];
+  private dedupeMap = new Map<string, Promise<unknown>>();
   public capabilities: HostCapabilitiesSummary = {
     canCallServer: false,
     canUpdateContext: false,
@@ -138,6 +152,25 @@ class AgyBridge {
     return () => this.themeListeners.delete(cb);
   }
 
+  private acquireSlot(): Promise<void> {
+    if (this.inFlight < MAX_CONCURRENT_TOOL_CALLS) {
+      this.inFlight++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.waitQueue.push(() => {
+        this.inFlight++;
+        resolve();
+      });
+    });
+  }
+
+  private releaseSlot(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    const next = this.waitQueue.shift();
+    if (next) next();
+  }
+
   async callTool<T = Record<string, unknown>>(
     name: string,
     args: Record<string, unknown> = {},
@@ -145,12 +178,31 @@ class AgyBridge {
     if (!this.app || !this.connected) {
       throw new Error(`MCP App host not connected (tried to call ${name})`);
     }
-    const res = await this.app.callServerTool({ name, arguments: args });
-    const data = extractStructured<T & { error?: string }>(res);
-    if (res.isError || data?.error) {
-      throw new Error(data?.error || `Tool ${name} failed`);
+
+    const dedupeKey = DEDUPE_READ_TOOLS.has(name) ? `${name}:${JSON.stringify(args)}` : null;
+    if (dedupeKey && this.dedupeMap.has(dedupeKey)) {
+      return this.dedupeMap.get(dedupeKey) as Promise<T>;
     }
-    return (data ?? {}) as T;
+
+    const task = (async (): Promise<T> => {
+      await this.acquireSlot();
+      try {
+        const res = await this.app!.callServerTool({ name, arguments: args });
+        const data = extractStructured<T & { error?: string }>(res);
+        if (res.isError || data?.error) {
+          throw new Error(data?.error || `Tool ${name} failed`);
+        }
+        return (data ?? {}) as T;
+      } finally {
+        this.releaseSlot();
+        if (dedupeKey) this.dedupeMap.delete(dedupeKey);
+      }
+    })();
+
+    if (dedupeKey) {
+      this.dedupeMap.set(dedupeKey, task);
+    }
+    return task;
   }
 
   async attachContextPill(label: string, text: string): Promise<'attached' | 'copied'> {

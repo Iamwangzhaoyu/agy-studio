@@ -581,3 +581,20 @@ export function DiffIcon({ size = 13 }: IconProps): JSX.Element {
     </svg>
   );
 }
+
+export function TerminalIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <rect x="1.8" y="2.5" width="12.4" height="11" rx="1.8" stroke="currentColor" stroke-width="1.35" />
+      <path d="m4.5 6.2 2.4 1.9-2.4 1.9M8.2 10h3.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+export function StopIcon({ size = 12 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <rect x="3.5" y="3.5" width="9" height="9" rx="1.6" fill="currentColor" />
+    </svg>
+  );
+}
