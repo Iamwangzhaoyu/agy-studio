@@ -15,7 +15,7 @@ interface TooltipState {
 export function GlobalTooltip(): JSX.Element | null {
   const [tip, setTip] = useState<TooltipState | null>(null);
   const timerRef = useRef<number | null>(null);
-  const activeElRef = useRef<HTMLElement | null>(null);
+    const activeElRef = useRef<Element | null>(null);
 
   useEffect(() => {
     const clearTimer = () => {
@@ -31,9 +31,17 @@ export function GlobalTooltip(): JSX.Element | null {
       setTip(null);
     };
 
-    const findTipTarget = (start: EventTarget | null): { el: HTMLElement; text: string } | null => {
-      let cur = start instanceof HTMLElement ? start : null;
-      while (cur && cur !== document.body) {
+    // CRITICAL: Must check `instanceof Element` (NOT `HTMLElement`), because <svg>/<path>/<circle>
+    // inside icon buttons are SVGElement instances — checking HTMLElement caused tooltips to disappear
+    // whenever the cursor hovered over any vector icon!
+    const findTipTarget = (start: EventTarget | null): { el: Element; text: string } | null => {
+      let cur: Element | null =
+        start instanceof Element
+          ? start
+          : start instanceof Node
+            ? start.parentElement
+            : null;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
         const nativeTitle = cur.getAttribute('title');
         if (nativeTitle) {
           cur.setAttribute('data-tip', nativeTitle);
@@ -61,16 +69,17 @@ export function GlobalTooltip(): JSX.Element | null {
       timerRef.current = window.setTimeout(() => {
         if (!activeElRef.current || !document.contains(activeElRef.current)) return;
         const rect = activeElRef.current.getBoundingClientRect();
-        const preferBottom = rect.top < 44;
-        const centerX = Math.max(16, Math.min(window.innerWidth - 16, rect.left + rect.width / 2));
+        const preferBottom = rect.top < 48;
+        const rawCenter = rect.left + rect.width / 2;
+        const clampedX = Math.max(88, Math.min(window.innerWidth - 88, rawCenter));
         const y = preferBottom ? rect.bottom + 7 : rect.top - 7;
         setTip({
           text: found.text,
-          x: centerX,
+          x: clampedX,
           y,
           placement: preferBottom ? 'bottom' : 'top',
         });
-      }, 150);
+      }, 120);
     };
 
     const onPointerOut = (e: PointerEvent) => {

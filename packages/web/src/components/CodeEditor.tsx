@@ -1,7 +1,7 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, foldGutter, indentOnInput } from '@codemirror/language';
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
-import { EditorState } from '@codemirror/state';
+import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import {
   EditorView,
   highlightActiveLine,
@@ -11,14 +11,33 @@ import {
 } from '@codemirror/view';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { EditorFeatureSettings, FileReadResult, FileWriteResult, Locale } from '@shared/types';
+import type {
+  EditorDiagnostic,
+  EditorFeatureSettings,
+  FileReadResult,
+  FileWriteResult,
+  FormatFileResult,
+  GitBlameLineInfo,
+  Locale,
+} from '@shared/types';
 import { bridge } from '../api';
-import { buildCursorExtras, getLanguageExtension, insertTurboConsoleLog } from '../extensions/cursorExtras';
+import {
+  buildCursorExtras,
+  buildErrorLensExtension,
+  buildGitBlameExtension,
+  buildInternalDragGuard,
+  getLanguageExtension,
+  getSearchPhrases,
+  insertTurboConsoleLog,
+  removeAllTurboLogs,
+  setBlameMapEffect,
+  setDiagnosticsEffect,
+} from '../extensions/cursorExtras';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import { renderMarkdownSafe } from '../utils/markdown';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { DiffIcon, ExternalIcon } from './Icons';
+import { DiffIcon, ExternalIcon, FormatIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -33,6 +52,7 @@ interface Props {
   onCursorChange: (line: number, col: number, lang: string) => void;
   onSaved: () => void;
   onOpenDiff?: () => void;
+  onCloseSelf?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -50,6 +70,7 @@ export function CodeEditor({
   onCursorChange,
   onSaved,
   onOpenDiff,
+  onCloseSelf,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
@@ -58,11 +79,25 @@ export function CodeEditor({
   const shaRef = useRef<string>('');
   const diskContentRef = useRef<string>('');
   const draftTimerRef = useRef<number | null>(null);
+  const lintTimerRef = useRef<number | null>(null);
+  const onCloseSelfRef = useRef(onCloseSelf);
+  onCloseSelfRef.current = onCloseSelf;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  // CodeMirror 6 Compartments for zero-rebuild dynamic reconfiguration (preserves undo history & slashes CPU)
+  const themeComp = useRef(new Compartment());
+  const wrapComp = useRef(new Compartment());
+  const tabSizeComp = useRef(new Compartment());
+  const phrasesComp = useRef(new Compartment());
+  const extrasComp = useRef(new Compartment());
 
   const [fileInfo, setFileInfo] = useState<FileReadResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [formatting, setFormatting] = useState(false);
+  const [diagCount, setDiagCount] = useState({ errors: 0, warnings: 0 });
   const [previewMode, setPreviewMode] = useState(false);
   const [mdHtml, setMdHtml] = useState('');
   const [recoveredDraft, setRecoveredDraft] = useState(false);
@@ -75,6 +110,7 @@ export function CodeEditor({
     setLoading(true);
     setDiskConflict(null);
     setRecoveredDraft(false);
+    setDiagCount({ errors: 0, warnings: 0 });
     try {
       const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', { absPath, repoPath });
       const info = res.file;
@@ -102,19 +138,92 @@ export function CodeEditor({
       window.clearTimeout(draftTimerRef.current);
       draftTimerRef.current = null;
     }
+    if (lintTimerRef.current) {
+      window.clearTimeout(lintTimerRef.current);
+      lintTimerRef.current = null;
+    }
     void loadFile();
     return () => {
       if (draftTimerRef.current) {
         window.clearTimeout(draftTimerRef.current);
         draftTimerRef.current = null;
       }
+      if (lintTimerRef.current) {
+        window.clearTimeout(lintTimerRef.current);
+        lintTimerRef.current = null;
+      }
     };
   }, [absPath, reloadNonce]);
+
+  const runDiagnostics = async (content: string) => {
+    const view = viewRef.current;
+    if (!view || !settingsRef.current.errorLens) {
+      if (view) view.dispatch({ effects: setDiagnosticsEffect.of([]) });
+      setDiagCount({ errors: 0, warnings: 0 });
+      return;
+    }
+    try {
+      const res = await bridge.callTool<{ diagnostics: EditorDiagnostic[] }>('agy_fs_lint', {
+        absPath,
+        content,
+      });
+      const list = res.diagnostics || [];
+      if (viewRef.current) {
+        viewRef.current.dispatch({ effects: setDiagnosticsEffect.of(list) });
+      }
+      let errors = 0;
+      let warnings = 0;
+      for (const d of list) {
+        if (d.severity === 'error') errors++;
+        else warnings++;
+      }
+      setDiagCount({ errors, warnings });
+    } catch {
+      // ignore non-fatal lint errors
+    }
+  };
+
+  const handleFormat = async (silent = false): Promise<string | null> => {
+    const view = viewRef.current;
+    if (!view || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return null;
+    const current = view.state.doc.toString();
+    setFormatting(true);
+    try {
+      const res = await bridge.callTool<FormatFileResult>('agy_fs_format', {
+        absPath,
+        content: current,
+      });
+      if (!res.ok || typeof res.formatted !== 'string') {
+        if (!silent) onToast(res.error || '格式化失败', 'error');
+        return null;
+      }
+      if (res.formatted !== current) {
+        const curPos = Math.min(view.state.selection.main.head, res.formatted.length);
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: res.formatted },
+          selection: { anchor: curPos },
+        });
+        if (!silent) onToast(`${t(locale, 'formattedOk')} (${res.formatter || 'Prettier'})`, 'success');
+      } else if (!silent) {
+        onToast(`${fileName} 无需格式化`, 'info');
+      }
+      return res.formatted;
+    } catch (err) {
+      if (!silent) onToast(err instanceof Error ? err.message : String(err), 'error');
+      return null;
+    } finally {
+      setFormatting(false);
+    }
+  };
 
   const handleSave = async (force = false) => {
     const view = viewRef.current;
     if (!view || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
-    const content = view.state.doc.toString();
+    let content = view.state.doc.toString();
+    if (settingsRef.current.formatOnSave && !force) {
+      const formatted = await handleFormat(true);
+      if (formatted !== null) content = formatted;
+    }
     setSaving(true);
     try {
       const res = await bridge.callTool<FileWriteResult>('agy_fs_write_file', {
@@ -163,40 +272,60 @@ export function CodeEditor({
     onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
   };
 
-  // Mount CodeMirror instance
+  // Mount CodeMirror instance ONCE per file load (settings updates reconfigure compartments without rebuilding!)
   useEffect(() => {
     if (loading || !fileInfo || !hostRef.current) return;
-    if (fileInfo.tooLarge || (fileInfo.isBinary && fileInfo.isImage)) return;
-    if (fileInfo.isBinary) return;
+    if (fileInfo.tooLarge || fileInfo.isBinary) return;
 
-    const initialDoc = fileInfo.draft && fileInfo.draft.content !== fileInfo.content ? fileInfo.draft.content : fileInfo.content;
+    const initialDoc =
+      fileInfo.draft && fileInfo.draft.content !== fileInfo.content
+        ? fileInfo.draft.content
+        : fileInfo.content;
 
-    const customKeys = keymap.of([
-      {
-        key: 'Mod-s',
-        run: () => {
-          void handleSave(false);
-          return true;
-        },
-      },
-      {
-        key: 'Mod-l',
-        run: () => {
-          void handleQuoteSelection();
-          return true;
-        },
-      },
-      {
-        key: 'Ctrl-Alt-l',
-        run: (v) => {
-          if (settings.turboConsoleLog) {
-            insertTurboConsoleLog(v, fileInfo.language, fileName);
+    const curSettings = settingsRef.current;
+
+    const customKeys = Prec.highest(
+      keymap.of([
+        {
+          key: 'Mod-w',
+          run: () => {
+            onCloseSelfRef.current?.();
             return true;
-          }
-          return false;
+          },
         },
-      },
-    ]);
+        {
+          key: 'Mod-s',
+          run: () => {
+            void handleSave(false);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-l',
+          run: () => {
+            void handleQuoteSelection();
+            return true;
+          },
+        },
+        {
+          key: 'Shift-Alt-f',
+          run: () => {
+            void handleFormat(false);
+            return true;
+          },
+        },
+        {
+          key: 'Ctrl-Alt-l',
+          run: (v) => {
+            if (settingsRef.current.turboConsoleLog) {
+              insertTurboConsoleLog(v, fileInfo.language, fileName);
+              return true;
+            }
+            return false;
+          },
+        },
+      ]),
+    );
 
     const state = EditorState.create({
       doc: initialDoc,
@@ -209,16 +338,25 @@ export function CodeEditor({
         indentOnInput(),
         bracketMatching(),
         highlightSelectionMatches(),
-        EditorState.tabSize.of(settings.tabSize),
-        ...(settings.wordWrap ? [EditorView.lineWrapping] : []),
-        ...createEditorTheme(settings.syntaxTheme || 'github-dark-default', isDark, settings.fontSize),
+        search({ top: true }),
+        buildInternalDragGuard(),
+        buildGitBlameExtension(),
+        buildErrorLensExtension(),
+        tabSizeComp.current.of(EditorState.tabSize.of(curSettings.tabSize)),
+        wrapComp.current.of(curSettings.wordWrap ? EditorView.lineWrapping : []),
+        themeComp.current.of(
+          createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
+        ),
+        phrasesComp.current.of(getSearchPhrases(locale)),
         ...getLanguageExtension(fileInfo.language),
-        ...buildCursorExtras({
-          settings,
-          language: fileInfo.language,
-          absPath,
-          repoRoot: repoPath,
-        }),
+        extrasComp.current.of(
+          buildCursorExtras({
+            settings: curSettings,
+            language: fileInfo.language,
+            absPath,
+            repoRoot: repoPath,
+          }),
+        ),
         customKeys,
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         EditorView.updateListener.of((update) => {
@@ -247,6 +385,14 @@ export function CodeEditor({
                 void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
               }
             }, 800);
+
+            // 900ms debounced ErrorLens lint
+            if (settingsRef.current.errorLens) {
+              if (lintTimerRef.current) window.clearTimeout(lintTimerRef.current);
+              lintTimerRef.current = window.setTimeout(() => {
+                void runDiagnostics(text);
+              }, 900);
+            }
           }
         }),
       ],
@@ -263,11 +409,102 @@ export function CodeEditor({
       });
     }
 
+    // Async non-blocking initial ErrorLens check
+    if (curSettings.errorLens) {
+      lintTimerRef.current = window.setTimeout(() => {
+        void runDiagnostics(initialDoc);
+      }, 350);
+    }
+
     return () => {
+      if (lintTimerRef.current) {
+        window.clearTimeout(lintTimerRef.current);
+        lintTimerRef.current = null;
+      }
       view.destroy();
       viewRef.current = null;
     };
-  }, [loading, fileInfo?.absPath, fileInfo?.mtimeMs, isDark, settings]);
+  }, [loading, fileInfo?.absPath, fileInfo?.mtimeMs]);
+
+  // Zero-rebuild Compartment updates for theme / fontSize / wrap / tabSize / locale / cursor features
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !fileInfo) return;
+    view.dispatch({
+      effects: [
+        themeComp.current.reconfigure(
+          createEditorTheme(settings.syntaxTheme || 'github-dark-default', isDark, settings.fontSize),
+        ),
+        wrapComp.current.reconfigure(settings.wordWrap ? EditorView.lineWrapping : []),
+        tabSizeComp.current.reconfigure(EditorState.tabSize.of(settings.tabSize)),
+        phrasesComp.current.reconfigure(getSearchPhrases(locale)),
+        extrasComp.current.reconfigure(
+          buildCursorExtras({
+            settings,
+            language: fileInfo.language,
+            absPath,
+            repoRoot: repoPath,
+          }),
+        ),
+      ],
+    });
+  }, [
+    isDark,
+    locale,
+    settings.syntaxTheme,
+    settings.fontSize,
+    settings.wordWrap,
+    settings.tabSize,
+    settings.indentRainbow,
+    settings.indentGuides,
+    settings.highlightMatchingTag,
+    settings.autoCloseTag,
+    settings.autoRenameTag,
+    settings.templateStringConverter,
+    settings.pathIntellisense,
+    settings.npmIntellisense,
+    settings.codeSnippets,
+  ]);
+
+  // Async GitLens Blame loader (only when enabled & file belongs to a Git repo)
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || loading || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
+    if (!settings.gitBlameInline || !repoPath) {
+      view.dispatch({ effects: setBlameMapEffect.of(new Map()) });
+      return;
+    }
+    let cancelled = false;
+    const rel = absPath.startsWith(repoPath)
+      ? absPath.slice(repoPath.length).replace(/^[\\/]/, '')
+      : relPath;
+    void bridge
+      .callTool<{ lines: GitBlameLineInfo[] }>('agy_git_blame', { repoPath, relPath: rel })
+      .then((res) => {
+        if (cancelled || !viewRef.current) return;
+        const map = new Map<number, GitBlameLineInfo>();
+        for (const item of res.lines || []) {
+          map.set(item.line, item);
+        }
+        viewRef.current.dispatch({ effects: setBlameMapEffect.of(map) });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, fileInfo?.absPath, fileInfo?.mtimeMs, settings.gitBlameInline, repoPath]);
+
+  // Toggle ErrorLens on/off dynamically
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    if (!settings.errorLens) {
+      view.dispatch({ effects: setDiagnosticsEffect.of([]) });
+      setDiagCount({ errors: 0, warnings: 0 });
+    } else {
+      void runDiagnostics(view.state.doc.toString());
+    }
+  }, [settings.errorLens]);
 
   // Jump to line when already mounted
   useEffect(() => {
@@ -289,9 +526,23 @@ export function CodeEditor({
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       {/* Breadcrumb & Quick Actions */}
       <div class="editor-toolbar">
-        <div class="breadcrumb" title={absPath}>
+        <div class="breadcrumb" data-tip={absPath}>
           <span>{relPath}</span>
           {dirty && <span style={{ color: 'var(--warning)' }}>● {t(locale, 'unsaved')}</span>}
+          {settings.errorLens && (diagCount.errors > 0 || diagCount.warnings > 0) && (
+            <span
+              style={{
+                display: 'inline-flex',
+                gap: '5px',
+                fontSize: '11px',
+                marginLeft: '4px',
+              }}
+              data-tip={`ErrorLens 诊断：${diagCount.errors} 个错误，${diagCount.warnings} 个警告`}
+            >
+              {diagCount.errors > 0 && <span style={{ color: 'var(--danger)' }}>✖ {diagCount.errors}</span>}
+              {diagCount.warnings > 0 && <span style={{ color: 'var(--warning)' }}>⚠ {diagCount.warnings}</span>}
+            </span>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
           {!fileInfo?.isBinary && !fileInfo?.tooLarge && (
@@ -308,24 +559,48 @@ export function CodeEditor({
               <button
                 class="btn-secondary"
                 style={{ height: '22px', fontSize: '11px' }}
+                data-tip={t(locale, 'formatCode')}
+                disabled={formatting}
+                onClick={() => void handleFormat(false)}
+              >
+                <FormatIcon size={12} />
+              </button>
+              <button
+                class="btn-secondary"
+                style={{ height: '22px', fontSize: '11px' }}
                 data-tip={t(locale, 'quoteSelection')}
                 onClick={() => void handleQuoteSelection()}
               >
                 @ ⌘L
               </button>
               {settings.turboConsoleLog && (
-                <button
-                  class="btn-secondary"
-                  style={{ height: '22px', fontSize: '11px' }}
-                  data-tip={t(locale, 'turboLog')}
-                  onClick={() => {
-                    if (viewRef.current && fileInfo) {
-                      insertTurboConsoleLog(viewRef.current, fileInfo.language, fileName);
-                    }
-                  }}
-                >
-                  Log
-                </button>
+                <>
+                  <button
+                    class="btn-secondary"
+                    style={{ height: '22px', fontSize: '11px' }}
+                    data-tip={t(locale, 'turboLog')}
+                    onClick={() => {
+                      if (viewRef.current && fileInfo) {
+                        insertTurboConsoleLog(viewRef.current, fileInfo.language, fileName);
+                      }
+                    }}
+                  >
+                    Log
+                  </button>
+                  <button
+                    class="btn-secondary"
+                    style={{ height: '22px', fontSize: '11px' }}
+                    data-tip={t(locale, 'cleanTurboLogs')}
+                    onClick={() => {
+                      if (viewRef.current) {
+                        const n = removeAllTurboLogs(viewRef.current);
+                        onToast(n > 0 ? `已清理 ${n} 条 Turbo Log` : '当前文件未发现 Turbo Log', 'info');
+                      }
+                    }}
+                  >
+                    清Log
+                  </button>
+                </>
               )}
             </>
           )}

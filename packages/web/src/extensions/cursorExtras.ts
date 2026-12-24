@@ -14,10 +14,31 @@ import { python } from '@codemirror/lang-python';
 import { sql } from '@codemirror/lang-sql';
 import { vue } from '@codemirror/lang-vue';
 import { yaml } from '@codemirror/lang-yaml';
-import { RangeSetBuilder, type Extension } from '@codemirror/state';
-import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
-import type { EditorFeatureSettings, PathCompletionItem } from '@shared/types';
+import {
+  EditorState,
+  RangeSetBuilder,
+  StateEffect,
+  StateField,
+  type Extension,
+} from '@codemirror/state';
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  ViewPlugin,
+  WidgetType,
+  type ViewUpdate,
+} from '@codemirror/view';
+import type {
+  EditorDiagnostic,
+  EditorFeatureSettings,
+  GitBlameLineInfo,
+  Locale,
+  NpmDepItem,
+  PathCompletionItem,
+} from '@shared/types';
 import { bridge } from '../api';
+import { AGY_DRAG_MIME, isInternalDragActive } from '../components/FileTree';
 
 export function getLanguageExtension(language: string): Extension[] {
   switch (language) {
@@ -50,9 +71,61 @@ export function getLanguageExtension(language: string): Extension[] {
   }
 }
 
-// 1. Indent Rainbow
-function buildIndentRainbow(tabSize: number): Extension {
-  const classes = ['cm-indent-r0', 'cm-indent-r1', 'cm-indent-r2', 'cm-indent-r3'];
+// =========================================================================
+// Localized CodeMirror Search Panel (Cmd+F / Cmd+H) Phrases (zh-CN / en-US)
+// =========================================================================
+
+const ZH_CM_PHRASES: Record<string, string> = {
+  Find: '查找内容...',
+  Replace: '替换为...',
+  next: '下一个',
+  previous: '上一个',
+  all: '全选匹配',
+  'match case': '区分大小写',
+  'by word': '全字匹配',
+  regexp: '正则表达式',
+  replace: '替换',
+  'replace all': '全部替换',
+  close: '关闭',
+  'current match': '当前匹配',
+  'replaced $ matches': '已替换 $ 处',
+  'replaced match on line $': '已替换第 $ 行匹配',
+  'on line': '位于第',
+};
+
+export function getSearchPhrases(locale: Locale): Extension {
+  return locale === 'zh-CN' ? EditorState.phrases.of(ZH_CM_PHRASES) : EditorState.phrases.of({});
+}
+
+// =========================================================================
+// Prevent Internal File/Tab Drag from Inserting File Path into CodeMirror!
+// =========================================================================
+
+export function buildInternalDragGuard(): Extension {
+  return EditorView.domEventHandlers({
+    dragover(event) {
+      if (isInternalDragActive() || event.dataTransfer?.types.includes(AGY_DRAG_MIME)) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    },
+    drop(event) {
+      if (isInternalDragActive() || event.dataTransfer?.types.includes(AGY_DRAG_MIME)) {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    },
+  });
+}
+
+// =========================================================================
+// 1. Indent Rainbow (oderwat.indent-rainbow) + Indenticator (sirtori.indenticator)
+// =========================================================================
+
+function buildIndentRainbowAndGuides(tabSize: number, rainbow: boolean, guides: boolean): Extension {
+  const rainbowClasses = ['cm-indent-r0', 'cm-indent-r1', 'cm-indent-r2', 'cm-indent-r3'];
   const step = Math.max(2, tabSize);
 
   return ViewPlugin.fromClass(
@@ -62,12 +135,50 @@ function buildIndentRainbow(tabSize: number): Extension {
         this.decorations = this.compute(view);
       }
       update(update: ViewUpdate) {
-        if (update.docChanged || update.viewportChanged) {
+        if (update.docChanged || update.viewportChanged || (guides && update.selectionSet)) {
           this.decorations = this.compute(update.view);
         }
       }
       compute(view: EditorView): DecorationSet {
         const builder = new RangeSetBuilder<Decoration>();
+
+        // Determine active block indent level for Indenticator
+        let activeIndentLevel = -1;
+        let activeBlockStart = -1;
+        let activeBlockEnd = -1;
+        if (guides) {
+          const headLine = view.state.doc.lineAt(view.state.selection.main.head);
+          const getIndentWidth = (text: string) => {
+            const m = text.match(/^[ \t]+/);
+            if (!m) return 0;
+            let w = 0;
+            for (const ch of m[0]) w += ch === '\t' ? step : 1;
+            return w;
+          };
+          const curWidth = getIndentWidth(headLine.text);
+          const curLevel = Math.floor(curWidth / step);
+          if (curLevel > 0) {
+            activeIndentLevel = curLevel - 1;
+            const minWidth = curLevel * step;
+            let start = headLine.number;
+            let end = headLine.number;
+            const maxScan = 120;
+            for (let ln = headLine.number - 1; ln >= Math.max(1, headLine.number - maxScan); ln--) {
+              const txt = view.state.doc.line(ln).text;
+              if (txt.trim() === '' || getIndentWidth(txt) >= minWidth) start = ln;
+              else break;
+            }
+            const totalLines = view.state.doc.lines;
+            for (let ln = headLine.number + 1; ln <= Math.min(totalLines, headLine.number + maxScan); ln++) {
+              const txt = view.state.doc.line(ln).text;
+              if (txt.trim() === '' || getIndentWidth(txt) >= minWidth) end = ln;
+              else break;
+            }
+            activeBlockStart = start;
+            activeBlockEnd = end;
+          }
+        }
+
         for (const { from, to } of view.visibleRanges) {
           let pos = from;
           while (pos <= to) {
@@ -75,20 +186,32 @@ function buildIndentRainbow(tabSize: number): Extension {
             const match = line.text.match(/^[ \t]+/);
             if (match) {
               const ws = match[0];
+              const inActiveBlock =
+                guides && line.number >= activeBlockStart && line.number <= activeBlockEnd;
               if (ws.includes('\t')) {
                 for (let i = 0; i < ws.length; i++) {
-                  builder.add(
-                    line.from + i,
-                    line.from + i + 1,
-                    Decoration.mark({ class: classes[i % classes.length] }),
-                  );
+                  const cls: string[] = [];
+                  if (rainbow) cls.push(rainbowClasses[i % rainbowClasses.length]);
+                  if (guides) {
+                    cls.push(inActiveBlock && i === activeIndentLevel ? 'cm-indent-guide-active' : 'cm-indent-guide');
+                  }
+                  if (cls.length > 0) {
+                    builder.add(line.from + i, line.from + i + 1, Decoration.mark({ class: cls.join(' ') }));
+                  }
                 }
               } else {
                 const levels = Math.floor(ws.length / step);
                 for (let lvl = 0; lvl < levels; lvl++) {
                   const s = line.from + lvl * step;
                   const e = s + step;
-                  builder.add(s, e, Decoration.mark({ class: classes[lvl % classes.length] }));
+                  const cls: string[] = [];
+                  if (rainbow) cls.push(rainbowClasses[lvl % rainbowClasses.length]);
+                  if (guides) {
+                    cls.push(inActiveBlock && lvl === activeIndentLevel ? 'cm-indent-guide-active' : 'cm-indent-guide');
+                  }
+                  if (cls.length > 0) {
+                    builder.add(s, e, Decoration.mark({ class: cls.join(' ') }));
+                  }
                 }
               }
             }
@@ -102,46 +225,11 @@ function buildIndentRainbow(tabSize: number): Extension {
   );
 }
 
-// 2. Highlight Matching Tag (HTML / Vue / JSX)
+// =========================================================================
+// 2. Highlight Matching Tag (vincaslt.highlight-matching-tag) — O(1) Fast Path!
+// =========================================================================
+
 const matchingTagMark = Decoration.mark({ class: 'cm-matching-tag-highlight' });
-
-function buildMatchingTagHighlight(): Extension {
-  return ViewPlugin.fromClass(
-    class {
-      decorations: DecorationSet;
-      constructor(view: EditorView) {
-        this.decorations = this.compute(view);
-      }
-      update(update: ViewUpdate) {
-        if (update.docChanged || update.selectionSet || update.viewportChanged) {
-          this.decorations = this.compute(update.view);
-        }
-      }
-      compute(view: EditorView): DecorationSet {
-        const head = view.state.selection.main.head;
-        const docText = view.state.doc.toString();
-        if (docText.length > 120000) return Decoration.none;
-
-        const openMatch = findTagAround(docText, head);
-        if (!openMatch) return Decoration.none;
-        const pair = findMatchingTagPair(docText, openMatch);
-        if (!pair) return Decoration.none;
-
-        const ranges = [
-          { from: openMatch.nameFrom, to: openMatch.nameTo },
-          { from: pair.nameFrom, to: pair.nameTo },
-        ].sort((a, b) => a.from - b.from);
-
-        const builder = new RangeSetBuilder<Decoration>();
-        for (const r of ranges) {
-          if (r.from < r.to) builder.add(r.from, r.to, matchingTagMark);
-        }
-        return builder.finish();
-      }
-    },
-    { decorations: (v) => v.decorations },
-  );
-}
 
 interface TagToken {
   name: string;
@@ -218,13 +306,102 @@ function findMatchingTagPair(text: string, token: TagToken): TagToken | null {
   return null;
 }
 
-// 3. Auto Rename Tag
+function buildMatchingTagHighlight(): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.selectionSet) {
+          this.decorations = this.compute(update.view);
+        }
+      }
+      compute(view: EditorView): DecorationSet {
+        const doc = view.state.doc;
+        if (doc.length > 120000) return Decoration.none;
+        const head = view.state.selection.main.head;
+        // O(1) fast bailout: check only current line first to avoid full-doc allocation on every cursor move!
+        const curLine = doc.lineAt(head);
+        if (!curLine.text.includes('<') && !curLine.text.includes('>')) {
+          return Decoration.none;
+        }
+        const localStart = Math.max(0, head - 200);
+        const localEnd = Math.min(doc.length, head + 200);
+        const localSlice = doc.sliceString(localStart, localEnd);
+        const localTag = findTagAround(localSlice, head - localStart);
+        if (!localTag) return Decoration.none;
+
+        const docText = doc.toString();
+        const openMatch = findTagAround(docText, head);
+        if (!openMatch) return Decoration.none;
+        const pair = findMatchingTagPair(docText, openMatch);
+        if (!pair) return Decoration.none;
+
+        const ranges = [
+          { from: openMatch.nameFrom, to: openMatch.nameTo },
+          { from: pair.nameFrom, to: pair.nameTo },
+        ].sort((a, b) => a.from - b.from);
+
+        const builder = new RangeSetBuilder<Decoration>();
+        for (const r of ranges) {
+          if (r.from < r.to) builder.add(r.from, r.to, matchingTagMark);
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
+
+// =========================================================================
+// 3. Auto Close Tag (formulahendry.auto-close-tag)
+// =========================================================================
+
+const VOID_HTML_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+
+function buildAutoCloseTag(): Extension {
+  return EditorView.inputHandler.of((view, from, to, text) => {
+    if (text !== '>' || from !== to) return false;
+    const line = view.state.doc.lineAt(from);
+    const before = line.text.slice(0, from - line.from);
+    // Ignore self-closing `/>`, arrow functions `=>`, comparison `>=`, closing tags `</div`
+    if (before.endsWith('/') || before.endsWith('=')) return false;
+
+    const match = before.match(/<([A-Za-z][A-Za-z0-9._:-]*)(?:\s[^<>]*)?$/);
+    if (!match) return false;
+    const tagName = match[1];
+    if (VOID_HTML_TAGS.has(tagName.toLowerCase())) return false;
+
+    // Avoid closing TypeScript generics like `ref<string>` or `Array<Foo>`
+    const beforeTagIdx = before.length - match[0].length;
+    const charBeforeLt = beforeTagIdx > 0 ? before[beforeTagIdx - 1] : '';
+    if (/[A-Za-z0-9_$)\]]/.test(charBeforeLt)) return false;
+
+    const after = line.text.slice(from - line.from);
+    if (after.startsWith(`</${tagName}>`)) return false;
+
+    view.dispatch({
+      changes: { from, to, insert: `></${tagName}>` },
+      selection: { anchor: from + 1 },
+    });
+    return true;
+  });
+}
+
+// =========================================================================
+// 4. Auto Rename Tag (formulahendry.auto-rename-tag)
+// =========================================================================
+
 function buildAutoRenameTag(): Extension {
   let syncing = false;
   return EditorView.updateListener.of((update) => {
     if (syncing || !update.docChanged) return;
-    const oldDoc = update.startState.doc.toString();
-    if (oldDoc.length > 100000) return;
+    if (update.startState.doc.length > 100000) return;
 
     let editedPos = -1;
     update.changes.iterChanges((fromA, toA) => {
@@ -232,6 +409,11 @@ function buildAutoRenameTag(): Extension {
     });
     if (editedPos === -1) return;
 
+    // Fast line check before full-doc toString
+    const lineText = update.startState.doc.lineAt(editedPos).text;
+    if (!lineText.includes('<')) return;
+
+    const oldDoc = update.startState.doc.toString();
     const oldToken = findTagAround(oldDoc, editedPos);
     if (!oldToken || oldToken.isClosing) return;
     if (editedPos < oldToken.nameFrom || editedPos > oldToken.nameTo) return;
@@ -259,7 +441,10 @@ function buildAutoRenameTag(): Extension {
   });
 }
 
-// 4. Template String Converter: typing `${` inside `'...'` or `"..."` converts quotes to `` `...` ``
+// =========================================================================
+// 5. Template String Converter (meganrogge.template-string-converter)
+// =========================================================================
+
 function buildTemplateStringConverter(): Extension {
   return EditorView.inputHandler.of((view, from, to, text) => {
     if (text !== '{' || from !== to || from === 0) return false;
@@ -268,7 +453,6 @@ function buildTemplateStringConverter(): Extension {
     if (!beforeCursor.endsWith('$')) return false;
 
     const afterCursor = line.text.slice(from - line.from);
-    // Find enclosing single or double quote on same line
     let openIdx = -1;
     let quoteChar = '';
     for (let i = beforeCursor.length - 2; i >= 0; i--) {
@@ -305,7 +489,10 @@ function buildTemplateStringConverter(): Extension {
   });
 }
 
-// 5. Turbo Console Log helper
+// =========================================================================
+// 6. Turbo Console Log (chakrounanas.turbo-console-log) — Insert & Clean All
+// =========================================================================
+
 export function insertTurboConsoleLog(view: EditorView, language: string, fileName: string): void {
   const sel = view.state.selection.main;
   const line = view.state.doc.lineAt(sel.head);
@@ -327,15 +514,196 @@ export function insertTurboConsoleLog(view: EditorView, language: string, fileNa
   view.focus();
 }
 
-// 6. Vue 3 & React & Python Snippets
-const JS_REACT_VUE_SNIPPETS: Completion[] = [
+export function removeAllTurboLogs(view: EditorView): number {
+  const doc = view.state.doc;
+  const changes: Array<{ from: number; to: number }> = [];
+  for (let i = 1; i <= doc.lines; i++) {
+    const line = doc.line(i);
+    if (/^\s*(?:console\.log\(['"`]🚀|print\(f?["']🚀)/.test(line.text)) {
+      const from = i > 1 ? line.from - 1 : line.from;
+      const to = i > 1 ? line.to : Math.min(doc.length, line.to + 1);
+      changes.push({ from, to });
+    }
+  }
+  if (changes.length > 0) {
+    view.dispatch({ changes });
+  }
+  return changes.length;
+}
+
+// =========================================================================
+// 7. GitLens Current-Line Inline Blame Extension (eamodio.gitlens)
+// =========================================================================
+
+export const setBlameMapEffect = StateEffect.define<Map<number, GitBlameLineInfo>>();
+
+function formatRelativeTime(unixSec: number): string {
+  if (!unixSec) return '';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (diff < 60) return '刚刚';
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  if (diff < 86400 * 30) return `${Math.floor(diff / 86400)} 天前`;
+  if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))} 个月前`;
+  return `${Math.floor(diff / (86400 * 365))} 年前`;
+}
+
+class GitBlameWidget extends WidgetType {
+  constructor(readonly text: string) {
+    super();
+  }
+  eq(other: GitBlameWidget) {
+    return other.text === this.text;
+  }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-git-blame-inline';
+    span.textContent = this.text;
+    return span;
+  }
+}
+
+export function buildGitBlameExtension(): Extension {
+  const blameMapField = StateField.define<Map<number, GitBlameLineInfo>>({
+    create: () => new Map(),
+    update(value, tr) {
+      for (const e of tr.effects) {
+        if (e.is(setBlameMapEffect)) return e.value;
+      }
+      return value;
+    },
+  });
+
+  const blameDecoPlugin = ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(update: ViewUpdate) {
+        if (
+          update.selectionSet ||
+          update.docChanged ||
+          update.transactions.some((t) => t.effects.some((e) => e.is(setBlameMapEffect)))
+        ) {
+          this.decorations = this.compute(update.view);
+        }
+      }
+      compute(view: EditorView): DecorationSet {
+        const map = view.state.field(blameMapField, false);
+        if (!map || map.size === 0) return Decoration.none;
+        const headLine = view.state.doc.lineAt(view.state.selection.main.head);
+        const info = map.get(headLine.number);
+        if (!info) return Decoration.none;
+        const rel = info.authorTime ? ` · ${formatRelativeTime(info.authorTime)}` : '';
+        const summary = info.summary ? ` · ${info.summary.slice(0, 64)}` : '';
+        const label = `   ${info.author}${rel}${summary}`;
+        const builder = new RangeSetBuilder<Decoration>();
+        builder.add(
+          headLine.to,
+          headLine.to,
+          Decoration.widget({ widget: new GitBlameWidget(label), side: 1 }),
+        );
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+
+  return [blameMapField, blameDecoPlugin];
+}
+
+// =========================================================================
+// 8. ErrorLens Inline Diagnostics Extension (usernamehw.errorlens + ESLint)
+// =========================================================================
+
+export const setDiagnosticsEffect = StateEffect.define<EditorDiagnostic[]>();
+
+class ErrorLensWidget extends WidgetType {
+  constructor(
+    readonly severity: 'error' | 'warning',
+    readonly message: string,
+  ) {
+    super();
+  }
+  eq(other: ErrorLensWidget) {
+    return other.severity === this.severity && other.message === this.message;
+  }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = `cm-errorlens-widget ${this.severity}`;
+    span.textContent = `${this.severity === 'error' ? '✖' : '⚠'} ${this.message}`;
+    return span;
+  }
+}
+
+export function buildErrorLensExtension(): Extension {
+  return StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(decos, tr) {
+      if (tr.docChanged) {
+        decos = decos.map(tr.changes);
+      }
+      for (const e of tr.effects) {
+        if (e.is(setDiagnosticsEffect)) {
+          const diags = e.value;
+          if (!diags || diags.length === 0) return Decoration.none;
+          // Group by line, keeping highest severity per line
+          const byLine = new Map<number, EditorDiagnostic>();
+          for (const d of diags) {
+            if (d.line < 1 || d.line > tr.state.doc.lines) continue;
+            const prev = byLine.get(d.line);
+            if (!prev || (prev.severity !== 'error' && d.severity === 'error')) {
+              byLine.set(d.line, d);
+            }
+          }
+          const sortedLines = [...byLine.entries()].sort((a, b) => a[0] - b[0]);
+          const builder = new RangeSetBuilder<Decoration>();
+          for (const [lineNum, diag] of sortedLines) {
+            const line = tr.state.doc.line(lineNum);
+            builder.add(
+              line.from,
+              line.from,
+              Decoration.line({
+                class: diag.severity === 'error' ? 'cm-errorlens-line-error' : 'cm-errorlens-line-warning',
+              }),
+            );
+            builder.add(
+              line.to,
+              line.to,
+              Decoration.widget({
+                widget: new ErrorLensWidget(diag.severity, diag.message.slice(0, 120)),
+                side: 1,
+              }),
+            );
+          }
+          return builder.finish();
+        }
+      }
+      return decos;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+}
+
+// =========================================================================
+// 9. Comprehensive Vue 3 + ES7 React + JS/TS + Python Snippets
+//    (vscode-vue3-snippets + es7-react-js-snippets + javascriptsnippets)
+// =========================================================================
+
+const VUE3_SNIPPETS: Completion[] = [
   snippetCompletion(
     `<script setup lang="ts">\nimport { ref } from 'vue';\n\nconst \${1:count} = ref(\${2:0});\n</script>\n\n<template>\n  <div>\${3}</div>\n</template>\n\n<style scoped>\n</style>`,
     { label: 'vbase', detail: 'Vue 3 <script setup> SFC', type: 'keyword' },
   ),
   snippetCompletion(`const \${1:state} = ref<\${2:string}>(\${3:''});`, {
     label: 'vref',
-    detail: 'Vue 3 ref()',
+    detail: 'Vue 3 ref<T>()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`const \${1:state} = reactive({\n  \${2:key}: \${3:value},\n});`, {
+    label: 'vreactive',
+    detail: 'Vue 3 reactive()',
     type: 'keyword',
   }),
   snippetCompletion(`const \${1:derived} = computed(() => \${2});`, {
@@ -343,14 +711,51 @@ const JS_REACT_VUE_SNIPPETS: Completion[] = [
     detail: 'Vue 3 computed()',
     type: 'keyword',
   }),
-  snippetCompletion(`watch(\${1:source}, (val) => {\n  \${2}\n});`, {
+  snippetCompletion(`watch(\${1:source}, (newVal, oldVal) => {\n  \${2}\n});`, {
     label: 'vwatch',
     detail: 'Vue 3 watch()',
     type: 'keyword',
   }),
+  snippetCompletion(`watchEffect(() => {\n  \${1}\n});`, {
+    label: 'vwatcheffect',
+    detail: 'Vue 3 watchEffect()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`onMounted(() => {\n  \${1}\n});`, {
+    label: 'vonmounted',
+    detail: 'Vue 3 onMounted()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`const props = defineProps<{\n  \${1:title}: \${2:string};\n}>();`, {
+    label: 'vprops',
+    detail: 'Vue 3 defineProps<T>()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`const emit = defineEmits<{\n  (e: '\${1:change}', value: \${2:string}): void;\n}>();`, {
+    label: 'vemits',
+    detail: 'Vue 3 defineEmits<T>()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`<div v-for="(\${1:item}, index) in \${2:list}" :key="\${1:item}.id">\n  \${3}\n</div>`, {
+    label: 'vfor',
+    detail: 'Vue 3 v-for loop',
+    type: 'keyword',
+  }),
+  snippetCompletion(`export const use\${1:App}Store = defineStore('\${2:app}', () => {\n  const \${3:state} = ref(\${4:null});\n  return { \${3:state} };\n});`, {
+    label: 'vpinia',
+    detail: 'Pinia setup store',
+    type: 'keyword',
+  }),
+];
+
+const REACT_JS_SNIPPETS: Completion[] = [
   snippetCompletion(
     `export function \${1:Component}() {\n  return (\n    <div>\${2}</div>\n  );\n}`,
     { label: 'rfc', detail: 'React Function Component', type: 'keyword' },
+  ),
+  snippetCompletion(
+    `const \${1:Component} = () => {\n  return (\n    <div>\${2}</div>\n  );\n};\n\nexport default \${1:Component};`,
+    { label: 'rafce', detail: 'React Arrow Component Export', type: 'keyword' },
   ),
   snippetCompletion(`const [\${1:state}, set\${2:State}] = useState(\${3:null});`, {
     label: 'usestate',
@@ -362,9 +767,69 @@ const JS_REACT_VUE_SNIPPETS: Completion[] = [
     detail: 'React useEffect Hook',
     type: 'keyword',
   }),
+  snippetCompletion(`const \${1:memoized} = useMemo(() => \${2}, [\${3}]);`, {
+    label: 'usememo',
+    detail: 'React useMemo Hook',
+    type: 'keyword',
+  }),
+  snippetCompletion(`const \${1:handler} = useCallback((\${2}) => {\n  \${3}\n}, [\${4}]);`, {
+    label: 'usecallback',
+    detail: 'React useCallback Hook',
+    type: 'keyword',
+  }),
+  snippetCompletion(`const \${1:ref} = useRef<\${2:HTMLDivElement}>(null);`, {
+    label: 'useref',
+    detail: 'React useRef Hook',
+    type: 'keyword',
+  }),
+  snippetCompletion(`import \${2:moduleName} from '\${1:module}';`, {
+    label: 'imp',
+    detail: 'ES6 import default',
+    type: 'keyword',
+  }),
+  snippetCompletion(`import { \${2:member} } from '\${1:module}';`, {
+    label: 'imd',
+    detail: 'ES6 import destructured',
+    type: 'keyword',
+  }),
   snippetCompletion(`console.log('\${1:label}:', \${2:value});`, {
     label: 'clg',
     detail: 'console.log()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`console.warn('\${1:warn}:', \${2:value});`, {
+    label: 'clw',
+    detail: 'console.warn()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`console.error('\${1:error}:', \${2:err});`, {
+    label: 'cle',
+    detail: 'console.error()',
+    type: 'keyword',
+  }),
+  snippetCompletion(`const \${1:fn} = async (\${2:params}) => {\n  \${3}\n};`, {
+    label: 'afn',
+    detail: 'Async arrow function',
+    type: 'keyword',
+  }),
+  snippetCompletion(`try {\n  \${1}\n} catch (err) {\n  console.error(err);\n}`, {
+    label: 'trycatch',
+    detail: 'try / catch block',
+    type: 'keyword',
+  }),
+  snippetCompletion(`new Promise((resolve, reject) => {\n  \${1}\n})`, {
+    label: 'prom',
+    detail: 'New Promise',
+    type: 'keyword',
+  }),
+  snippetCompletion(`for (const \${1:item} of \${2:items}) {\n  \${3}\n}`, {
+    label: 'fof',
+    detail: 'for...of loop',
+    type: 'keyword',
+  }),
+  snippetCompletion(`setTimeout(() => {\n  \${1}\n}, \${2:300});`, {
+    label: 'sto',
+    detail: 'setTimeout()',
     type: 'keyword',
   }),
 ];
@@ -375,6 +840,21 @@ const PYTHON_SNIPPETS: Completion[] = [
     detail: 'Python function',
     type: 'keyword',
   }),
+  snippetCompletion(`async def \${1:func_name}(\${2:args}) -> \${3:None}:\n    \${4:pass}`, {
+    label: 'adef',
+    detail: 'Python async function',
+    type: 'keyword',
+  }),
+  snippetCompletion(`class \${1:ClassName}:\n    def __init__(self, \${2:args}):\n        \${3:pass}`, {
+    label: 'cls',
+    detail: 'Python class',
+    type: 'keyword',
+  }),
+  snippetCompletion(`try:\n    \${1:pass}\nexcept Exception as e:\n    \${2:raise}`, {
+    label: 'try',
+    detail: 'Python try/except',
+    type: 'keyword',
+  }),
   snippetCompletion(`if __name__ == "__main__":\n    \${1:main()}`, {
     label: 'ifmain',
     detail: 'Python main entrypoint',
@@ -382,7 +862,12 @@ const PYTHON_SNIPPETS: Completion[] = [
   }),
 ];
 
-// 7. Path & @/ Alias Intellisense + Snippets unified autocompletion
+// =========================================================================
+// 10. Path Intellisense + npm Intellisense + Snippets Autocompletion
+// =========================================================================
+
+const npmCacheByRoot = new Map<string, NpmDepItem[]>();
+
 function buildCompletions(
   settings: EditorFeatureSettings,
   language: string,
@@ -418,13 +903,55 @@ function buildCompletions(
     });
   }
 
+  if (settings.npmIntellisense && absPath && ['vue', 'typescript', 'tsx', 'javascript', 'jsx'].includes(language)) {
+    sources.push(async (ctx) => {
+      const match = ctx.matchBefore(/(?:from\s+|import\s+|require\s*\(\s*)['"]([a-zA-Z0-9@_/-]*)/);
+      if (!match) return null;
+      const quoteIdx = Math.max(match.text.lastIndexOf("'"), match.text.lastIndexOf('"'));
+      if (quoteIdx === -1) return null;
+      const typed = match.text.slice(quoteIdx + 1);
+      if (typed.startsWith('.') || typed.startsWith('@/') || typed.startsWith('~/')) return null;
+
+      const cacheKey = repoRoot || absPath.slice(0, absPath.lastIndexOf('/'));
+      let deps = npmCacheByRoot.get(cacheKey);
+      if (!deps) {
+        try {
+          const res = await bridge.callTool<{ items: NpmDepItem[] }>('agy_fs_npm_deps', {
+            currentFile: absPath,
+            repoRoot,
+          });
+          deps = res.items || [];
+          npmCacheByRoot.set(cacheKey, deps);
+        } catch {
+          return null;
+        }
+      }
+      if (!deps.length) return null;
+      const filtered = typed
+        ? deps.filter((d) => d.name.toLowerCase().includes(typed.toLowerCase()))
+        : deps;
+      if (!filtered.length) return null;
+
+      return {
+        from: match.from + quoteIdx + 1,
+        options: filtered.slice(0, 40).map((d) => ({
+          label: d.name,
+          type: 'package',
+          detail: `${d.kind} ${d.version}`,
+        })),
+      };
+    });
+  }
+
   if (settings.codeSnippets) {
     const snippets =
       language === 'python'
         ? PYTHON_SNIPPETS
-        : ['vue', 'typescript', 'tsx', 'javascript', 'jsx'].includes(language)
-          ? JS_REACT_VUE_SNIPPETS
-          : [];
+        : language === 'vue'
+          ? [...VUE3_SNIPPETS, ...REACT_JS_SNIPPETS]
+          : ['typescript', 'tsx', 'javascript', 'jsx'].includes(language)
+            ? [...REACT_JS_SNIPPETS, ...VUE3_SNIPPETS]
+            : [];
     if (snippets.length > 0) {
       sources.push((ctx) => {
         const word = ctx.matchBefore(/\w+/);
@@ -447,12 +974,15 @@ export function buildCursorExtras(params: {
   const { settings, language, absPath, repoRoot } = params;
   const exts: Extension[] = [];
 
-  if (settings.indentRainbow) {
-    exts.push(buildIndentRainbow(settings.tabSize));
+  if (settings.indentRainbow || settings.indentGuides) {
+    exts.push(buildIndentRainbowAndGuides(settings.tabSize, settings.indentRainbow, settings.indentGuides));
   }
   const isMarkup = ['vue', 'html', 'jsx', 'tsx'].includes(language);
   if (settings.highlightMatchingTag && isMarkup) {
     exts.push(buildMatchingTagHighlight());
+  }
+  if (settings.autoCloseTag && isMarkup) {
+    exts.push(buildAutoCloseTag());
   }
   if (settings.autoRenameTag && isMarkup) {
     exts.push(buildAutoRenameTag());

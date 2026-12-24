@@ -135,4 +135,27 @@ describe('FsEngine, shadow drafts & VS Code-grade search', () => {
     expect(updated).toContain('"welcome"');
     expect(updated).toContain('"WelcomeWorld"');
   });
+
+  it('supports npm-intellisense deps lookup, built-in JSON formatting, and ErrorLens linting', async () => {
+    const pkgPath = path.join(projectDir, 'package.json');
+    fs.writeFileSync(
+      pkgPath,
+      JSON.stringify({ dependencies: { vue: '^3.5.0', axios: '^1.7.0' }, devDependencies: { vitest: '^3.0.0' } }),
+    );
+    const deps = fsEngine.getNpmDependencies(path.join(projectDir, 'src', 'index.ts'), projectDir);
+    expect(deps.map((d) => d.name)).toEqual(['axios', 'vitest', 'vue']);
+
+    const fmt = await fsEngine.formatFileContent(pkgPath, '{"a":1,"b":2}');
+    expect(fmt.ok).toBe(true);
+    expect(fmt.formatted).toContain('\n  "a": 1,');
+
+    const badJsonDiags = await fsEngine.lintFileContent(pkgPath, '{"a": 1, }');
+    expect(badJsonDiags.some((d) => d.severity === 'error' && d.source === 'json')).toBe(true);
+
+    const conflictDiags = await fsEngine.lintFileContent(
+      path.join(projectDir, 'src', 'index.ts'),
+      'const a = 1;\n<<<<<<< HEAD\nconst b = 2;\n=======\nconst b = 3;\n>>>>>>> branch\n',
+    );
+    expect(conflictDiags.some((d) => d.source === 'git' && d.line === 2)).toBe(true);
+  });
 });

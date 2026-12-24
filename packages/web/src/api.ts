@@ -32,12 +32,28 @@ class AgyBridge {
   private themeListeners = new Set<ThemeChangeHandler>();
   private stageListeners = new Set<StageHandler>();
   private pendingInitialPayload: OpenToolResult | null = null;
+  private bootStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   public capabilities: HostCapabilitiesSummary = {
     canCallServer: false,
     canUpdateContext: false,
     canSendMessage: false,
     theme: 'dark',
   };
+
+  getBootElapsedMs(): number {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return Math.round(now - this.bootStartedAt);
+  }
+
+  getDetectedHostWorkspace(): string | undefined {
+    const ctx = this.app?.getHostContext() as Record<string, unknown> | undefined;
+    if (!ctx) return undefined;
+    for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri']) {
+      const v = ctx[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  }
 
   private emitStage(stage: string) {
     for (const fn of this.stageListeners) fn(stage);
@@ -53,7 +69,7 @@ class AgyBridge {
     this.emitStage('正在连接 Antigravity 宿主...');
     // Disable autoResize & webMcpBridge to avoid layout thrashing and extra startup probing
     const app = new App(
-      { name: 'AGY Studio', version: '1.1.0' },
+      { name: 'AGY Studio', version: '1.2.0' },
       {},
       { autoResize: false, webMcpBridge: false },
     );

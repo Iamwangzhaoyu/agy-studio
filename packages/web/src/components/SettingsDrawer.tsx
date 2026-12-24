@@ -22,12 +22,18 @@ interface Props {
 
 const FEATURE_TOGGLES: Array<{ key: keyof EditorFeatureSettings; label: I18nKey }> = [
   { key: 'indentRainbow', label: 'featIndentRainbow' },
+  { key: 'indentGuides', label: 'featIndentGuides' },
   { key: 'highlightMatchingTag', label: 'featHighlightTag' },
+  { key: 'autoCloseTag', label: 'featAutoCloseTag' },
   { key: 'autoRenameTag', label: 'featAutoRenameTag' },
   { key: 'templateStringConverter', label: 'featTemplateStr' },
   { key: 'turboConsoleLog', label: 'featTurboLog' },
   { key: 'pathIntellisense', label: 'featPathIntellisense' },
+  { key: 'npmIntellisense', label: 'featNpmIntellisense' },
   { key: 'codeSnippets', label: 'featSnippets' },
+  { key: 'gitBlameInline', label: 'featGitBlameInline' },
+  { key: 'errorLens', label: 'featErrorLens' },
+  { key: 'formatOnSave', label: 'featFormatOnSave' },
   { key: 'hygieneGuard', label: 'featHygieneGuard' },
   { key: 'wordWrap', label: 'featWordWrap' },
   { key: 'autoRevealFile', label: 'featAutoReveal' },

@@ -975,11 +975,184 @@ button:disabled {
   background-color: var(--diff-del-bg) !important;
 }
 
-/* Indent Rainbow */
+/* Indent Rainbow & Indenticator Guides */
 .cm-indent-r0 { background: rgba(255, 255, 64, 0.055); }
 .cm-indent-r1 { background: rgba(127, 255, 127, 0.055); }
 .cm-indent-r2 { background: rgba(255, 127, 255, 0.055); }
 .cm-indent-r3 { background: rgba(79, 236, 236, 0.055); }
+
+.cm-indent-guide {
+  box-shadow: inset 1px 0 0 rgba(148, 163, 184, 0.16);
+}
+
+.cm-indent-guide-active {
+  box-shadow: inset 1.5px 0 0 rgba(56, 189, 248, 0.65);
+}
+
+/* GitLens Current-Line Inline Blame */
+.cm-git-blame-inline {
+  color: var(--text-muted);
+  opacity: 0.68;
+  font-style: italic;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  padding-left: 16px;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* ErrorLens Inline Diagnostics */
+.cm-errorlens-line-error {
+  background: rgba(248, 81, 73, 0.11) !important;
+}
+
+.cm-errorlens-line-warning {
+  background: rgba(227, 179, 65, 0.1) !important;
+}
+
+.cm-errorlens-widget {
+  display: inline-block;
+  margin-left: 16px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-style: italic;
+  pointer-events: none;
+  user-select: none;
+}
+
+.cm-errorlens-widget.error {
+  color: #ff7b72;
+  background: rgba(248, 81, 73, 0.14);
+}
+
+.cm-errorlens-widget.warning {
+  color: #e3b341;
+  background: rgba(227, 179, 65, 0.14);
+}
+
+[data-theme='light'] .cm-errorlens-widget.error {
+  color: #cf222e;
+}
+
+[data-theme='light'] .cm-errorlens-widget.warning {
+  color: #9a6700;
+}
+
+/* ===== CodeMirror In-File Search Panel (Cmd+F / Cmd+H): Large, Readable & Localized ===== */
+.cm-panels {
+  background: var(--bg-secondary) !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-primary) !important;
+  z-index: 20;
+}
+
+.cm-panels-top {
+  border-bottom: 1px solid var(--border-primary) !important;
+}
+
+.cm-panels-bottom {
+  border-top: 1px solid var(--border-primary) !important;
+}
+
+.cm-search {
+  padding: 8px 34px 8px 10px !important;
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 6px 8px !important;
+  font-family: var(--font-sans) !important;
+  font-size: 12.5px !important;
+  line-height: 1.4 !important;
+  position: relative !important;
+}
+
+.cm-search br {
+  flex-basis: 100%;
+  height: 0;
+  content: '';
+}
+
+.cm-search input.cm-textfield {
+  height: 28px !important;
+  min-width: 175px !important;
+  padding: 3px 9px !important;
+  font-size: 12.5px !important;
+  background: var(--bg-primary) !important;
+  color: var(--text-primary) !important;
+  border: 1px solid var(--border-primary) !important;
+  border-radius: 6px !important;
+  outline: none !important;
+}
+
+.cm-search input.cm-textfield:focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px var(--accent-soft) !important;
+}
+
+.cm-search button.cm-button {
+  height: 26px !important;
+  padding: 0 10px !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  background: var(--bg-tertiary) !important;
+  background-image: none !important;
+  color: var(--text-primary) !important;
+  border: 1px solid var(--border-primary) !important;
+  border-radius: 6px !important;
+  cursor: pointer !important;
+}
+
+.cm-search button.cm-button:hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--accent) !important;
+  color: var(--accent) !important;
+}
+
+.cm-search label {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  font-size: 12px !important;
+  color: var(--text-secondary) !important;
+  cursor: pointer !important;
+  padding: 2px 6px !important;
+  border-radius: 5px !important;
+  user-select: none !important;
+}
+
+.cm-search label:hover {
+  background: var(--bg-hover) !important;
+  color: var(--text-primary) !important;
+}
+
+.cm-search input[type='checkbox'] {
+  width: 14px !important;
+  height: 14px !important;
+  accent-color: var(--accent) !important;
+  margin: 0 !important;
+}
+
+.cm-search button[name='close'] {
+  position: absolute !important;
+  top: 7px !important;
+  right: 8px !important;
+  width: 24px !important;
+  height: 24px !important;
+  font-size: 16px !important;
+  line-height: 1 !important;
+  color: var(--text-secondary) !important;
+  border-radius: 6px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.cm-search button[name='close']:hover {
+  background: var(--bg-hover) !important;
+  color: var(--text-primary) !important;
+}
 
 /* Hunk & Conflict Action Bars */
 .hunk-bar,

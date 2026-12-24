@@ -166,7 +166,53 @@ export async function execSafeBinary(
   args: string[],
   cwd: string,
   timeoutMs = 15000,
+  input?: string,
 ): Promise<ExecGitResult> {
+  if (input !== undefined) {
+    const { spawn } = await import('node:child_process');
+    return new Promise<ExecGitResult>((resolve) => {
+      const child = spawn(cmd, args, {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      let totalSize = 0;
+      let killed = false;
+      const maxBuffer = 10 * 1024 * 1024;
+
+      const timer = setTimeout(() => {
+        killed = true;
+        child.kill('SIGTERM');
+      }, timeoutMs);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        totalSize += chunk.length;
+        if (totalSize <= maxBuffer) outChunks.push(chunk);
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (errChunks.reduce((acc, c) => acc + c.length, 0) <= maxBuffer) {
+          errChunks.push(chunk);
+        }
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ code: 1, stdout: '', stderr: err.message });
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({
+          code: killed ? 124 : (code ?? 1),
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: killed ? 'Command timed out' : Buffer.concat(errChunks).toString('utf8'),
+        });
+      });
+
+      child.stdin.write(input, 'utf8');
+      child.stdin.end();
+    });
+  }
+
   try {
     const { stdout, stderr } = await execFileAsync(cmd, args, {
       cwd,

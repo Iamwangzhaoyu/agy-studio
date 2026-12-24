@@ -1,9 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import type { ActivityTab, GitFileStatusCode, OpenToolResult } from '@shared/types';
+import type { ActivityTab, FileTreeNode, GitFileStatusCode, OpenToolResult, ProjectSnapshot } from '@shared/types';
 import { computeProjectRev, invalidateDiscoveryCache, pickFolderNative } from './discovery';
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
@@ -72,9 +73,58 @@ function resolveDefaultHtmlPath(): string {
   return candidates[0];
 }
 
-async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 800): Promise<string | undefined> {
-  // CRITICAL: Only invoke listRoots() if the client actually advertised `roots` capability.
-  // Calling listRoots() on hosts without `roots` hangs until MCP request timeout (causing long blank screens).
+function sanitizeWorkspaceCandidate(raw?: string): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  let candidate = raw.trim();
+  if (!candidate) return undefined;
+  if (candidate.startsWith('file://')) {
+    try {
+      candidate = fileURLToPath(candidate);
+    } catch {
+      return undefined;
+    }
+  }
+  const resolved = path.resolve(candidate);
+  const home = os.homedir();
+  // Exclude generic/system folders that are never a user project
+  if (
+    resolved === '/' ||
+    resolved === home ||
+    resolved.startsWith(path.join(home, '.gemini')) ||
+    resolved.includes('/brain/')
+  ) {
+    return undefined;
+  }
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return resolved;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function extractWorkspaceFromMeta(extra?: unknown): string | undefined {
+  const meta = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta;
+  if (!meta || typeof meta !== 'object') return undefined;
+  for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri']) {
+    const val = meta[key];
+    if (typeof val === 'string') {
+      const ok = sanitizeWorkspaceCandidate(val);
+      if (ok) return ok;
+    }
+  }
+  const uris = meta.workspaceUris;
+  if (Array.isArray(uris) && typeof uris[0] === 'string') {
+    const ok = sanitizeWorkspaceCandidate(uris[0]);
+    if (ok) return ok;
+  }
+  return undefined;
+}
+
+async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 400): Promise<string | undefined> {
+  // Only invoke listRoots() if the client advertised `roots` capability to avoid hanging hosts.
   const caps = mcp.server.getClientCapabilities();
   if (!caps?.roots) return undefined;
 
@@ -84,11 +134,17 @@ async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 800): Promise<
       new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
     ]);
     const firstRoot = rootsResult?.roots?.[0]?.uri;
-    if (firstRoot && firstRoot.startsWith('file://')) {
-      return fileURLToPath(firstRoot);
-    }
+    return sanitizeWorkspaceCandidate(firstRoot);
   } catch {
-    // Gracefully fall back to persisted state
+    return undefined;
+  }
+}
+
+function detectEnvWorkspace(): string | undefined {
+  const envKeys = ['ANTIGRAVITY_WORKSPACE_PATH', 'ANTIGRAVITY_WORKSPACE_URI', 'WORKSPACE_FOLDER'];
+  for (const k of envKeys) {
+    const ok = sanitizeWorkspaceCandidate(process.env[k]);
+    if (ok) return ok;
   }
   return undefined;
 }
@@ -101,6 +157,59 @@ export function registerAgyStudioCapabilities(
   const { state, git, fs: fsEngine } = services;
 
   let htmlCache: { path: string; mtimeMs: number; html: string } | null = null;
+  const warmCache = new Map<
+    string,
+    { ts: number; snapshot: ProjectSnapshot; rootDirs: Record<string, FileTreeNode[]> }
+  >();
+
+  const buildRootDirsForSnapshot = (snap: ProjectSnapshot): Record<string, FileTreeNode[]> => {
+    const statusMap = new Map<string, GitFileStatusCode>();
+    for (const r of snap.repos) {
+      for (const f of r.conflicts) statusMap.set(f.absPath, 'U');
+      for (const f of r.staged) statusMap.set(f.absPath, f.indexStatus === ' ' ? 'M' : f.indexStatus);
+      for (const f of r.changes) {
+        statusMap.set(f.absPath, f.untracked ? '?' : (f.worktreeStatus === ' ' ? 'M' : f.worktreeStatus));
+      }
+    }
+    const rootDirs: Record<string, FileTreeNode[]> = {};
+    for (const r of snap.repos) {
+      try {
+        rootDirs[r.repo.path] = fsEngine.listDirectory(r.repo.path, statusMap, r.repo.path, r.repo.color, false);
+      } catch {
+        // ignore
+      }
+    }
+    for (const dir of snap.nonGitRoots) {
+      try {
+        rootDirs[dir] = fsEngine.listDirectory(dir, statusMap, undefined, '#94a3b8', false);
+      } catch {
+        // ignore
+      }
+    }
+    return rootDirs;
+  };
+
+  const warmActiveProjectAsync = (projectId: string | null) => {
+    if (!projectId) return;
+    const project = state.getProject(projectId);
+    if (!project) return;
+    void git
+      .getProjectSnapshot(project)
+      .then((snapshot) => {
+        warmCache.set(projectId, {
+          ts: Date.now(),
+          snapshot,
+          rootDirs: buildRootDirsForSnapshot(snapshot),
+        });
+      })
+      .catch(() => {});
+  };
+
+  // Pre-warm active project snapshot in background after startup (0ms blocking) so first UI open renders instantly
+  const initTimer = setTimeout(() => {
+    warmActiveProjectAsync(state.getState().activeProjectId);
+  }, 250);
+  if (typeof initTimer.unref === 'function') initTimer.unref();
 
   // 1. UI Resource (mtime-cached in memory + supports live reload via AGY_STUDIO_HTML_PATH)
   mcp.registerResource(
@@ -164,29 +273,41 @@ export function registerAgyStudioCapabilities(
       },
       _meta: OPEN_TOOL_META,
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        let resolvedWorkspace = args.workspacePath?.trim();
+        let resolvedWorkspace = sanitizeWorkspaceCandidate(args.workspacePath);
 
         if (!resolvedWorkspace) {
-          resolvedWorkspace = await tryListClientRootsFast(mcp, 800);
+          resolvedWorkspace = extractWorkspaceFromMeta(extra);
+        }
+        if (!resolvedWorkspace) {
+          resolvedWorkspace = await tryListClientRootsFast(mcp, 400);
+        }
+        if (!resolvedWorkspace) {
+          resolvedWorkspace = detectEnvWorkspace();
         }
 
-        if (resolvedWorkspace && fs.existsSync(resolvedWorkspace)) {
+        if (resolvedWorkspace) {
           state.addOrActivateProject(resolvedWorkspace);
         }
 
         const currentState = state.getState();
         const active = currentState.projects.find((p) => p.id === currentState.activeProjectId);
 
-        // Return state immediately (0ms, zero blocking git calls) so the host paints the UI instantly;
-        // the webview hydrates Git repo status asynchronously right after mount.
+        // If we already have a fresh pre-warmed snapshot (<=20s), attach it directly for instant 1-frame render!
+        const warm = active ? warmCache.get(active.id) : undefined;
+        const freshWarm = warm && Date.now() - warm.ts < 20_000 ? warm : undefined;
+        if (active && !freshWarm) {
+          warmActiveProjectAsync(active.id);
+        }
+
         const payload: OpenToolResult = {
           workspacePath: resolvedWorkspace,
           tab: args.tab as ActivityTab | undefined,
           file: args.file,
           state: currentState,
-          initialSnapshot: null,
+          initialSnapshot: freshWarm?.snapshot ?? null,
+          initialRootDirs: freshWarm?.rootDirs,
         };
 
         const summaryText = active
@@ -212,11 +333,21 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_get_state',
     {
-      description: 'Return persisted projects, active tab, and settings',
+      description: 'Return persisted projects, active tab, settings, and pre-warmed active project snapshot if available',
       inputSchema: {},
       _meta: APP_ONLY_META,
     },
-    async () => okResult({ state: state.getState(), drafts: state.listDrafts() }),
+    async () => {
+      const st = state.getState();
+      const warm = st.activeProjectId ? warmCache.get(st.activeProjectId) : undefined;
+      const freshWarm = warm && Date.now() - warm.ts < 20_000 ? warm : undefined;
+      return okResult({
+        state: st,
+        drafts: state.listDrafts(),
+        initialSnapshot: freshWarm?.snapshot ?? null,
+        initialRootDirs: freshWarm?.rootDirs,
+      });
+    },
   );
 
   mcp.registerTool(
@@ -391,6 +522,11 @@ export function registerAgyStudioCapabilities(
         if (!project) throw new Error(`Project not found: ${args.projectId}`);
         if (args.forceRefresh) invalidateDiscoveryCache(args.projectId);
         const snapshot = await git.getProjectSnapshot(project);
+        warmCache.set(project.id, {
+          ts: Date.now(),
+          snapshot,
+          rootDirs: buildRootDirsForSnapshot(snapshot),
+        });
         return okResult({ snapshot });
       } catch (err) {
         return errResult(err);
@@ -1089,6 +1225,88 @@ export function registerAgyStudioCapabilities(
         const real = assertWithinAllowedRoots(args.absPath, state.getAllAllowedRoots());
         state.clearDraft(real);
         return okResult({ ok: true });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- Cursor Built-in Plugin Companion Tools (GitLens Blame, Npm Intellisense, Prettier, ESLint/ErrorLens) ---
+
+  mcp.registerTool(
+    'agy_git_blame',
+    {
+      description: 'Return lightweight GitLens-style per-line blame info for an opened file',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        relPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const lines = await git.getFileBlame(args.repoPath, args.relPath);
+        return okResult({ lines });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_npm_deps',
+    {
+      description: 'Return installed npm dependency names from nearest package.json for npm-intellisense',
+      inputSchema: {
+        currentFile: z.string().min(1),
+        repoRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const items = fsEngine.getNpmDependencies(args.currentFile, args.repoRoot);
+        return okResult({ items });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_format',
+    {
+      description: 'Format file content using project-local Prettier or built-in JSON formatter',
+      inputSchema: {
+        absPath: z.string().min(1),
+        content: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await fsEngine.formatFileContent(args.absPath, args.content);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_lint',
+    {
+      description: 'Run lightweight diagnostics (JSON, conflict markers, project-local ESLint) for ErrorLens',
+      inputSchema: {
+        absPath: z.string().min(1),
+        content: z.string(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const diagnostics = await fsEngine.lintFileContent(args.absPath, args.content);
+        return okResult({ diagnostics });
       } catch (err) {
         return errResult(err);
       }

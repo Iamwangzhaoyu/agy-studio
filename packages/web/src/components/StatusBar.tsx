@@ -42,11 +42,14 @@ export function StatusBar({
 
       <div class="status-group">
         {language && <span style={{ textTransform: 'uppercase' }}>{language}</span>}
-        <span>
+        <span data-tip="当前光标行号与列号">
           Ln {cursorLine}, Col {cursorCol}
         </span>
-        <span>UTF-8</span>
-        <span style={{ color: connected ? 'var(--success)' : 'var(--warning)' }}>
+        <span data-tip="快捷键：⌘W/⌥W 关闭标签 · ⌘F 文内搜索 · ⇧⌥F 格式化">UTF-8</span>
+        <span
+          style={{ color: connected ? 'var(--success)' : 'var(--warning)' }}
+          data-tip={connected ? '已通过原生 MCP App 协议连接本地引擎（零端口、低占用）' : '独立预览模式'}
+        >
           ● {connected ? 'MCP' : 'Preview'}
         </span>
       </div>

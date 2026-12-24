@@ -1,6 +1,7 @@
 import type { JSX } from 'preact';
 import type { Locale, ProjectTabConfig } from '@shared/types';
 import { t } from '../i18n';
+import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, XIcon } from './Icons';
 
 export interface ProjectBadgeInfo {
@@ -64,8 +65,14 @@ export function ProjectTabs({
               class={`project-tab ${active ? 'active' : ''}`}
               draggable
               onDragStart={(e) => {
+                setInternalDragActive(true);
                 e.dataTransfer?.setData('text/plain', p.roots.join('\n'));
+                e.dataTransfer?.setData(
+                  AGY_DRAG_MIME,
+                  JSON.stringify({ source: 'project', projectId: p.id, roots: p.roots }),
+                );
               }}
+              onDragEnd={() => setInternalDragActive(false)}
               onClick={() => onSelectProject(p.id)}
               data-tip={`项目: ${p.name}\n路径: ${p.roots.join('\n')}`}
             >

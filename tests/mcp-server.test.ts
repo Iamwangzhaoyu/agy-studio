@@ -87,13 +87,34 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
     expect(elapsed).toBeLessThan(500);
 
     const wsDir = path.join(tmpDir, 'my-proj');
+    const wsDir2 = path.join(tmpDir, 'second-proj');
     fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(wsDir2, { recursive: true });
     const withPath = await client.callTool({
       name: 'open_agy_studio',
       arguments: { workspacePath: wsDir, tab: 'files' },
     });
     expect(withPath.isError).toBeFalsy();
-    const structured = withPath.structuredContent as { state?: { projects: Array<{ name: string }> } };
-    expect(structured?.state?.projects.some((p) => p.name === 'my-proj')).toBe(true);
+    const structured = withPath.structuredContent as { state?: { activeProjectId: string; projects: Array<{ id: string; name: string }> } };
+    const firstProj = structured?.state?.projects.find((p) => p.name === 'my-proj');
+    expect(firstProj).toBeTruthy();
+
+    // Auto-add second project and switch to it
+    const withPath2 = await client.callTool({
+      name: 'open_agy_studio',
+      arguments: { workspacePath: wsDir2 },
+    });
+    const structured2 = withPath2.structuredContent as { state?: { activeProjectId: string; projects: Array<{ id: string; name: string }> } };
+    const secondProj = structured2?.state?.projects.find((p) => p.name === 'second-proj');
+    expect(structured2?.state?.activeProjectId).toBe(secondProj?.id);
+
+    // Calling again with first project switches active tab back without duplicating
+    const backToFirst = await client.callTool({
+      name: 'open_agy_studio',
+      arguments: { workspacePath: wsDir },
+    });
+    const structured3 = backToFirst.structuredContent as { state?: { activeProjectId: string; projects: Array<{ id: string; name: string }> } };
+    expect(structured3?.state?.activeProjectId).toBe(firstProj?.id);
+    expect(structured3?.state?.projects.length).toBe(2);
   });
 });

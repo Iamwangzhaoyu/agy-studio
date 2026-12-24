@@ -31,12 +31,18 @@ export interface EditorFeatureSettings {
   tabSize: number;
   wordWrap: boolean;
   indentRainbow: boolean;
+  indentGuides: boolean;
   highlightMatchingTag: boolean;
+  autoCloseTag: boolean;
   autoRenameTag: boolean;
   templateStringConverter: boolean;
   turboConsoleLog: boolean;
   pathIntellisense: boolean;
+  npmIntellisense: boolean;
   codeSnippets: boolean;
+  gitBlameInline: boolean;
+  errorLens: boolean;
+  formatOnSave: boolean;
   hygieneGuard: boolean;
   diffIgnoreWhitespace: boolean;
   diffCollapseUnchanged: boolean;
@@ -53,12 +59,18 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   tabSize: 2,
   wordWrap: false,
   indentRainbow: true,
+  indentGuides: true,
   highlightMatchingTag: true,
+  autoCloseTag: true,
   autoRenameTag: true,
   templateStringConverter: true,
   turboConsoleLog: true,
   pathIntellisense: true,
+  npmIntellisense: true,
   codeSnippets: true,
+  gitBlameInline: true,
+  errorLens: true,
+  formatOnSave: false,
   hygieneGuard: true,
   diffIgnoreWhitespace: false,
   diffCollapseUnchanged: true,
@@ -281,10 +293,41 @@ export interface PathCompletionItem {
   detail?: string;
 }
 
+export interface NpmDepItem {
+  name: string;
+  version: string;
+  kind: 'dep' | 'dev' | 'peer';
+}
+
+export interface GitBlameLineInfo {
+  line: number;
+  commit: string;
+  author: string;
+  authorTime: number;
+  summary: string;
+}
+
+export interface EditorDiagnostic {
+  line: number;
+  col: number;
+  severity: 'error' | 'warning';
+  message: string;
+  source: string;
+}
+
+export interface FormatFileResult {
+  ok: boolean;
+  formatted?: string;
+  formatter?: string;
+  changed?: boolean;
+  error?: string;
+}
+
 export interface OpenToolResult {
   workspacePath?: string;
   tab?: ActivityTab;
   file?: string;
   state: PersistedState;
   initialSnapshot?: ProjectSnapshot | null;
+  initialRootDirs?: Record<string, FileTreeNode[]>;
 }

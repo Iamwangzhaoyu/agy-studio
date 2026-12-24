@@ -1,7 +1,7 @@
 import type { JSX } from 'preact';
 import type { Locale, SplitDirection } from '@shared/types';
 import { t } from '../i18n';
-import { AGY_DRAG_MIME } from './FileTree';
+import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { FileIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
 
 export interface OpenEditorTab {
@@ -61,17 +61,21 @@ export function EditorTabs({
               class={`editor-tab ${active ? 'active' : ''}`}
               draggable
               onDragStart={(e) => {
-                e.dataTransfer?.setData('text/plain', tab.absPath);
-                e.dataTransfer?.setData(
-                  AGY_DRAG_MIME,
-                  JSON.stringify({
-                    source: 'tab',
-                    fromPane: pane,
-                    tab,
-                  }),
-                );
+                setInternalDragActive(true);
+                if (e.dataTransfer) {
+                  e.dataTransfer.effectAllowed = 'copyMove';
+                  e.dataTransfer.setData(
+                    AGY_DRAG_MIME,
+                    JSON.stringify({
+                      source: 'tab',
+                      fromPane: pane,
+                      tab,
+                    }),
+                  );
+                }
               }}
-              data-tip={`${tab.absPath}${tab.kind === 'diff' ? ` (${tab.diffMode} Diff)` : ''}\n提示：可拖拽标签到编辑区边缘自定义横/竖分屏；中键关闭`}
+              onDragEnd={() => setInternalDragActive(false)}
+              data-tip={`${tab.absPath}${tab.kind === 'diff' ? ` (${tab.diffMode} Diff)` : ''}\n提示：可拖拽标签到编辑区边缘自定义横/竖分屏；⌘W / 中键关闭`}
               onClick={() => onSelect(tab.key)}
               onMouseDown={(e) => {
                 if (e.button === 1) {
@@ -92,7 +96,7 @@ export function EditorTabs({
               {tab.dirty && <span class="project-tab-dot" data-tip={t(locale, 'unsaved')} />}
               <button
                 class="tab-icon-btn"
-                data-tip={`${t(locale, 'close')}标签 (⌥W / 中键)`}
+                data-tip={`${t(locale, 'close')}标签 (⌘W / ⌥W / 中键)`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onClose(tab.key);

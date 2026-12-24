@@ -4,6 +4,7 @@ import {
   DEFAULT_SETTINGS,
   type ActivityTab,
   type EditorFeatureSettings,
+  type FileTreeNode,
   type GitChangedFile,
   type PersistedState,
   type ProjectSnapshot,
@@ -15,7 +16,7 @@ import { CodeEditor } from './components/CodeEditor';
 import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
 import { DiffEditor } from './components/DiffEditor';
 import { EditorTabs, type OpenEditorTab } from './components/EditorTabs';
-import { AGY_DRAG_MIME, FileTree } from './components/FileTree';
+import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
 import { FilesNavIcon, FolderIcon, GitBranchIcon, SearchNavIcon, XIcon } from './components/Icons';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
@@ -39,6 +40,7 @@ interface ProjectRuntimeCache {
   focusedPane: PaneId;
   activity: ActivityTab;
   snapshot: ProjectSnapshot | null;
+  initialRootDirs?: Record<string, FileTreeNode[]>;
   folderScopePreset?: { includePath: string; nonce: number } | null;
 }
 
@@ -158,6 +160,7 @@ export function App(): JSX.Element {
             ...cur,
             activity: payload.tab ?? cur.activity,
             snapshot: payload.initialSnapshot ?? cur.snapshot,
+            initialRootDirs: payload.initialRootDirs ?? cur.initialRootDirs,
           }));
           if (!payload.initialSnapshot) {
             void refreshProjectSnapshot(activeId);
@@ -188,11 +191,38 @@ export function App(): JSX.Element {
         setConnected(bridge.capabilities.canCallServer);
         if (bridge.capabilities.canCallServer && !hydratedFromToolRef.current && !bridge.hasInitialPayload()) {
           try {
-            const res = await bridge.callTool<{ state: PersistedState }>('agy_get_state');
+            const hostWorkspace = bridge.getDetectedHostWorkspace();
+            if (hostWorkspace) {
+              const added = await bridge.callTool<{ project: ProjectTabConfig; state: PersistedState }>(
+                'agy_add_project',
+                { dirPath: hostWorkspace },
+              );
+              if (added.state && !hydratedFromToolRef.current) {
+                setPersisted(added.state);
+                if (added.state.activeProjectId) {
+                  void refreshProjectSnapshot(added.state.activeProjectId);
+                }
+                return;
+              }
+            }
+            const res = await bridge.callTool<{
+              state: PersistedState;
+              initialSnapshot?: ProjectSnapshot | null;
+              initialRootDirs?: Record<string, FileTreeNode[]>;
+            }>('agy_get_state');
             if (res.state && !hydratedFromToolRef.current) {
               setPersisted(res.state);
               if (res.state.activeProjectId) {
-                void refreshProjectSnapshot(res.state.activeProjectId);
+                if (res.initialSnapshot) {
+                  revRef.current = res.initialSnapshot.rev;
+                  updateProjectRuntime(res.state.activeProjectId, (cur) => ({
+                    ...cur,
+                    snapshot: res.initialSnapshot ?? cur.snapshot,
+                    initialRootDirs: res.initialRootDirs ?? cur.initialRootDirs,
+                  }));
+                } else {
+                  void refreshProjectSnapshot(res.state.activeProjectId);
+                }
               }
             }
           } catch {
@@ -219,63 +249,97 @@ export function App(): JSX.Element {
     }
   }, [activeProject?.id, connected]);
 
-  // Lightweight 2s polling ONLY for active project while visible
+  // Adaptive low-CPU polling ONLY for active project while visible & focused (4s -> 8s backoff)
   useEffect(() => {
     if (!activeProject || !connected) return;
     const projectId = activeProject.id;
+    let cancelled = false;
+    let unchangedStreak = 0;
+    let timer: number | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay = unchangedStreak >= 4 ? 8000 : 4000;
+      timer = window.setTimeout(() => void poll(), delay);
+    };
 
     const poll = async () => {
-      if (document.visibilityState !== 'visible') return;
+      if (cancelled) return;
+      if (document.visibilityState !== 'visible') {
+        scheduleNext();
+        return;
+      }
       try {
         const res = await bridge.callTool<{ rev: string; exists: boolean }>('agy_poll_rev', {
           projectId,
         });
         if (res.exists && res.rev && res.rev !== revRef.current) {
           revRef.current = res.rev;
+          unchangedStreak = 0;
           await refreshProjectSnapshot(projectId);
+        } else {
+          unchangedStreak = Math.min(unchangedStreak + 1, 10);
         }
       } catch {
-        // ignore
+        unchangedStreak = Math.min(unchangedStreak + 1, 10);
+      } finally {
+        scheduleNext();
       }
     };
 
-    const timer = window.setInterval(poll, 2000);
-    const onFocus = () => void poll();
+    const onFocus = () => {
+      unchangedStreak = 0;
+      if (timer) window.clearTimeout(timer);
+      void poll();
+    };
+
+    scheduleNext();
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
-      window.clearInterval(timer);
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
   }, [activeProject?.id, connected]);
 
-  // Global keyboard shortcuts (Cmd+P, Cmd+Shift+F, Cmd+B, Alt+W)
+  // Global keyboard shortcuts in CAPTURE phase (intercepts Cmd+W so it closes current tab instead of closing Antigravity!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === 'p') {
+      const keyLower = e.key.toLowerCase();
+      const isW = keyLower === 'w' || e.code === 'KeyW';
+
+      if ((mod && !e.shiftKey && !e.altKey && isW) || (e.altKey && !mod && isW)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (!activeProject) return;
+        const pane = currentRuntime.focusedPane;
+        const key = pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey;
+        if (key) {
+          closeEditorTab(activeProject.id, pane, key);
+        }
+        return;
+      }
+
+      if (mod && (keyLower === 'p' || e.code === 'KeyP')) {
         e.preventDefault();
         if (activeProject) setQuickOpenVisible(true);
-      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+      } else if (mod && e.shiftKey && (keyLower === 'f' || e.code === 'KeyF')) {
         e.preventDefault();
         if (activeProject) {
           setSidebarCollapsed(false);
           updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }));
         }
-      } else if (mod && e.key.toLowerCase() === 'b') {
+      } else if (mod && (keyLower === 'b' || e.code === 'KeyB')) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
-      } else if (e.altKey && e.key.toLowerCase() === 'w') {
-        e.preventDefault();
-        if (!activeProject) return;
-        const pane = currentRuntime.focusedPane;
-        const key = pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey;
-        if (key) closeEditorTab(activeProject.id, pane, key);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey]);
 
   const openEditorTab = (
@@ -621,10 +685,13 @@ export function App(): JSX.Element {
     }));
   };
 
-  // Drag-and-drop custom horizontal/vertical split handler on editor stage
-  const handleEditorDragOver = (e: DragEvent) => {
-    if (!e.dataTransfer?.types.includes(AGY_DRAG_MIME)) return;
+  // Drag-and-drop custom horizontal/vertical split handler on editor stage (CAPTURE phase to block CodeMirror text insertion!)
+  const handleEditorDragOverCapture = (e: DragEvent) => {
+    const isInternal = isInternalDragActive() || Boolean(e.dataTransfer?.types.includes(AGY_DRAG_MIME));
+    if (!isInternal) return;
     e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     const container = splitContainerRef.current;
     if (!container) return;
     const rect = container.getBoundingClientRect();
@@ -639,8 +706,12 @@ export function App(): JSX.Element {
     setDropZone(zone);
   };
 
-  const handleEditorDrop = (e: DragEvent) => {
+  const handleEditorDropCapture = (e: DragEvent) => {
+    const isInternal = isInternalDragActive() || Boolean(e.dataTransfer?.types.includes(AGY_DRAG_MIME));
+    if (!isInternal) return;
     e.preventDefault();
+    e.stopPropagation();
+    setInternalDragActive(false);
     const zone = dropZone;
     setDropZone(null);
     if (!activeProject) return;
@@ -650,7 +721,10 @@ export function App(): JSX.Element {
     try {
       const data = JSON.parse(raw) as
         | { source: 'tree'; absPath: string; repoPath?: string; repoColor?: string }
-        | { source: 'tab'; fromPane: PaneId; tab: OpenEditorTab };
+        | { source: 'tab'; fromPane: PaneId; tab: OpenEditorTab }
+        | { source: 'tree-dir' | 'project' };
+
+      if (data.source !== 'tree' && data.source !== 'tab') return;
 
       const tab: OpenEditorTab =
         data.source === 'tab'
@@ -846,6 +920,7 @@ export function App(): JSX.Element {
             onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
             onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
             onSaved={() => void refreshProjectSnapshot(activeProject.id)}
+            onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
             onOpenDiff={
               activeTab.repoPath
                 ? () =>
@@ -890,6 +965,7 @@ export function App(): JSX.Element {
             onOpenSource={() =>
               handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, undefined, pane)
             }
+            onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
             onRequestConfirm={setConfirmRequest}
             onToast={showToast}
           />
@@ -1009,6 +1085,7 @@ export function App(): JSX.Element {
                   <FileTree
                     locale={locale}
                     snapshot={currentRuntime.snapshot}
+                    initialRootDirs={currentRuntime.initialRootDirs}
                     activeFilePath={focusedTab?.absPath ?? null}
                     autoReveal={settings.autoRevealFile}
                     onOpenFile={(abs, rp, color) => handleOpenFile(abs, rp, color)}
@@ -1082,15 +1159,15 @@ export function App(): JSX.Element {
             </>
           )}
 
-          {/* Multi-file Drag-to-Split Editor Stage (Horizontal & Vertical!) */}
+          {/* Multi-file Drag-to-Split Editor Stage (Horizontal & Vertical! Capture phase prevents CodeMirror drop insertion!) */}
           <main
             ref={splitContainerRef}
             class={`editor-split-container ${currentRuntime.splitDirection}`}
-            onDragOver={handleEditorDragOver}
+            onDragOverCapture={handleEditorDragOverCapture}
             onDragLeave={(e) => {
               if (e.currentTarget === e.target) setDropZone(null);
             }}
-            onDrop={handleEditorDrop}
+            onDropCapture={handleEditorDropCapture}
           >
             {renderEditorPane('primary', currentRuntime.tabs, primaryActiveTab)}
             {currentRuntime.splitTabs.length > 0 && (

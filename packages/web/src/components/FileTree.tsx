@@ -24,9 +24,18 @@ import {
 
 export const AGY_DRAG_MIME = 'application/x-agy-studio-item';
 
+let internalDragActive = false;
+export function setInternalDragActive(active: boolean): void {
+  internalDragActive = active;
+}
+export function isInternalDragActive(): boolean {
+  return internalDragActive;
+}
+
 interface Props {
   locale: Locale;
   snapshot: ProjectSnapshot | null;
+  initialRootDirs?: Record<string, FileTreeNode[]>;
   activeFilePath: string | null;
   autoReveal: boolean;
   onOpenFile: (absPath: string, repoPath?: string, repoColor?: string) => void;
@@ -63,6 +72,7 @@ interface ContextMenuState {
 export function FileTree({
   locale,
   snapshot,
+  initialRootDirs,
   activeFilePath,
   autoReveal,
   onOpenFile,
@@ -76,7 +86,9 @@ export function FileTree({
   onToast,
 }: Props): JSX.Element {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [childrenMap, setChildrenMap] = useState<Record<string, FileTreeNode[]>>({});
+  const [childrenMap, setChildrenMap] = useState<Record<string, FileTreeNode[]>>(
+    () => initialRootDirs ?? {},
+  );
   const [showIgnored, setShowIgnored] = useState(false);
   const [creatingIn, setCreatingIn] = useState<{
     dir: string;
@@ -144,13 +156,19 @@ export function FileTree({
     }
   };
 
-  // Reset directory cache cleanly when switching active project
+  // Reset directory cache cleanly when switching active project (hydrate from pre-warmed initialRootDirs if present)
   useEffect(() => {
     setExpanded({});
-    setChildrenMap({});
+    setChildrenMap(initialRootDirs ? { ...initialRootDirs } : {});
     setCreatingIn(null);
     setRenamingPath(null);
   }, [snapshot?.project.id]);
+
+  // Hydrate pre-warmed root dirs if they arrive after mount
+  useEffect(() => {
+    if (!initialRootDirs) return;
+    setChildrenMap((prev) => ({ ...initialRootDirs, ...prev }));
+  }, [initialRootDirs]);
 
   // Close context menu on outside click / Esc
   useEffect(() => {
@@ -180,7 +198,12 @@ export function FileTree({
 
     for (const r of roots) {
       if (nextExpanded[r.path]) {
-        void loadDir(r.path, r.repoPath, r.color, showIgnored);
+        // Skip redundant root RPC on first frame if pre-warmed initialRootDirs already provided nodes
+        if (!showIgnored && initialRootDirs && initialRootDirs[r.path] && !childrenMap[r.path]) {
+          setChildrenMap((prev) => ({ ...prev, [r.path]: initialRootDirs[r.path] }));
+        } else {
+          void loadDir(r.path, r.repoPath, r.color, showIgnored);
+        }
       }
       for (const [dir, isOpen] of Object.entries(nextExpanded)) {
         if (isOpen && dir !== r.path && dir.startsWith(r.path + '/')) {
@@ -375,19 +398,25 @@ export function FileTree({
           style={{ paddingLeft: `${depth * 14 + 6}px` }}
           draggable
           onDragStart={(e) => {
-            e.dataTransfer?.setData('text/plain', node.absPath);
-            if (!node.isDir) {
-              e.dataTransfer?.setData(
+            setInternalDragActive(true);
+            if (e.dataTransfer) {
+              e.dataTransfer.effectAllowed = 'copyMove';
+              e.dataTransfer.setData(
                 AGY_DRAG_MIME,
-                JSON.stringify({
-                  source: 'tree',
-                  absPath: node.absPath,
-                  repoPath,
-                  repoColor,
-                }),
+                JSON.stringify(
+                  node.isDir
+                    ? { source: 'tree-dir', absPath: node.absPath }
+                    : {
+                        source: 'tree',
+                        absPath: node.absPath,
+                        repoPath,
+                        repoColor,
+                      },
+                ),
               );
             }
           }}
+          onDragEnd={() => setInternalDragActive(false)}
           onClick={() => {
             if (node.isDir) toggleDir(node.absPath, repoPath, repoColor);
             else onOpenFile(node.absPath, repoPath, repoColor);

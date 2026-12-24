@@ -2,17 +2,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  EditorDiagnostic,
   FileReadResult,
   FileTreeNode,
   FileWriteResult,
+  FormatFileResult,
   GitFileStatusCode,
+  NpmDepItem,
   PathCompletionItem,
   ProjectTabConfig,
   SearchMatch,
   SearchResult,
 } from '@shared/types';
 import { discoverReposInProject, pickRepoColor } from './discovery';
-import { assertWithinAllowedRoots, execGit } from './security';
+import { assertWithinAllowedRoots, execGit, execSafeBinary } from './security';
 import type { StateStore } from './state';
 
 export const MAX_EDITABLE_BYTES = 512 * 1024; // 512 KB editor guard
@@ -571,6 +574,216 @@ export class FsEngine {
 
     items.sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.label.localeCompare(b.label)));
     return items;
+  }
+
+  private npmDepsCache = new Map<string, { mtimeMs: number; items: NpmDepItem[] }>();
+
+  /**
+   * Npm Intellisense: locate nearest package.json and return installed package names (mtime-cached).
+   */
+  getNpmDependencies(currentFile: string, repoRoot?: string): NpmDepItem[] {
+    const realCurrent = assertWithinAllowedRoots(currentFile, this.getAllowedRoots());
+    let cur = path.dirname(realCurrent);
+    const stopDir = repoRoot ? path.resolve(repoRoot) : undefined;
+
+    for (let i = 0; i < 8; i++) {
+      const pkgPath = path.join(cur, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        try {
+          const stat = fs.statSync(pkgPath);
+          const cached = this.npmDepsCache.get(pkgPath);
+          if (cached && cached.mtimeMs === stat.mtimeMs) {
+            return cached.items;
+          }
+          const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+            dependencies?: Record<string, string>;
+            devDependencies?: Record<string, string>;
+            peerDependencies?: Record<string, string>;
+          };
+          const map = new Map<string, NpmDepItem>();
+          for (const [name, version] of Object.entries(parsed.dependencies ?? {})) {
+            map.set(name, { name, version: String(version), kind: 'dep' });
+          }
+          for (const [name, version] of Object.entries(parsed.devDependencies ?? {})) {
+            if (!map.has(name)) map.set(name, { name, version: String(version), kind: 'dev' });
+          }
+          for (const [name, version] of Object.entries(parsed.peerDependencies ?? {})) {
+            if (!map.has(name)) map.set(name, { name, version: String(version), kind: 'peer' });
+          }
+          const items = [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+          this.npmDepsCache.set(pkgPath, { mtimeMs: stat.mtimeMs, items });
+          return items;
+        } catch {
+          return [];
+        }
+      }
+      if (stopDir && path.resolve(cur) === stopDir) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return [];
+  }
+
+  private findLocalBin(startDir: string, binName: string): { binPath: string; projectDir: string } | null {
+    let cur = path.resolve(startDir);
+    const suffix = process.platform === 'win32' ? `${binName}.cmd` : binName;
+    for (let i = 0; i < 8; i++) {
+      const candidate = path.join(cur, 'node_modules', '.bin', suffix);
+      if (fs.existsSync(candidate)) {
+        return { binPath: candidate, projectDir: cur };
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return null;
+  }
+
+  /**
+   * Prettier-compatible code formatting: uses project-local prettier first, then built-in JSON formatter.
+   */
+  async formatFileContent(absPath: string, content: string): Promise<FormatFileResult> {
+    const real = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const dir = path.dirname(real);
+    const ext = path.extname(real).toLowerCase();
+
+    const localPrettier = this.findLocalBin(dir, 'prettier');
+    if (localPrettier) {
+      const res = await execSafeBinary(
+        localPrettier.binPath,
+        ['--stdin-filepath', real],
+        localPrettier.projectDir,
+        8000,
+        content,
+      );
+      if (res.code === 0) {
+        return {
+          ok: true,
+          formatted: res.stdout,
+          formatter: 'prettier (local)',
+          changed: res.stdout !== content,
+        };
+      }
+      return {
+        ok: false,
+        error: res.stderr.trim() || 'Prettier formatting failed',
+      };
+    }
+
+    if (ext === '.json') {
+      try {
+        const formatted = `${JSON.stringify(JSON.parse(content), null, 2)}\n`;
+        return {
+          ok: true,
+          formatted,
+          formatter: 'built-in JSON',
+          changed: formatted !== content,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid JSON',
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: '当前项目未安装本地 prettier (node_modules/.bin/prettier)，请先在项目中安装或仅对 JSON 使用内置格式化',
+    };
+  }
+
+  /**
+   * Lightweight ErrorLens diagnostics: instant JSON/conflict checks + project-local ESLint when present.
+   */
+  async lintFileContent(absPath: string, content: string): Promise<EditorDiagnostic[]> {
+    const real = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const diagnostics: EditorDiagnostic[] = [];
+    const ext = path.extname(real).toLowerCase();
+
+    const lines = content.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (/^(<{7}|={7}|>{7})/.test(lines[i])) {
+        diagnostics.push({
+          line: i + 1,
+          col: 1,
+          severity: 'error',
+          message: 'Unresolved Git merge conflict marker',
+          source: 'git',
+        });
+      }
+    }
+
+    if (ext === '.json') {
+      try {
+        JSON.parse(content);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        let errLine = 1;
+        let errCol = 1;
+        const posMatch = msg.match(/position\s+(\d+)/i);
+        if (posMatch) {
+          const offset = Number(posMatch[1]);
+          const before = content.slice(0, offset);
+          const beforeLines = before.split('\n');
+          errLine = beforeLines.length;
+          errCol = beforeLines[beforeLines.length - 1].length + 1;
+        }
+        diagnostics.push({
+          line: errLine,
+          col: errCol,
+          severity: 'error',
+          message: msg,
+          source: 'json',
+        });
+      }
+      return diagnostics.slice(0, 50);
+    }
+
+    if (['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.vue'].includes(ext) && content.length <= 200_000) {
+      const localEslint = this.findLocalBin(path.dirname(real), 'eslint');
+      if (localEslint) {
+        try {
+          const res = await execSafeBinary(
+            localEslint.binPath,
+            ['--stdin', '--stdin-filename', real, '--format', 'json', '--no-error-on-unmatched-pattern'],
+            localEslint.projectDir,
+            4500,
+            content,
+          );
+          const raw = res.stdout.trim();
+          if (raw.startsWith('[')) {
+            const parsed = JSON.parse(raw) as Array<{
+              messages?: Array<{
+                line?: number;
+                column?: number;
+                severity?: number;
+                message?: string;
+                ruleId?: string | null;
+              }>;
+            }>;
+            for (const fileRes of parsed) {
+              for (const m of fileRes.messages ?? []) {
+                if (!m.line || !m.message) continue;
+                diagnostics.push({
+                  line: m.line,
+                  col: m.column || 1,
+                  severity: m.severity === 2 ? 'error' : 'warning',
+                  message: m.ruleId ? `${m.message} (${m.ruleId})` : m.message,
+                  source: 'eslint',
+                });
+                if (diagnostics.length >= 60) break;
+              }
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    return diagnostics.slice(0, 60);
   }
 
   private resolveAliasRoot(startDir: string): string {

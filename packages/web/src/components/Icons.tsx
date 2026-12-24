@@ -71,6 +71,46 @@ export function FolderIcon({
 export function FileIcon({ name, size = 15 }: { name: string; size?: number }): JSX.Element {
   const lower = name.toLowerCase();
 
+  // package.json (Node/NPM green badge)
+  if (lower === 'package.json' || lower === 'package-lock.json') {
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#CB3837" />
+        <text x="8" y="11" text-anchor="middle" font-size="6.4" font-weight="800" fill="#FFFFFF" font-family="system-ui, sans-serif">npm</text>
+      </svg>
+    );
+  }
+
+  // tsconfig / vite config
+  if (lower.startsWith('tsconfig') && lower.endsWith('.json')) {
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#3178C6" />
+        <text x="8.1" y="11.2" text-anchor="middle" font-size="6.4" font-weight="800" fill="#FFFFFF" font-family="system-ui, sans-serif">TS</text>
+      </svg>
+    );
+  }
+
+  if (lower.startsWith('vite.config')) {
+    return (
+      <svg {...baseSvg(size)}>
+        <path d="M2.2 3.2 8 13.8 13.8 3.2 8 4.8 2.2 3.2Z" fill="#646CFF" />
+        <path d="M9.6 2.2 6.8 7.5h2.2l-1.5 4.2 4.3-5.6H9.4l.2-3.9Z" fill="#FFCA28" />
+      </svg>
+    );
+  }
+
+  if (lower === 'dockerfile' || lower.startsWith('docker-compose')) {
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="2" y="7" width="12" height="5" rx="2" fill="#2496ED" />
+        <rect x="4" y="4.5" width="2.2" height="2" fill="#2496ED" />
+        <rect x="6.8" y="4.5" width="2.2" height="2" fill="#2496ED" />
+        <rect x="9.6" y="4.5" width="2.2" height="2" fill="#2496ED" />
+      </svg>
+    );
+  }
+
   // Official Vue dual-V logo
   if (lower.endsWith('.vue')) {
     return (
@@ -285,10 +325,25 @@ export function RefreshIcon({ size = 13 }: IconProps): JSX.Element {
 }
 
 export function SettingsIcon({ size = 14 }: IconProps): JSX.Element {
+  // Authentic Lucide cog/gear silhouette (clearly distinct from SunIcon!)
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={{ flexShrink: 0, display: 'block' }}>
+      <path
+        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+        stroke="currentColor"
+        stroke-width="1.9"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.9" />
+    </svg>
+  );
+}
+
+export function FormatIcon({ size = 13 }: IconProps): JSX.Element {
   return (
     <svg {...baseSvg(size)}>
-      <circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4" />
-      <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <path d="M2.5 4h11M2.5 8h7.5M2.5 12h9.5M12 7.5l2 2-2 2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   );
 }

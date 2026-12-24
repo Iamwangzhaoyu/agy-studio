@@ -7,6 +7,7 @@ import type {
   DiffHunk,
   DiffResult,
   GitActionResult,
+  GitBlameLineInfo,
   GitChangedFile,
   GitFileStatusCode,
   HygieneIssue,
@@ -895,6 +896,73 @@ export class GitEngine {
       files,
       truncated,
     };
+  }
+
+  /**
+   * Lightweight GitLens-style per-line blame for the currently opened file.
+   */
+  async getFileBlame(repoPath: string, relPath: string): Promise<GitBlameLineInfo[]> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    this.ensureFileInRepo(realRepo, relPath);
+    const gitRel = relPath.replace(/\\/g, '/');
+
+    const res = await execGit({
+      cwd: realRepo,
+      args: ['blame', '--line-porcelain', '--', gitRel],
+      timeoutMs: 8000,
+    });
+    if (res.code !== 0 || !res.stdout) return [];
+
+    const out: GitBlameLineInfo[] = [];
+    const lines = res.stdout.split('\n');
+    const commitMeta = new Map<string, { author: string; authorTime: number; summary: string }>();
+    let curCommit = '';
+    let curFinalLine = 0;
+    let curAuthor = '';
+    let curTime = 0;
+    let curSummary = '';
+
+    for (const line of lines) {
+      const hdr = line.match(/^([0-9a-f]{40})\s+\d+\s+(\d+)/);
+      if (hdr) {
+        curCommit = hdr[1];
+        curFinalLine = Number(hdr[2]);
+        const cached = commitMeta.get(curCommit);
+        if (cached) {
+          curAuthor = cached.author;
+          curTime = cached.authorTime;
+          curSummary = cached.summary;
+        } else {
+          curAuthor = '';
+          curTime = 0;
+          curSummary = '';
+        }
+        continue;
+      }
+      if (line.startsWith('author ')) {
+        curAuthor = line.slice(7).trim();
+      } else if (line.startsWith('author-time ')) {
+        curTime = Number(line.slice(12).trim()) || 0;
+      } else if (line.startsWith('summary ')) {
+        curSummary = line.slice(8).trim();
+      } else if (line.startsWith('\t')) {
+        if (curCommit && curFinalLine > 0) {
+          if (!commitMeta.has(curCommit)) {
+            commitMeta.set(curCommit, { author: curAuthor, authorTime: curTime, summary: curSummary });
+          }
+          const isUncommitted = /^0+$/.test(curCommit);
+          out.push({
+            line: curFinalLine,
+            commit: isUncommitted ? '0000000' : curCommit.slice(0, 7),
+            author: isUncommitted ? 'You (Uncommitted)' : curAuthor || 'Unknown',
+            authorTime: curTime,
+            summary: isUncommitted ? 'Uncommitted changes' : curSummary,
+          });
+          if (out.length >= 4000) break;
+        }
+      }
+    }
+    return out;
   }
 }
 

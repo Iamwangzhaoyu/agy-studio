@@ -191,4 +191,12 @@ describe('GitEngine multi-repo integration', () => {
     expect(fs.readFileSync(trackedFile, 'utf8')).toBe(orig);
     expect(fs.existsSync(untrackedFile)).toBe(false);
   });
+
+  it('returns per-line GitLens blame metadata for tracked files', async () => {
+    const blame = await engine.getFileBlame(backendDir, 'main.py');
+    expect(blame.length).toBeGreaterThan(0);
+    expect(blame[0].line).toBe(1);
+    expect(blame[0].author).toBeTruthy();
+    expect(blame[0].summary).toContain('init');
+  });
 });

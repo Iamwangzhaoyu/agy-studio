@@ -1,8 +1,8 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, indentOnInput } from '@codemirror/language';
 import { MergeView, unifiedMergeView } from '@codemirror/merge';
-import { searchKeymap } from '@codemirror/search';
-import { EditorState } from '@codemirror/state';
+import { search, searchKeymap } from '@codemirror/search';
+import { EditorState, Prec } from '@codemirror/state';
 import {
   EditorView,
   highlightActiveLine,
@@ -14,7 +14,12 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { DiffResult, EditorFeatureSettings, FileWriteResult, GitActionResult, Locale } from '@shared/types';
 import { bridge } from '../api';
-import { buildCursorExtras, getLanguageExtension } from '../extensions/cursorExtras';
+import {
+  buildCursorExtras,
+  buildInternalDragGuard,
+  getLanguageExtension,
+  getSearchPhrases,
+} from '../extensions/cursorExtras';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
@@ -34,6 +39,7 @@ interface Props {
   onDirtyChange: (dirty: boolean) => void;
   onMutated: () => void;
   onOpenSource: () => void;
+  onCloseSelf?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -52,10 +58,13 @@ export function DiffEditor({
   onDirtyChange,
   onMutated,
   onOpenSource,
+  onCloseSelf,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
+  const onCloseSelfRef = useRef(onCloseSelf);
+  onCloseSelfRef.current = onCloseSelf;
   const mergeRef = useRef<MergeView | null>(null);
   const unifiedRef = useRef<EditorView | null>(null);
   const shaRef = useRef<string>('');
@@ -221,6 +230,9 @@ export function DiffEditor({
       highlightActiveLineGutter(),
       highlightActiveLine(),
       bracketMatching(),
+      search({ top: true }),
+      getSearchPhrases(locale),
+      buildInternalDragGuard(),
       EditorState.tabSize.of(settings.tabSize),
       ...(settings.wordWrap ? [EditorView.lineWrapping] : []),
       ...createEditorTheme(settings.syntaxTheme || 'github-dark-default', isDark, settings.fontSize),
@@ -237,21 +249,32 @@ export function DiffEditor({
         absPath,
         repoRoot: repoPath,
       }),
+      Prec.highest(
+        keymap.of([
+          {
+            key: 'Mod-w',
+            run: () => {
+              onCloseSelfRef.current?.();
+              return true;
+            },
+          },
+          {
+            key: 'Mod-s',
+            run: () => {
+              void handleSave(false);
+              return true;
+            },
+          },
+          {
+            key: 'Mod-l',
+            run: () => {
+              void handleQuoteRightSelection();
+              return true;
+            },
+          },
+        ]),
+      ),
       keymap.of([
-        {
-          key: 'Mod-s',
-          run: () => {
-            void handleSave(false);
-            return true;
-          },
-        },
-        {
-          key: 'Mod-l',
-          run: () => {
-            void handleQuoteRightSelection();
-            return true;
-          },
-        },
         indentWithTab,
         ...defaultKeymap,
         ...historyKeymap,
@@ -339,11 +362,13 @@ export function DiffEditor({
     diff?.baseRef,
     diff?.mode,
     isDark,
+    locale,
     settings.diffLayout,
     settings.diffCollapseUnchanged,
     settings.fontSize,
     settings.wordWrap,
     settings.indentRainbow,
+    settings.indentGuides,
     settings.syntaxTheme,
   ]);
 
