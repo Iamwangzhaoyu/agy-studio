@@ -15,6 +15,7 @@ import { CodeEditor } from './components/CodeEditor';
 import { DiffEditor } from './components/DiffEditor';
 import { EditorTabs, type OpenEditorTab } from './components/EditorTabs';
 import { FileTree } from './components/FileTree';
+import { GlobalTooltip } from './components/GlobalTooltip';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
@@ -24,12 +25,29 @@ import { StatusBar } from './components/StatusBar';
 import { WelcomeView } from './components/WelcomeView';
 import { t } from './i18n';
 
+type PaneId = 'primary' | 'secondary';
+
 interface ProjectRuntimeCache {
   tabs: OpenEditorTab[];
   activeTabKey: string | null;
+  splitTabs: OpenEditorTab[];
+  splitActiveTabKey: string | null;
+  focusedPane: PaneId;
   activity: ActivityTab;
   snapshot: ProjectSnapshot | null;
   folderScopePreset?: { includePath: string; nonce: number } | null;
+}
+
+function emptyRuntime(): ProjectRuntimeCache {
+  return {
+    tabs: [],
+    activeTabKey: null,
+    splitTabs: [],
+    splitActiveTabKey: null,
+    focusedPane: 'primary',
+    activity: 'files',
+    snapshot: null,
+  };
 }
 
 export function App(): JSX.Element {
@@ -40,12 +58,16 @@ export function App(): JSX.Element {
     settings: { ...DEFAULT_SETTINGS },
   });
   const [booting, setBooting] = useState(true);
+  const [bootStage, setBootStage] = useState('正在启动 AGY Studio...');
   const [hostTheme, setHostTheme] = useState<'dark' | 'light'>('dark');
   const [connected, setConnected] = useState(false);
 
-  // Per-project live workspace state (preserved when switching top project tabs)
   const [runtimeByProject, setRuntimeByProject] = useState<Record<string, ProjectRuntimeCache>>({});
-  const [sidebarWidth, setSidebarWidth] = useState(280);
+  const [sidebarWidth, setSidebarWidth] = useState(245);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [draggingSidebar, setDraggingSidebar] = useState(false);
+  const [splitRatio, setSplitRatio] = useState(0.5);
+  const [draggingSplit, setDraggingSplit] = useState(false);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
 
   // Modals & drawers
@@ -57,8 +79,10 @@ export function App(): JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'info' | 'success' | 'error' } | null>(null);
 
+  const splitContainerRef = useRef<HTMLDivElement>(null);
   const toastTimer = useRef<number | null>(null);
   const revRef = useRef<string>('');
+  const hydratedFromToolRef = useRef(false);
 
   const showToast = (msg: string, type: 'info' | 'success' | 'error' = 'info') => {
     setToast({ msg, type });
@@ -80,25 +104,15 @@ export function App(): JSX.Element {
     persisted.projects.find((p) => p.id === persisted.activeProjectId) ?? null;
 
   const currentRuntime: ProjectRuntimeCache = activeProject
-    ? (runtimeByProject[activeProject.id] ?? {
-        tabs: [],
-        activeTabKey: null,
-        activity: 'files',
-        snapshot: null,
-      })
-    : { tabs: [], activeTabKey: null, activity: 'files', snapshot: null };
+    ? (runtimeByProject[activeProject.id] ?? emptyRuntime())
+    : emptyRuntime();
 
   const updateProjectRuntime = (
     projectId: string,
     updater: (prev: ProjectRuntimeCache) => ProjectRuntimeCache,
   ) => {
     setRuntimeByProject((prev) => {
-      const cur = prev[projectId] ?? {
-        tabs: [],
-        activeTabKey: null,
-        activity: 'files' as ActivityTab,
-        snapshot: null,
-      };
+      const cur = prev[projectId] ?? emptyRuntime();
       return { ...prev, [projectId]: updater(cur) };
     });
   };
@@ -117,29 +131,42 @@ export function App(): JSX.Element {
     }
   };
 
-  // Bootstrap MCP App connection cleanly with instant state hydration
+  // Bootstrap MCP App connection with instant state & preloaded snapshot hydration
   useEffect(() => {
+    const offStage = bridge.onStage((s) => setBootStage(s));
     const offTheme = bridge.onThemeChange((th) => setHostTheme(th));
     const offTool = bridge.onToolResult((payload) => {
+      hydratedFromToolRef.current = true;
       setBooting(false);
       if (payload.state) {
         setPersisted(payload.state);
         const activeId = payload.state.activeProjectId;
         if (activeId) {
-          if (payload.tab) {
-            updateProjectRuntime(activeId, (cur) => ({ ...cur, activity: payload.tab! }));
+          if (payload.initialSnapshot) {
+            revRef.current = payload.initialSnapshot.rev;
           }
-          void refreshProjectSnapshot(activeId);
+          updateProjectRuntime(activeId, (cur) => ({
+            ...cur,
+            activity: payload.tab ?? cur.activity,
+            snapshot: payload.initialSnapshot ?? cur.snapshot,
+          }));
+          if (!payload.initialSnapshot) {
+            void refreshProjectSnapshot(activeId);
+          }
           if (payload.file) {
             const abs = payload.file;
             const fileName = abs.split(/[\\/]/).pop() || abs;
-            openEditorTab(activeId, {
-              key: `edit:${abs}`,
-              kind: 'edit',
-              absPath: abs,
-              relPath: fileName,
-              fileName,
-            });
+            openEditorTab(
+              activeId,
+              {
+                key: `edit:${abs}`,
+                kind: 'edit',
+                absPath: abs,
+                relPath: fileName,
+                fileName,
+              },
+              'primary',
+            );
           }
         }
       }
@@ -150,10 +177,11 @@ export function App(): JSX.Element {
       .then(async () => {
         setHostTheme(bridge.capabilities.theme);
         setConnected(bridge.capabilities.canCallServer);
-        if (bridge.capabilities.canCallServer) {
+        // Only call agy_get_state if ontoolresult did NOT already hydrate state
+        if (bridge.capabilities.canCallServer && !hydratedFromToolRef.current && !bridge.hasInitialPayload()) {
           try {
             const res = await bridge.callTool<{ state: PersistedState }>('agy_get_state');
-            if (res.state) {
+            if (res.state && !hydratedFromToolRef.current) {
               setPersisted(res.state);
               if (res.state.activeProjectId) {
                 void refreshProjectSnapshot(res.state.activeProjectId);
@@ -169,15 +197,18 @@ export function App(): JSX.Element {
       });
 
     return () => {
+      offStage();
       offTheme();
       offTool();
     };
   }, []);
 
-  // Load snapshot immediately on switching active project
+  // Load snapshot when switching to a project that does not yet have one cached
   useEffect(() => {
     if (!activeProject || !connected) return;
-    void refreshProjectSnapshot(activeProject.id);
+    if (!runtimeByProject[activeProject.id]?.snapshot) {
+      void refreshProjectSnapshot(activeProject.id);
+    }
   }, [activeProject?.id, connected]);
 
   // Lightweight 2s polling ONLY for the active project while visible
@@ -211,7 +242,7 @@ export function App(): JSX.Element {
     };
   }, [activeProject?.id, connected]);
 
-  // Global keyboard shortcuts (with iframe Cmd+W fallback: Alt+W)
+  // Global keyboard shortcuts (Cmd+P, Cmd+Shift+F, Cmd+B toggle sidebar, Alt+W close tab)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -221,55 +252,126 @@ export function App(): JSX.Element {
       } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         if (activeProject) {
+          setSidebarCollapsed(false);
           updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }));
         }
+      } else if (mod && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
       } else if (e.altKey && e.key.toLowerCase() === 'w') {
         e.preventDefault();
-        if (activeProject && currentRuntime.activeTabKey) {
-          closeEditorTab(activeProject.id, currentRuntime.activeTabKey);
-        }
+        if (!activeProject) return;
+        const pane = currentRuntime.focusedPane;
+        const key = pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey;
+        if (key) closeEditorTab(activeProject.id, pane, key);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeProject?.id, currentRuntime.activeTabKey]);
+  }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey]);
 
-  const openEditorTab = (projectId: string, tab: OpenEditorTab) => {
+  const openEditorTab = (projectId: string, tab: OpenEditorTab, targetPane?: PaneId) => {
     updateProjectRuntime(projectId, (cur) => {
-      const exists = cur.tabs.find((x) => x.key === tab.key);
-      if (exists) {
+      const pane: PaneId =
+        targetPane ?? (cur.splitTabs.length > 0 ? cur.focusedPane : 'primary');
+
+      if (pane === 'secondary') {
+        const exists = cur.splitTabs.find((x) => x.key === tab.key);
         return {
           ...cur,
-          tabs: cur.tabs.map((x) => (x.key === tab.key ? { ...x, jumpLine: tab.jumpLine } : x)),
-          activeTabKey: tab.key,
+          focusedPane: 'secondary',
+          splitTabs: exists
+            ? cur.splitTabs.map((x) => (x.key === tab.key ? { ...x, jumpLine: tab.jumpLine } : x))
+            : [...cur.splitTabs, tab],
+          splitActiveTabKey: tab.key,
         };
       }
+
+      const exists = cur.tabs.find((x) => x.key === tab.key);
       return {
         ...cur,
-        tabs: [...cur.tabs, tab],
+        focusedPane: 'primary',
+        tabs: exists
+          ? cur.tabs.map((x) => (x.key === tab.key ? { ...x, jumpLine: tab.jumpLine } : x))
+          : [...cur.tabs, tab],
         activeTabKey: tab.key,
       };
     });
   };
 
-  const closeEditorTab = (projectId: string, key: string) => {
+  const closeEditorTab = (projectId: string, pane: PaneId, key: string) => {
     updateProjectRuntime(projectId, (cur) => {
+      if (pane === 'secondary') {
+        const idx = cur.splitTabs.findIndex((x) => x.key === key);
+        if (idx === -1) return cur;
+        const nextTabs = cur.splitTabs.filter((x) => x.key !== key);
+        const nextActive =
+          cur.splitActiveTabKey === key
+            ? (nextTabs[Math.max(0, idx - 1)]?.key ?? null)
+            : cur.splitActiveTabKey;
+        return {
+          ...cur,
+          splitTabs: nextTabs,
+          splitActiveTabKey: nextActive,
+          focusedPane: nextTabs.length === 0 ? 'primary' : cur.focusedPane,
+        };
+      }
+
       const idx = cur.tabs.findIndex((x) => x.key === key);
       if (idx === -1) return cur;
       const nextTabs = cur.tabs.filter((x) => x.key !== key);
-      let nextActive = cur.activeTabKey;
-      if (cur.activeTabKey === key) {
-        nextActive = nextTabs[Math.max(0, idx - 1)]?.key ?? null;
+      const nextActive =
+        cur.activeTabKey === key ? (nextTabs[Math.max(0, idx - 1)]?.key ?? null) : cur.activeTabKey;
+      // If primary empties while secondary still has tabs, promote secondary to primary cleanly
+      if (nextTabs.length === 0 && cur.splitTabs.length > 0) {
+        return {
+          ...cur,
+          tabs: cur.splitTabs,
+          activeTabKey: cur.splitActiveTabKey,
+          splitTabs: [],
+          splitActiveTabKey: null,
+          focusedPane: 'primary',
+        };
       }
       return { ...cur, tabs: nextTabs, activeTabKey: nextActive };
     });
   };
 
-  const setTabDirty = (projectId: string, key: string, dirty: boolean) => {
-    updateProjectRuntime(projectId, (cur) => ({
-      ...cur,
-      tabs: cur.tabs.map((x) => (x.key === key ? { ...x, dirty } : x)),
-    }));
+  const splitOrMoveActiveTab = (projectId: string, fromPane: PaneId) => {
+    updateProjectRuntime(projectId, (cur) => {
+      if (fromPane === 'primary') {
+        const tab = cur.tabs.find((x) => x.key === cur.activeTabKey);
+        if (!tab) return cur;
+        const exists = cur.splitTabs.some((x) => x.key === tab.key);
+        return {
+          ...cur,
+          focusedPane: 'secondary',
+          splitTabs: exists ? cur.splitTabs : [...cur.splitTabs, { ...tab }],
+          splitActiveTabKey: tab.key,
+        };
+      } else {
+        const tab = cur.splitTabs.find((x) => x.key === cur.splitActiveTabKey);
+        if (!tab) return cur;
+        const nextSplit = cur.splitTabs.filter((x) => x.key !== tab.key);
+        const existsInPrimary = cur.tabs.some((x) => x.key === tab.key);
+        return {
+          ...cur,
+          focusedPane: 'primary',
+          tabs: existsInPrimary ? cur.tabs : [...cur.tabs, { ...tab }],
+          activeTabKey: tab.key,
+          splitTabs: nextSplit,
+          splitActiveTabKey: nextSplit[nextSplit.length - 1]?.key ?? null,
+        };
+      }
+    });
+  };
+
+  const setTabDirty = (projectId: string, pane: PaneId, key: string, dirty: boolean) => {
+    updateProjectRuntime(projectId, (cur) =>
+      pane === 'secondary'
+        ? { ...cur, splitTabs: cur.splitTabs.map((x) => (x.key === key ? { ...x, dirty } : x)) }
+        : { ...cur, tabs: cur.tabs.map((x) => (x.key === key ? { ...x, dirty } : x)) },
+    );
   };
 
   const handleUpdateSettings = async (patch: Partial<EditorFeatureSettings>) => {
@@ -389,31 +491,34 @@ export function App(): JSX.Element {
     projectBadges[p.id] = {
       changes,
       conflicts,
-      unsaved: Boolean(rt?.tabs.some((tab) => tab.dirty)),
+      unsaved: Boolean(rt?.tabs.some((tab) => tab.dirty) || rt?.splitTabs.some((tab) => tab.dirty)),
     };
   }
 
   const activeBadge = activeProject ? projectBadges[activeProject.id] : undefined;
-  const activeEditorTab = currentRuntime.tabs.find((x) => x.key === currentRuntime.activeTabKey) ?? null;
+  const primaryActiveTab = currentRuntime.tabs.find((x) => x.key === currentRuntime.activeTabKey) ?? null;
+  const secondaryActiveTab =
+    currentRuntime.splitTabs.find((x) => x.key === currentRuntime.splitActiveTabKey) ?? null;
+  const focusedTab =
+    currentRuntime.focusedPane === 'secondary' && secondaryActiveTab ? secondaryActiveTab : primaryActiveTab;
 
   const activeRepoInfo = (() => {
     const snap = currentRuntime.snapshot;
     if (!snap || snap.repos.length === 0) return undefined;
-    if (activeEditorTab?.repoPath) {
-      return snap.repos.find((r) => r.repo.path === activeEditorTab.repoPath)?.repo ?? snap.repos[0].repo;
+    if (focusedTab?.repoPath) {
+      return snap.repos.find((r) => r.repo.path === focusedTab.repoPath)?.repo ?? snap.repos[0].repo;
     }
     return snap.repos[0].repo;
   })();
 
-  const handleOpenFile = (absPath: string, repoPath?: string, repoColor?: string, jumpLine?: number) => {
-    if (!activeProject) return;
+  const makeFileTab = (absPath: string, repoPath?: string, repoColor?: string, jumpLine?: number): OpenEditorTab => {
     const repo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo;
     const relPath =
       repoPath && absPath.startsWith(repoPath)
         ? absPath.slice(repoPath.length).replace(/^[\\/]/, '')
         : absPath.split(/[\\/]/).slice(-2).join('/');
     const fileName = absPath.split(/[\\/]/).pop() || absPath;
-    openEditorTab(activeProject.id, {
+    return {
       key: `edit:${absPath}`,
       kind: 'edit',
       absPath,
@@ -423,7 +528,18 @@ export function App(): JSX.Element {
       repoName: repo?.name,
       repoColor: repoColor || repo?.color,
       jumpLine,
-    });
+    };
+  };
+
+  const handleOpenFile = (
+    absPath: string,
+    repoPath?: string,
+    repoColor?: string,
+    jumpLine?: number,
+    targetPane?: PaneId,
+  ) => {
+    if (!activeProject) return;
+    openEditorTab(activeProject.id, makeFileTab(absPath, repoPath, repoColor, jumpLine), targetPane);
   };
 
   const handleOpenDiff = (
@@ -449,6 +565,7 @@ export function App(): JSX.Element {
 
   const handleFindInFolder = (includePath: string) => {
     if (!activeProject) return;
+    setSidebarCollapsed(false);
     updateProjectRuntime(activeProject.id, (cur) => ({
       ...cur,
       activity: 'search',
@@ -456,14 +573,18 @@ export function App(): JSX.Element {
     }));
   };
 
-  const startResize = (e: MouseEvent) => {
+  // Drag sidebar border
+  const startSidebarResize = (e: MouseEvent) => {
     e.preventDefault();
+    setDraggingSidebar(true);
     const startX = e.clientX;
     const startW = sidebarWidth;
     const onMove = (ev: MouseEvent) => {
-      setSidebarWidth(Math.max(190, Math.min(520, startW + (ev.clientX - startX))));
+      const maxW = Math.max(260, Math.floor(window.innerWidth * 0.65));
+      setSidebarWidth(Math.max(140, Math.min(maxW, startW + (ev.clientX - startX))));
     };
     const onUp = () => {
+      setDraggingSidebar(false);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
@@ -471,7 +592,146 @@ export function App(): JSX.Element {
     window.addEventListener('mouseup', onUp);
   };
 
-  const openFilePaths = [...new Set(currentRuntime.tabs.map((tab) => tab.absPath))];
+  // Drag split-editor pane divider
+  const startSplitResize = (e: MouseEvent) => {
+    e.preventDefault();
+    const container = splitContainerRef.current;
+    if (!container) return;
+    setDraggingSplit(true);
+    const rect = container.getBoundingClientRect();
+    const onMove = (ev: MouseEvent) => {
+      const ratio = (ev.clientX - rect.left) / Math.max(1, rect.width);
+      setSplitRatio(Math.max(0.22, Math.min(0.78, ratio)));
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const openFilePaths = [
+    ...new Set([...currentRuntime.tabs, ...currentRuntime.splitTabs].map((tab) => tab.absPath)),
+  ];
+
+  const renderEditorPane = (pane: PaneId, tabs: OpenEditorTab[], activeTab: OpenEditorTab | null) => {
+    if (!activeProject) return null;
+    const isFocused = currentRuntime.focusedPane === pane;
+    const hasSplit = currentRuntime.splitTabs.length > 0;
+    const flexStyle = hasSplit
+      ? { flex: pane === 'primary' ? `${splitRatio} 1 0%` : `${1 - splitRatio} 1 0%` }
+      : undefined;
+
+    return (
+      <div
+        class={`editor-pane-group ${pane} ${hasSplit && isFocused ? 'focused' : ''}`}
+        style={flexStyle}
+        onMouseDown={() => {
+          if (currentRuntime.focusedPane !== pane) {
+            updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, focusedPane: pane }));
+          }
+        }}
+      >
+        {tabs.length > 0 && (
+          <EditorTabs
+            locale={locale}
+            pane={pane}
+            tabs={tabs}
+            activeKey={activeTab?.key ?? null}
+            onSelect={(key) =>
+              updateProjectRuntime(activeProject.id, (cur) =>
+                pane === 'secondary'
+                  ? { ...cur, splitActiveTabKey: key, focusedPane: 'secondary' }
+                  : { ...cur, activeTabKey: key, focusedPane: 'primary' },
+              )
+            }
+            onClose={(key) => closeEditorTab(activeProject.id, pane, key)}
+            onSplitActive={() => splitOrMoveActiveTab(activeProject.id, pane)}
+            onClosePane={
+              pane === 'secondary'
+                ? () =>
+                    updateProjectRuntime(activeProject.id, (cur) => ({
+                      ...cur,
+                      splitTabs: [],
+                      splitActiveTabKey: null,
+                      focusedPane: 'primary',
+                    }))
+                : undefined
+            }
+          />
+        )}
+
+        {!activeTab ? (
+          <div class="empty-editor">
+            <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-primary)' }}>
+              {activeProject.name}
+            </div>
+            <div>
+              <span class="kbd">⌘P</span> {t(locale, 'quickOpen')} · <span class="kbd">⌘⇧F</span>{' '}
+              {t(locale, 'search')} · <span class="kbd">⌘L</span> {t(locale, 'quoteSelection')} ·{' '}
+              <span class="kbd">⌘B</span> {t(locale, 'toggleSidebar')}
+            </div>
+          </div>
+        ) : activeTab.kind === 'edit' ? (
+          <CodeEditor
+            key={`${pane}:${activeTab.key}`}
+            locale={locale}
+            absPath={activeTab.absPath}
+            relPath={activeTab.relPath}
+            repoPath={activeTab.repoPath}
+            jumpLine={activeTab.jumpLine}
+            isDark={isDark}
+            settings={settings}
+            onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
+            onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
+            onSaved={() => void refreshProjectSnapshot(activeProject.id)}
+            onOpenDiff={
+              activeTab.repoPath
+                ? () =>
+                    openEditorTab(
+                      activeProject.id,
+                      {
+                        key: `diff:working::${activeTab.absPath}`,
+                        kind: 'diff',
+                        absPath: activeTab.absPath,
+                        relPath: activeTab.relPath,
+                        fileName: activeTab.fileName,
+                        repoPath: activeTab.repoPath,
+                        repoName: activeTab.repoName,
+                        repoColor: activeTab.repoColor,
+                        diffMode: 'working',
+                      },
+                      pane,
+                    )
+                : undefined
+            }
+            onToast={showToast}
+          />
+        ) : (
+          <DiffEditor
+            key={`${pane}:${activeTab.key}`}
+            locale={locale}
+            repoPath={activeTab.repoPath || ''}
+            relPath={activeTab.relPath}
+            absPath={activeTab.absPath}
+            mode={activeTab.diffMode || 'working'}
+            compareRef={activeTab.compareRef}
+            isDark={isDark}
+            settings={settings}
+            onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
+            onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
+            onMutated={() => void refreshProjectSnapshot(activeProject.id)}
+            onOpenSource={() =>
+              handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, undefined, pane)
+            }
+            onToast={showToast}
+          />
+        )}
+      </div>
+    );
+  };
 
   return (
     <div class="agy-shell">
@@ -519,7 +779,10 @@ export function App(): JSX.Element {
 
       {/* Main Body */}
       {booting ? (
-        <div class="empty-editor">Loading AGY Studio...</div>
+        <div class="agy-boot-splash">
+          <div class="agy-boot-spinner" />
+          <div>{bootStage}</div>
+        </div>
       ) : !activeProject ? (
         <WelcomeView
           locale={locale}
@@ -532,151 +795,104 @@ export function App(): JSX.Element {
           <ActivityBar
             locale={locale}
             activeTab={currentRuntime.activity}
+            sidebarCollapsed={sidebarCollapsed}
             totalChanges={activeBadge?.changes ?? 0}
             totalConflicts={activeBadge?.conflicts ?? 0}
-            onSelect={(tab) =>
-              updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: tab }))
-            }
+            onSelect={(tab) => {
+              if (!sidebarCollapsed && currentRuntime.activity === tab) {
+                setSidebarCollapsed(true);
+              } else {
+                setSidebarCollapsed(false);
+                updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: tab }));
+              }
+            }}
+            onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
           />
 
-          <aside class="sidebar" style={{ width: `${sidebarWidth}px` }}>
-            {currentRuntime.activity === 'files' && (
-              <FileTree
-                locale={locale}
-                snapshot={currentRuntime.snapshot}
-                activeFilePath={activeEditorTab?.absPath ?? null}
-                autoReveal={settings.autoRevealFile}
-                onOpenFile={(abs, rp, color) => handleOpenFile(abs, rp, color)}
-                onOpenDiff={(abs, rel, rp, rName, rColor) =>
-                  openEditorTab(activeProject.id, {
-                    key: `diff:working::${abs}`,
-                    kind: 'diff',
-                    absPath: abs,
-                    relPath: rel,
-                    fileName: rel.split('/').pop() || rel,
-                    repoPath: rp,
-                    repoName: rName,
-                    repoColor: rColor,
-                    diffMode: 'working',
-                  })
-                }
-                onFindInFolder={handleFindInFolder}
-                onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
-                onAddFolderToProject={() => {
-                  setAddModalMode('append-root');
-                  setPathInput('');
-                  setAddModalOpen(true);
-                }}
-                onRefresh={() => void refreshProjectSnapshot(activeProject.id)}
-                onToast={showToast}
-              />
-            )}
+          {!sidebarCollapsed && (
+            <>
+              <aside class="sidebar" style={{ width: `${sidebarWidth}px` }}>
+                {currentRuntime.activity === 'files' && (
+                  <FileTree
+                    locale={locale}
+                    snapshot={currentRuntime.snapshot}
+                    activeFilePath={focusedTab?.absPath ?? null}
+                    autoReveal={settings.autoRevealFile}
+                    onOpenFile={(abs, rp, color) => handleOpenFile(abs, rp, color)}
+                    onOpenFileToSide={(abs, rp, color) =>
+                      handleOpenFile(abs, rp, color, undefined, 'secondary')
+                    }
+                    onOpenDiff={(abs, rel, rp, rName, rColor) =>
+                      openEditorTab(activeProject.id, {
+                        key: `diff:working::${abs}`,
+                        kind: 'diff',
+                        absPath: abs,
+                        relPath: rel,
+                        fileName: rel.split('/').pop() || rel,
+                        repoPath: rp,
+                        repoName: rName,
+                        repoColor: rColor,
+                        diffMode: 'working',
+                      })
+                    }
+                    onFindInFolder={handleFindInFolder}
+                    onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
+                    onAddFolderToProject={() => {
+                      setAddModalMode('append-root');
+                      setPathInput('');
+                      setAddModalOpen(true);
+                    }}
+                    onRefresh={() => void refreshProjectSnapshot(activeProject.id)}
+                    onToast={showToast}
+                  />
+                )}
 
-            {currentRuntime.activity === 'search' && (
-              <SearchPanel
-                locale={locale}
-                projectId={activeProject.id}
-                openFilePaths={openFilePaths}
-                folderScopePreset={currentRuntime.folderScopePreset}
-                onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
-                onToast={showToast}
-              />
-            )}
+                {currentRuntime.activity === 'search' && (
+                  <SearchPanel
+                    locale={locale}
+                    projectId={activeProject.id}
+                    openFilePaths={openFilePaths}
+                    folderScopePreset={currentRuntime.folderScopePreset}
+                    onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
+                    onToast={showToast}
+                  />
+                )}
 
-            {currentRuntime.activity === 'changes' && (
-              <SourceControl
-                locale={locale}
-                snapshot={currentRuntime.snapshot}
-                viewMode={settings.changesViewMode}
-                hygieneGuardEnabled={settings.hygieneGuard}
-                onChangeViewMode={(m) => void handleUpdateSettings({ changesViewMode: m })}
-                onOpenDiff={handleOpenDiff}
-                onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
-                onRefresh={() => refreshProjectSnapshot(activeProject.id)}
-                onToast={showToast}
-              />
-            )}
-          </aside>
+                {currentRuntime.activity === 'changes' && (
+                  <SourceControl
+                    locale={locale}
+                    snapshot={currentRuntime.snapshot}
+                    viewMode={settings.changesViewMode}
+                    hygieneGuardEnabled={settings.hygieneGuard}
+                    onChangeViewMode={(m) => void handleUpdateSettings({ changesViewMode: m })}
+                    onOpenDiff={handleOpenDiff}
+                    onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
+                    onRefresh={() => refreshProjectSnapshot(activeProject.id)}
+                    onToast={showToast}
+                  />
+                )}
+              </aside>
 
-          <div class="sidebar-resizer" onMouseDown={startResize} />
+              <div
+                class={`sidebar-resizer ${draggingSidebar ? 'dragging' : ''}`}
+                data-tip="左右拖拽调整侧边栏宽度"
+                onMouseDown={startSidebarResize}
+              />
+            </>
+          )}
 
-          <main class="editor-pane">
-            {currentRuntime.tabs.length > 0 && (
-              <EditorTabs
-                locale={locale}
-                tabs={currentRuntime.tabs}
-                activeKey={currentRuntime.activeTabKey}
-                onSelect={(key) =>
-                  updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activeTabKey: key }))
-                }
-                onClose={(key) => closeEditorTab(activeProject.id, key)}
-              />
-            )}
-
-            {!activeEditorTab ? (
-              <div class="empty-editor">
-                <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-primary)' }}>
-                  {activeProject.name}
-                </div>
-                <div>
-                  <span class="kbd">⌘P</span> {t(locale, 'quickOpen')} · <span class="kbd">⌘⇧F</span>{' '}
-                  {t(locale, 'search')} · <span class="kbd">⌘L</span> {t(locale, 'quoteSelection')}
-                </div>
-              </div>
-            ) : activeEditorTab.kind === 'edit' ? (
-              <CodeEditor
-                key={activeEditorTab.key}
-                locale={locale}
-                absPath={activeEditorTab.absPath}
-                relPath={activeEditorTab.relPath}
-                repoPath={activeEditorTab.repoPath}
-                jumpLine={activeEditorTab.jumpLine}
-                isDark={isDark}
-                settings={settings}
-                onDirtyChange={(dirty) => setTabDirty(activeProject.id, activeEditorTab.key, dirty)}
-                onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
-                onSaved={() => void refreshProjectSnapshot(activeProject.id)}
-                onOpenDiff={
-                  activeEditorTab.repoPath
-                    ? () =>
-                        openEditorTab(activeProject.id, {
-                          key: `diff:working::${activeEditorTab.absPath}`,
-                          kind: 'diff',
-                          absPath: activeEditorTab.absPath,
-                          relPath: activeEditorTab.relPath,
-                          fileName: activeEditorTab.fileName,
-                          repoPath: activeEditorTab.repoPath,
-                          repoName: activeEditorTab.repoName,
-                          repoColor: activeEditorTab.repoColor,
-                          diffMode: 'working',
-                        })
-                    : undefined
-                }
-                onToast={showToast}
-              />
-            ) : (
-              <DiffEditor
-                key={activeEditorTab.key}
-                locale={locale}
-                repoPath={activeEditorTab.repoPath || ''}
-                relPath={activeEditorTab.relPath}
-                absPath={activeEditorTab.absPath}
-                mode={activeEditorTab.diffMode || 'working'}
-                compareRef={activeEditorTab.compareRef}
-                isDark={isDark}
-                settings={settings}
-                onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
-                onDirtyChange={(dirty) => setTabDirty(activeProject.id, activeEditorTab.key, dirty)}
-                onMutated={() => void refreshProjectSnapshot(activeProject.id)}
-                onOpenSource={() =>
-                  handleOpenFile(
-                    activeEditorTab.absPath,
-                    activeEditorTab.repoPath,
-                    activeEditorTab.repoColor,
-                  )
-                }
-                onToast={showToast}
-              />
+          {/* Multi-file Split Editor Container */}
+          <main ref={splitContainerRef} class="editor-split-container">
+            {renderEditorPane('primary', currentRuntime.tabs, primaryActiveTab)}
+            {currentRuntime.splitTabs.length > 0 && (
+              <>
+                <div
+                  class={`pane-resizer ${draggingSplit ? 'dragging' : ''}`}
+                  data-tip="左右拖拽调整分屏窗口比例"
+                  onMouseDown={startSplitResize}
+                />
+                {renderEditorPane('secondary', currentRuntime.splitTabs, secondaryActiveTab)}
+              </>
             )}
           </main>
         </div>
@@ -702,7 +918,7 @@ export function App(): JSX.Element {
                   ? t(locale, 'addFolderToProject')
                   : t(locale, 'addProject')}
               </span>
-              <button class="icon-btn" onClick={() => setAddModalOpen(false)}>
+              <button class="icon-btn" data-tip={t(locale, 'close')} onClick={() => setAddModalOpen(false)}>
                 ×
               </button>
             </div>
@@ -787,6 +1003,9 @@ export function App(): JSX.Element {
 
       {/* Toast Notification */}
       {toast && <div class={`toast ${toast.type}`}>{toast.msg}</div>}
+
+      {/* Global Instant Custom Tooltip */}
+      <GlobalTooltip />
     </div>
   );
 }

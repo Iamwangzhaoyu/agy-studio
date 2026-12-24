@@ -581,6 +581,7 @@ export function SourceControl({
           <button
             class={`btn-secondary ${compareMode === 'working' ? 'active' : ''}`}
             style={{ flex: 1, borderColor: compareMode === 'working' ? 'var(--accent)' : undefined }}
+            data-tip="查看当前工作区与暂存区的未提交更改"
             onClick={() => setCompareMode('working')}
           >
             {t(locale, 'compareWorking')}
@@ -588,6 +589,7 @@ export function SourceControl({
           <button
             class={`btn-secondary ${compareMode === 'branch' ? 'active' : ''}`}
             style={{ flex: 1, borderColor: compareMode === 'branch' ? 'var(--accent)' : undefined }}
+            data-tip="将当前分支与 main 或任意目标分支做差异对比"
             onClick={() => {
               setCompareMode('branch');
               void runBranchCompare(compareRef);
@@ -619,6 +621,7 @@ export function SourceControl({
             <button
               class="btn-secondary"
               style={{ flex: 1 }}
+              data-tip="对当前项目下所有 Git 子仓库一键执行 git fetch --all --prune"
               disabled={busyRepo !== null}
               onClick={() => void handleBatch('fetch')}
             >
@@ -627,6 +630,7 @@ export function SourceControl({
             <button
               class="btn-secondary"
               style={{ flex: 1 }}
+              data-tip="对当前项目下所有 Git 子仓库一键执行 git pull"
               disabled={busyRepo !== null}
               onClick={() => void handleBatch('pull')}
             >
@@ -635,6 +639,7 @@ export function SourceControl({
             <button
               class="btn-secondary"
               style={{ flex: 1 }}
+              data-tip="将当前项目下所有 Git 子仓库批量切换或新建同名分支"
               disabled={busyRepo !== null}
               onClick={() => setBatchCheckoutOpen(true)}
             >
@@ -854,6 +859,7 @@ export function SourceControl({
                             <button
                               class="btn-success"
                               style={{ flex: 1 }}
+                              data-tip="提交已暂存更改（若未暂存则自动暂存全部，⌘+Enter）"
                               disabled={isBusy || !msg.trim()}
                               onClick={() => void executeCommit(r.repo.path, msg)}
                             >
@@ -861,7 +867,7 @@ export function SourceControl({
                             </button>
                             <button
                               class="btn-secondary"
-                              title={t(locale, 'commitAndPush')}
+                              data-tip={t(locale, 'commitAndPush')}
                               disabled={isBusy || !msg.trim()}
                               onClick={() => void executeCommit(r.repo.path, msg, { pushAfter: true })}
                             >
@@ -869,7 +875,7 @@ export function SourceControl({
                             </button>
                             <button
                               class="btn-secondary"
-                              title={t(locale, 'amend')}
+                              data-tip={t(locale, 'amend')}
                               disabled={isBusy}
                               onClick={() => void executeCommit(r.repo.path, msg, { amend: true })}
                             >
@@ -877,7 +883,7 @@ export function SourceControl({
                             </button>
                             <button
                               class="btn-secondary"
-                              title={t(locale, 'undoCommit')}
+                              data-tip={t(locale, 'undoCommit')}
                               disabled={isBusy}
                               onClick={() => void handleUndoCommit(r.repo.path)}
                             >
@@ -889,6 +895,7 @@ export function SourceControl({
                             <button
                               class="btn-secondary"
                               style={{ flex: 1, fontSize: '11px' }}
+                              data-tip="将当前仓库 Diff 发送给 Antigravity 自动生成规范 Commit 消息"
                               disabled={totalCount === 0}
                               onClick={() => void handleAIWriteCommit(r)}
                             >
@@ -897,7 +904,7 @@ export function SourceControl({
                             <button
                               class="btn-secondary"
                               style={{ fontSize: '11px' }}
-                              title={t(locale, 'aiReviewNewChat')}
+                              data-tip={t(locale, 'aiReviewNewChat')}
                               disabled={totalCount === 0}
                               onClick={() => void handleAIReviewRepo(r, true)}
                             >

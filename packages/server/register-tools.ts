@@ -169,14 +169,24 @@ export function registerAgyStudioCapabilities(
         }
 
         const currentState = state.getState();
+        const active = currentState.projects.find((p) => p.id === currentState.activeProjectId);
+        let initialSnapshot = null;
+        if (active) {
+          try {
+            initialSnapshot = await git.getProjectSnapshot(active);
+          } catch {
+            initialSnapshot = null;
+          }
+        }
+
         const payload: OpenToolResult = {
           workspacePath: resolvedWorkspace,
           tab: args.tab as ActivityTab | undefined,
           file: args.file,
           state: currentState,
+          initialSnapshot,
         };
 
-        const active = currentState.projects.find((p) => p.id === currentState.activeProjectId);
         const summaryText = active
           ? `Opened AGY Studio on project "${active.name}" (${active.roots.join(', ')}).`
           : 'Opened AGY Studio. No project is loaded yet — click "+ Add Project" in the panel.';

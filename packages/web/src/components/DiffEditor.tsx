@@ -363,6 +363,7 @@ export function DiffEditor({
             <button
               class="btn-primary"
               style={{ height: '22px', fontSize: '11px' }}
+              data-tip={t(locale, 'saveTip')}
               disabled={!dirty || saving}
               onClick={() => void handleSave(false)}
             >
@@ -372,6 +373,7 @@ export function DiffEditor({
           <button
             class="btn-secondary"
             style={{ height: '22px', fontSize: '11px' }}
+            data-tip={t(locale, 'diffLayoutTip')}
             onClick={() =>
               onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' })
             }
@@ -381,6 +383,7 @@ export function DiffEditor({
           <button
             class={`btn-secondary ${settings.diffIgnoreWhitespace ? 'active' : ''}`}
             style={{ height: '22px', fontSize: '11px' }}
+            data-tip={t(locale, 'ignoreWsTip')}
             onClick={() => onUpdateSettings({ diffIgnoreWhitespace: !settings.diffIgnoreWhitespace })}
           >
             {t(locale, 'ignoreWhitespace')}
@@ -388,6 +391,7 @@ export function DiffEditor({
           <button
             class={`btn-secondary ${settings.diffCollapseUnchanged ? 'active' : ''}`}
             style={{ height: '22px', fontSize: '11px' }}
+            data-tip={t(locale, 'collapseUnchangedTip')}
             onClick={() => onUpdateSettings({ diffCollapseUnchanged: !settings.diffCollapseUnchanged })}
           >
             {t(locale, 'collapseUnchanged')}
@@ -395,7 +399,7 @@ export function DiffEditor({
           <button
             class="btn-secondary"
             style={{ height: '22px', fontSize: '11px' }}
-            title={t(locale, 'aiReviewDiff')}
+            data-tip={t(locale, 'aiReviewDiff')}
             onClick={() => void handleAIReview(false)}
           >
             ✨ AI
@@ -403,7 +407,7 @@ export function DiffEditor({
           <button
             class="btn-secondary"
             style={{ height: '22px', fontSize: '11px' }}
-            title={t(locale, 'aiReviewNewChat')}
+            data-tip={t(locale, 'aiReviewNewChat')}
             onClick={() => void handleAIReview(true)}
           >
             ✨ New Chat
@@ -411,6 +415,7 @@ export function DiffEditor({
           <button
             class="btn-secondary"
             style={{ height: '22px', fontSize: '11px' }}
+            data-tip={t(locale, 'viewSourceTip')}
             onClick={onOpenSource}
           >
             {t(locale, 'viewSource')}

@@ -286,6 +286,7 @@ export function CodeEditor({
               <button
                 class="btn-primary"
                 style={{ height: '22px', fontSize: '11px' }}
+                data-tip={t(locale, 'saveTip')}
                 disabled={!dirty || saving}
                 onClick={() => void handleSave(false)}
               >
@@ -294,7 +295,7 @@ export function CodeEditor({
               <button
                 class="btn-secondary"
                 style={{ height: '22px', fontSize: '11px' }}
-                title={t(locale, 'quoteSelection')}
+                data-tip={t(locale, 'quoteSelection')}
                 onClick={() => void handleQuoteSelection()}
               >
                 @ ⌘L
@@ -303,7 +304,7 @@ export function CodeEditor({
                 <button
                   class="btn-secondary"
                   style={{ height: '22px', fontSize: '11px' }}
-                  title={t(locale, 'turboLog')}
+                  data-tip={t(locale, 'turboLog')}
                   onClick={() => {
                     if (viewRef.current && fileInfo) {
                       insertTurboConsoleLog(viewRef.current, fileInfo.language, fileName);
@@ -319,6 +320,7 @@ export function CodeEditor({
             <button
               class={`btn-secondary ${previewMode ? 'active' : ''}`}
               style={{ height: '22px', fontSize: '11px' }}
+              data-tip={t(locale, 'viewPreviewTip')}
               onClick={() => setPreviewMode(!previewMode)}
             >
               {previewMode ? t(locale, 'viewSource') : t(locale, 'viewPreview')}
@@ -328,6 +330,7 @@ export function CodeEditor({
             <button
               class="btn-secondary"
               style={{ height: '22px', fontSize: '11px' }}
+              data-tip={t(locale, 'viewDiffTip')}
               onClick={onOpenDiff}
             >
               {t(locale, 'viewDiff')}
@@ -335,7 +338,7 @@ export function CodeEditor({
           )}
           <button
             class="icon-btn"
-            title={t(locale, 'openInNativeView')}
+            data-tip={t(locale, 'openInNativeView')}
             onClick={async () => {
               const ok = await bridge.openInNativeFileView(absPath);
               if (!ok) onToast('Native fileView unavailable in current surface', 'info');

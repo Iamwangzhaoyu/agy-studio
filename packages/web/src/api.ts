@@ -3,7 +3,6 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
-import { z } from 'zod';
 import type { OpenToolResult } from '@shared/types';
 
 export interface HostCapabilitiesSummary {
@@ -15,12 +14,23 @@ export interface HostCapabilitiesSummary {
 
 type ToolResultHandler = (payload: OpenToolResult) => void;
 type ThemeChangeHandler = (theme: 'dark' | 'light') => void;
+type StageHandler = (stage: string) => void;
+
+// Zero-zod StandardSchema passthrough to avoid bundling zod v4 (~300KB) into the webview HTML
+const PASSTHROUGH_SCHEMA = {
+  '~standard': {
+    version: 1 as const,
+    vendor: 'agy-studio',
+    validate: (value: unknown) => ({ value: (value ?? {}) as { isError?: boolean } }),
+  },
+};
 
 class AgyBridge {
   private app: App | null = null;
   private connected = false;
   private toolResultListeners = new Set<ToolResultHandler>();
   private themeListeners = new Set<ThemeChangeHandler>();
+  private stageListeners = new Set<StageHandler>();
   private pendingInitialPayload: OpenToolResult | null = null;
   public capabilities: HostCapabilitiesSummary = {
     canCallServer: false,
@@ -29,12 +39,31 @@ class AgyBridge {
     theme: 'dark',
   };
 
+  private emitStage(stage: string) {
+    for (const fn of this.stageListeners) fn(stage);
+  }
+
+  onStage(cb: StageHandler): () => void {
+    this.stageListeners.add(cb);
+    return () => this.stageListeners.delete(cb);
+  }
+
   async init(): Promise<void> {
     if (this.connected) return;
-    const app = new App({ name: 'AGY Studio', version: '1.1.0' }, {});
+    this.emitStage('正在连接 Antigravity 宿主...');
+    // Disable autoResize & webMcpBridge to avoid layout thrashing and extra startup probing
+    const app = new App(
+      { name: 'AGY Studio', version: '1.1.0' },
+      {},
+      { autoResize: false, webMcpBridge: false },
+    );
     this.app = app;
 
     // Register handlers BEFORE connect() per MCP Apps spec
+    app.ontoolinput = () => {
+      this.emitStage('正在接收工作区上下文...');
+    };
+
     app.ontoolresult = (result) => {
       const parsed = extractStructured<OpenToolResult>(result);
       if (parsed) {
@@ -57,6 +86,7 @@ class AgyBridge {
     try {
       await app.connect();
       this.connected = true;
+      this.emitStage('正在加载项目与文件树...');
       const ctx = app.getHostContext();
       if (ctx?.theme) {
         applyDocumentTheme(ctx.theme);
@@ -70,9 +100,13 @@ class AgyBridge {
       this.capabilities.canUpdateContext = Boolean(caps?.updateModelContext);
       this.capabilities.canSendMessage = Boolean(caps?.message);
     } catch {
-      // Standalone browser preview fallback (not inside MCP Apps host)
+      // Standalone browser preview fallback
       this.connected = false;
     }
+  }
+
+  hasInitialPayload(): boolean {
+    return this.pendingInitialPayload !== null;
   }
 
   onToolResult(cb: ToolResultHandler): () => void {
@@ -103,10 +137,6 @@ class AgyBridge {
     return (data ?? {}) as T;
   }
 
-  /**
-   * Attach a native Antigravity Context Pill without auto-sending.
-   * Gracefully falls back to clipboard copy on global views (where no conversation exists).
-   */
   async attachContextPill(label: string, text: string): Promise<'attached' | 'copied'> {
     if (this.app && this.connected && this.capabilities.canUpdateContext) {
       try {
@@ -130,10 +160,6 @@ class AgyBridge {
     return 'copied';
   }
 
-  /**
-   * Send prompt to owning conversation OR spawn a background conversation in the same project
-   * via `_meta["com.google.antigravity/message"].target = "new"` to avoid polluting main cache.
-   */
   async sendMessageToAI(text: string, targetNew = false): Promise<'sent' | 'copied'> {
     if (this.app && this.connected && this.capabilities.canSendMessage) {
       try {
@@ -156,9 +182,6 @@ class AgyBridge {
     return 'copied';
   }
 
-  /**
-   * Open workspace file in Antigravity's native side-pane fileView tab.
-   */
   async openInNativeFileView(absPath: string): Promise<boolean> {
     if (!this.app || !this.connected) return false;
     try {
@@ -169,9 +192,9 @@ class AgyBridge {
           method: 'com.google.antigravity/toggle-aux-pane',
           params: { tabType: 'fileView', uri },
         },
-        z.object({ isError: z.boolean().optional() }).passthrough(),
+        PASSTHROUGH_SCHEMA as unknown as Parameters<App['request']>[1],
       );
-      return !res?.isError;
+      return !(res as { isError?: boolean })?.isError;
     } catch {
       return false;
     }

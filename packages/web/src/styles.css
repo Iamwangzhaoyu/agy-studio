@@ -347,27 +347,57 @@ button:disabled {
 
 /* Sidebar */
 .sidebar {
-  width: 270px;
-  min-width: 180px;
-  max-width: 520px;
+  width: 240px;
+  min-width: 140px;
+  max-width: 65%;
   background: var(--bg-secondary);
   border-right: 1px solid var(--border-primary);
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  flex-shrink: 0;
 }
 
-.sidebar-resizer {
-  width: 4px;
+.sidebar-resizer,
+.pane-resizer {
+  width: 6px;
   cursor: col-resize;
   background: transparent;
   flex-shrink: 0;
-  margin-left: -2px;
-  z-index: 5;
+  position: relative;
+  z-index: 10;
+  transition: background 0.12s;
 }
 
-.sidebar-resizer:hover {
+.sidebar-resizer {
+  margin-left: -3px;
+  margin-right: -3px;
+}
+
+.pane-resizer {
+  width: 6px;
+  margin-left: -2px;
+  margin-right: -2px;
+}
+
+.sidebar-resizer::after,
+.pane-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background 0.12s;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer.dragging::after,
+.pane-resizer:hover::after,
+.pane-resizer.dragging::after {
   background: var(--accent);
 }
 
@@ -394,59 +424,86 @@ button:disabled {
   padding: 4px 0;
 }
 
-.activity-label {
-  display: none;
-  font-size: 12px;
-  font-weight: 500;
+/* Multi-file Split Editor Container */
+.editor-split-container {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  background: var(--bg-editor);
 }
 
-/* Narrow aux_pane responsive mode (< 720px) */
-@media (max-width: 720px) {
-  .workspace-body {
-    flex-direction: column;
-  }
-  .activity-bar {
-    width: 100%;
-    min-width: 0;
-    height: 36px;
-    flex-direction: row;
-    border-right: none;
-    border-bottom: 1px solid var(--border-primary);
-    padding: 0 8px;
-    gap: 6px;
-    justify-content: flex-start;
-  }
-  .activity-btn {
-    width: auto;
-    height: 26px;
-    padding: 0 10px;
-    gap: 5px;
-  }
-  .activity-label {
-    display: inline;
-  }
-  .activity-badge {
-    position: static;
-    margin-left: 2px;
-  }
-  .activity-btn.active::before {
-    left: 6px;
-    right: 6px;
-    top: auto;
-    bottom: -5px;
-    width: auto;
-    height: 2px;
-  }
-  .sidebar {
-    width: 100% !important;
-    max-width: 100%;
-    height: 44%;
-    border-right: none;
-    border-bottom: 1px solid var(--border-primary);
-  }
-  .sidebar-resizer {
-    display: none;
-  }
+.editor-pane-group {
+  flex: 1;
+  min-width: 140px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  border-top: 2px solid transparent;
+}
+
+.editor-pane-group.focused {
+  border-top-color: var(--accent);
+}
+
+.editor-pane-group.secondary {
+  border-left: 1px solid var(--border-primary);
+}
+
+.editor-tabs-bar-wrap {
+  height: 32px;
+  min-height: 32px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-primary);
+  display: flex;
+  align-items: center;
+  user-select: none;
+}
+
+.editor-tabs-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-subtle);
+}
+
+/* Global Instant Custom Tooltip */
+.agy-tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  max-width: 280px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: #11161d;
+  color: #f0f6fc;
+  border: 1px solid #30363d;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  transform: translateX(-50%);
+}
+
+[data-theme='light'] .agy-tooltip {
+  background: #24292f;
+  color: #ffffff;
+  border-color: #1b1f24;
+}
+
+.agy-tooltip-top {
+  transform: translate(-50%, -100%);
+}
+
+.agy-tooltip-bottom {
+  transform: translate(-50%, 0);
 }
 
 /* ===== Context Menu ===== */
@@ -871,8 +928,8 @@ button:disabled {
 .editor-tabs-bar {
   height: 32px;
   min-height: 32px;
-  background: var(--bg-secondary);
-  border-bottom: 1px solid var(--border-primary);
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   overflow-x: auto;

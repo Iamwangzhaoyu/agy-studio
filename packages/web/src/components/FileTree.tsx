@@ -11,6 +11,7 @@ interface Props {
   activeFilePath: string | null;
   autoReveal: boolean;
   onOpenFile: (absPath: string, repoPath?: string, repoColor?: string) => void;
+  onOpenFileToSide: (absPath: string, repoPath?: string, repoColor?: string) => void;
   onOpenDiff: (absPath: string, relPath: string, repoPath: string, repoName: string, repoColor: string) => void;
   onFindInFolder: (includePath: string) => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
@@ -40,6 +41,7 @@ export function FileTree({
   activeFilePath,
   autoReveal,
   onOpenFile,
+  onOpenFileToSide,
   onOpenDiff,
   onFindInFolder,
   onAttachPath,
@@ -370,18 +372,26 @@ export function FileTree({
           {node.gitStatus && !node.isDir && <span class={`git-badge ${node.gitStatus}`}>{node.gitStatus}</span>}
 
           <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-            {node.isDir && (
+            {node.isDir ? (
               <button
                 class="tab-icon-btn"
-                title={t(locale, 'findInFolder')}
+                data-tip={t(locale, 'findInFolder')}
                 onClick={() => onFindInFolder(relFromProject)}
               >
                 🔍
               </button>
+            ) : (
+              <button
+                class="tab-icon-btn"
+                data-tip={t(locale, 'openToSide')}
+                onClick={() => onOpenFileToSide(node.absPath, repoPath, repoColor)}
+              >
+                ◫
+              </button>
             )}
             <button
               class="tab-icon-btn at-btn"
-              title={t(locale, 'attachFileContext')}
+              data-tip={t(locale, 'attachFileContext')}
               onClick={() => onAttachPath(node.absPath, node.isDir, node.name)}
             >
               @
@@ -547,6 +557,15 @@ export function FileTree({
                 }}
               >
                 📄 {t(locale, 'viewSource')}
+              </button>
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  onOpenFileToSide(ctxMenu.absPath, ctxMenu.repoPath, ctxMenu.repoColor);
+                  setCtxMenu(null);
+                }}
+              >
+                ◫ {t(locale, 'openToSide')}
               </button>
               {ctxMenu.repoPath && (
                 <button

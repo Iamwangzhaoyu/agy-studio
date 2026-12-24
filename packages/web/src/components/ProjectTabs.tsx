@@ -51,18 +51,22 @@ export function ProjectTabs({
                 e.dataTransfer?.setData('text/plain', p.roots.join('\n'));
               }}
               onClick={() => onSelectProject(p.id)}
-              title={p.roots.join('\n')}
+              data-tip={`项目: ${p.name}\n路径: ${p.roots.join('\n')}`}
             >
               <span>{p.name}</span>
-              {badge?.unsaved && <span class="project-tab-dot" title={t(locale, 'unsaved')} />}
+              {badge?.unsaved && <span class="project-tab-dot" data-tip={t(locale, 'unsaved')} />}
               {badge && badge.conflicts > 0 ? (
-                <span class="project-tab-badge conflict">!{badge.conflicts}</span>
+                <span class="project-tab-badge conflict" data-tip={`${badge.conflicts} 个合并冲突`}>
+                  !{badge.conflicts}
+                </span>
               ) : badge && badge.changes > 0 ? (
-                <span class="project-tab-badge">{badge.changes}</span>
+                <span class="project-tab-badge" data-tip={`${badge.changes} 个未提交更改`}>
+                  {badge.changes}
+                </span>
               ) : null}
               <button
                 class="tab-icon-btn at-btn"
-                title={t(locale, 'attachProjectContext')}
+                data-tip={t(locale, 'attachProjectContext')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onAttachProject(p);
@@ -72,7 +76,7 @@ export function ProjectTabs({
               </button>
               <button
                 class="tab-icon-btn"
-                title={t(locale, 'close')}
+                data-tip={`${t(locale, 'close')}项目标签 "${p.name}"`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onCloseProject(p.id);
@@ -84,24 +88,24 @@ export function ProjectTabs({
           );
         })}
 
-        <button class="add-project-btn" onClick={onOpenAddModal}>
+        <button class="add-project-btn" data-tip={t(locale, 'addProjectTip')} onClick={onOpenAddModal}>
           + {t(locale, 'addProject')}
         </button>
       </div>
 
       <div class="project-bar-actions">
-        <button class="icon-btn" onClick={onOpenQuickOpen} title={t(locale, 'quickOpen')}>
+        <button class="icon-btn" onClick={onOpenQuickOpen} data-tip={t(locale, 'quickOpen')}>
           <span class="kbd">⌘P</span>
         </button>
         <button
           class="icon-btn"
           onClick={onToggleLocale}
-          title={t(locale, 'language')}
+          data-tip={t(locale, 'switchLocaleTip')}
           style={{ fontSize: '11px', fontWeight: 600 }}
         >
           {locale === 'zh-CN' ? '中' : 'EN'}
         </button>
-        <button class="icon-btn" onClick={onOpenSettings} title={t(locale, 'settings')}>
+        <button class="icon-btn" onClick={onOpenSettings} data-tip={t(locale, 'openSettingsTip')}>
           <SettingsIcon size={14} />
         </button>
       </div>

@@ -274,4 +274,5 @@ export interface OpenToolResult {
   tab?: ActivityTab;
   file?: string;
   state: PersistedState;
+  initialSnapshot?: ProjectSnapshot | null;
 }
