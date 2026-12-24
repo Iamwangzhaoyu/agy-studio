@@ -17,6 +17,7 @@ import { CodeEditor } from './components/CodeEditor';
 import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
 import { DiffEditor } from './components/DiffEditor';
 import { EditorTabs, type OpenEditorTab } from './components/EditorTabs';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
 import { FilesNavIcon, FolderIcon, GitBranchIcon, SearchNavIcon, XIcon } from './components/Icons';
@@ -88,9 +89,13 @@ export function App(): JSX.Element {
 
   // Bottom Integrated Multi-Terminal Dock (supports create / split / close / resize)
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [terminalHeight, setTerminalHeight] = useState(215);
+  const [creatingTerminal, setCreatingTerminal] = useState(false);
+  const [terminalHeight, setTerminalHeight] = useState(225);
   const [terminalGroups, setTerminalGroups] = useState<TerminalGroup[]>([]);
   const [activeTermGroupId, setActiveTermGroupId] = useState<string | null>(null);
+  const terminalGroupsRef = useRef<TerminalGroup[]>([]);
+  terminalGroupsRef.current = terminalGroups;
+  const settingsSeqRef = useRef(0);
 
   // Modals, confirm dialog & drawers
   const [confirmRequest, setConfirmRequest] = useState<ConfirmDialogRequest | null>(null);
@@ -563,18 +568,22 @@ export function App(): JSX.Element {
   };
 
   const handleUpdateSettings = async (patch: Partial<EditorFeatureSettings>) => {
+    const seq = ++settingsSeqRef.current;
     setPersisted((prev) => ({ ...prev, settings: { ...prev.settings, ...patch } }));
     try {
       const res = await bridge.callTool<{ state: PersistedState }>('agy_update_settings', { patch });
-      if (res.state) setPersisted(res.state);
+      // Ignore stale responses from earlier rapid toggles so theme/locale never snaps back
+      if (seq === settingsSeqRef.current && res.state) {
+        setPersisted(res.state);
+      }
     } catch {
       // keep optimistic UI
     }
   };
 
-  // Circular Reveal Theme Switch (Note #8)
+  // Safe macOS-style Circular Reveal Theme Switch (synchronous DOM theme sync + try/catch guard)
   const handleToggleThemeReveal = (e: MouseEvent) => {
-    const nextTheme = isDark ? 'light' : 'dark';
+    const nextTheme: 'dark' | 'light' = isDark ? 'light' : 'dark';
     const nextSyntax =
       nextTheme === 'light' && settings.syntaxTheme.includes('dark')
         ? 'github-light-default'
@@ -583,21 +592,29 @@ export function App(): JSX.Element {
           : settings.syntaxTheme;
 
     const apply = () => {
+      document.documentElement.setAttribute('data-theme', nextTheme);
       void handleUpdateSettings({ theme: nextTheme, syntaxTheme: nextSyntax });
     };
 
-    const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished?: Promise<unknown> };
+    };
     if (typeof doc.startViewTransition === 'function') {
-      const x = e.clientX;
-      const y = e.clientY;
-      const r = Math.hypot(
-        Math.max(x, window.innerWidth - x),
-        Math.max(y, window.innerHeight - y),
-      );
-      document.documentElement.style.setProperty('--reveal-x', `${x}px`);
-      document.documentElement.style.setProperty('--reveal-y', `${y}px`);
-      document.documentElement.style.setProperty('--reveal-r', `${Math.ceil(r)}px`);
-      doc.startViewTransition(apply);
+      try {
+        const x = e.clientX || window.innerWidth - 60;
+        const y = e.clientY || 18;
+        const r = Math.hypot(
+          Math.max(x, window.innerWidth - x),
+          Math.max(y, window.innerHeight - y),
+        );
+        document.documentElement.style.setProperty('--reveal-x', `${x}px`);
+        document.documentElement.style.setProperty('--reveal-y', `${y}px`);
+        document.documentElement.style.setProperty('--reveal-r', `${Math.ceil(r)}px`);
+        const vt = doc.startViewTransition(apply);
+        vt?.finished?.catch(() => {});
+      } catch {
+        apply();
+      }
     } else {
       apply();
     }
@@ -801,23 +818,27 @@ export function App(): JSX.Element {
   const createTerminalPane = async (cwd?: string): Promise<TerminalPaneState | null> => {
     try {
       const targetCwd = cwd || activeProject?.roots[0];
-      const res = await bridge.callTool<{ session: TerminalSessionInfo }>('agy_term_create', {
+      const res = await bridge.callTool<{ session: Partial<TerminalSessionInfo> }>('agy_term_create', {
         cwd: targetCwd,
         cols: 100,
         rows: 22,
       });
       const s = res.session;
+      if (!s || !s.id) {
+        throw new Error('后端未返回有效的终端会话 ID');
+      }
+      const resolvedCwd = s.cwd || targetCwd || '';
       return {
         sessionId: s.id,
-        title: s.title,
-        cwd: s.cwd,
-        mode: s.mode,
-        shellName: s.shellName,
+        title: s.title || resolvedCwd.split(/[\\/]/).pop() || 'Terminal',
+        cwd: resolvedCwd,
+        mode: s.mode === 'pty' ? 'pty' : 'pipe',
+        shellName: s.shellName || 'zsh',
         processTitle: s.processTitle,
         fontFamily: s.fontFamily,
-        running: s.running,
-        exitCode: s.exitCode,
-        seq: s.seq,
+        running: typeof s.running === 'boolean' ? s.running : true,
+        exitCode: s.exitCode ?? null,
+        seq: typeof s.seq === 'number' ? s.seq : 0,
       };
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error');
@@ -827,54 +848,62 @@ export function App(): JSX.Element {
 
   const handleOpenTerminal = async (dirPath?: string) => {
     setTerminalOpen(true);
-    const pane = await createTerminalPane(dirPath);
-    if (!pane) return;
-    const gid = `tgrp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setTerminalGroups((prev) => [...prev, { id: gid, panes: [pane], focusedSessionId: pane.sessionId }]);
-    setActiveTermGroupId(gid);
+    setCreatingTerminal(true);
+    try {
+      const pane = await createTerminalPane(dirPath);
+      if (!pane) return;
+      const gid = `tgrp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setTerminalGroups((prev) => [...prev, { id: gid, panes: [pane], focusedSessionId: pane.sessionId }]);
+      setActiveTermGroupId(gid);
+    } finally {
+      setCreatingTerminal(false);
+    }
   };
 
   const handleSplitTerminal = async (groupId: string, cwd?: string) => {
     setTerminalOpen(true);
-    const pane = await createTerminalPane(cwd);
-    if (!pane) return;
-    setTerminalGroups((prev) =>
-      prev.map((g) =>
-        g.id === groupId
-          ? { ...g, panes: [...g.panes, pane], focusedSessionId: pane.sessionId }
-          : g,
-      ),
-    );
-    setActiveTermGroupId(groupId);
+    setCreatingTerminal(true);
+    try {
+      const pane = await createTerminalPane(cwd);
+      if (!pane) return;
+      setTerminalGroups((prev) =>
+        prev.map((g) =>
+          g.id === groupId
+            ? { ...g, panes: [...g.panes, pane], focusedSessionId: pane.sessionId }
+            : g,
+        ),
+      );
+      setActiveTermGroupId(groupId);
+    } finally {
+      setCreatingTerminal(false);
+    }
   };
 
   const handleCloseTerminalPane = (groupId: string, sessionId: string) => {
     void bridge.callTool('agy_term_close', { sessionId }).catch(() => {});
-    setTerminalGroups((prev) => {
-      const next: TerminalGroup[] = [];
-      for (const g of prev) {
-        if (g.id !== groupId) {
-          next.push(g);
-          continue;
-        }
-        const rem = g.panes.filter((p) => p.sessionId !== sessionId);
-        if (rem.length > 0) {
-          next.push({
-            ...g,
-            panes: rem,
-            focusedSessionId:
-              g.focusedSessionId === sessionId ? rem[rem.length - 1].sessionId : g.focusedSessionId,
-          });
-        }
+    const next: TerminalGroup[] = [];
+    for (const g of terminalGroupsRef.current) {
+      if (g.id !== groupId) {
+        next.push(g);
+        continue;
       }
-      if (next.length === 0) {
-        setTerminalOpen(false);
-        setActiveTermGroupId(null);
-      } else if (!next.some((g) => g.id === activeTermGroupId)) {
-        setActiveTermGroupId(next[next.length - 1].id);
+      const rem = g.panes.filter((p) => p.sessionId !== sessionId);
+      if (rem.length > 0) {
+        next.push({
+          ...g,
+          panes: rem,
+          focusedSessionId:
+            g.focusedSessionId === sessionId ? rem[rem.length - 1].sessionId : g.focusedSessionId,
+        });
       }
-      return next;
-    });
+    }
+    setTerminalGroups(next);
+    if (next.length === 0) {
+      setTerminalOpen(false);
+      setActiveTermGroupId(null);
+    } else if (!next.some((g) => g.id === activeTermGroupId)) {
+      setActiveTermGroupId(next[next.length - 1].id);
+    }
   };
 
   const handleUpdateTerminalPane = (
@@ -895,7 +924,7 @@ export function App(): JSX.Element {
       return;
     }
     setTerminalOpen(true);
-    if (terminalGroups.length === 0) {
+    if (terminalGroupsRef.current.length === 0 && !creatingTerminal) {
       await handleOpenTerminal(activeProject?.roots[0]);
     }
   };
@@ -1232,68 +1261,72 @@ export function App(): JSX.Element {
             </div>
           </div>
         ) : activeTab.kind === 'edit' ? (
-          <CodeEditor
-            key={`${pane}:${activeTab.key}`}
-            locale={locale}
-            absPath={activeTab.absPath}
-            relPath={activeTab.relPath}
-            repoPath={activeTab.repoPath}
-            jumpLine={activeTab.jumpLine}
-            reloadNonce={reloadNonce}
-            isDark={isDark}
-            settings={settings}
-            onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
-            onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
-            onSaved={() => void refreshProjectSnapshot(activeProject.id)}
-            onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
-            onOpenDiff={
-              activeTab.repoPath
-                ? () =>
-                    openEditorTab(
-                      activeProject.id,
-                      {
-                        key: `diff:working::${activeTab.absPath}`,
-                        kind: 'diff',
-                        absPath: activeTab.absPath,
-                        relPath: activeTab.relPath,
-                        fileName: activeTab.fileName,
-                        repoPath: activeTab.repoPath,
-                        repoName: activeTab.repoName,
-                        repoColor: activeTab.repoColor,
-                        diffMode: 'working',
-                      },
-                      pane,
-                    )
-                : undefined
-            }
-            onRequestConfirm={setConfirmRequest}
-            onToast={showToast}
-          />
+          <ErrorBoundary name="代码编辑器">
+            <CodeEditor
+              key={`${pane}:${activeTab.key}`}
+              locale={locale}
+              absPath={activeTab.absPath}
+              relPath={activeTab.relPath}
+              repoPath={activeTab.repoPath}
+              jumpLine={activeTab.jumpLine}
+              reloadNonce={reloadNonce}
+              isDark={isDark}
+              settings={settings}
+              onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
+              onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
+              onSaved={() => void refreshProjectSnapshot(activeProject.id)}
+              onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
+              onOpenDiff={
+                activeTab.repoPath
+                  ? () =>
+                      openEditorTab(
+                        activeProject.id,
+                        {
+                          key: `diff:working::${activeTab.absPath}`,
+                          kind: 'diff',
+                          absPath: activeTab.absPath,
+                          relPath: activeTab.relPath,
+                          fileName: activeTab.fileName,
+                          repoPath: activeTab.repoPath,
+                          repoName: activeTab.repoName,
+                          repoColor: activeTab.repoColor,
+                          diffMode: 'working',
+                        },
+                        pane,
+                      )
+                  : undefined
+              }
+              onRequestConfirm={setConfirmRequest}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         ) : (
-          <DiffEditor
-            key={`${pane}:${activeTab.key}`}
-            locale={locale}
-            repoPath={activeTab.repoPath || ''}
-            relPath={activeTab.relPath}
-            absPath={activeTab.absPath}
-            mode={activeTab.diffMode || 'working'}
-            compareRef={activeTab.compareRef}
-            reloadNonce={reloadNonce}
-            isDark={isDark}
-            settings={settings}
-            onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
-            onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
-            onMutated={() => {
-              void refreshProjectSnapshot(activeProject.id);
-              triggerReloadOpenEditors();
-            }}
-            onOpenSource={() =>
-              handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, undefined, pane)
-            }
-            onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
-            onRequestConfirm={setConfirmRequest}
-            onToast={showToast}
-          />
+          <ErrorBoundary name="Diff 对比视图">
+            <DiffEditor
+              key={`${pane}:${activeTab.key}`}
+              locale={locale}
+              repoPath={activeTab.repoPath || ''}
+              relPath={activeTab.relPath}
+              absPath={activeTab.absPath}
+              mode={activeTab.diffMode || 'working'}
+              compareRef={activeTab.compareRef}
+              reloadNonce={reloadNonce}
+              isDark={isDark}
+              settings={settings}
+              onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
+              onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
+              onMutated={() => {
+                void refreshProjectSnapshot(activeProject.id);
+                triggerReloadOpenEditors();
+              }}
+              onOpenSource={() =>
+                handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, undefined, pane)
+              }
+              onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
+              onRequestConfirm={setConfirmRequest}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         )}
       </div>
     );
@@ -1446,6 +1479,7 @@ export function App(): JSX.Element {
                   </button>
                 </div>
 
+                <ErrorBoundary name="侧边栏" compact>
                 {currentRuntime.activity === 'files' && (
                   <FileTree
                     locale={locale}
@@ -1518,6 +1552,7 @@ export function App(): JSX.Element {
                     onToast={showToast}
                   />
                 )}
+                </ErrorBoundary>
               </aside>
 
               <div
@@ -1558,40 +1593,43 @@ export function App(): JSX.Element {
             </main>
 
             {(terminalOpen || terminalGroups.length > 0) && (
-              <TerminalPanel
-                locale={locale}
-                isDark={isDark}
-                visible={terminalOpen}
-                groups={terminalGroups}
-                activeGroupId={activeTermGroupId}
-                height={terminalHeight}
-                onStartResize={startTerminalResize}
-                onSelectGroup={(gid) => setActiveTermGroupId(gid)}
-                onFocusPane={(gid, sid) =>
-                  setTerminalGroups((prev) =>
-                    prev.map((g) => (g.id === gid ? { ...g, focusedSessionId: sid } : g)),
-                  )
-                }
-                onNewTerminal={(cwd) => void handleOpenTerminal(cwd)}
-                onSplitTerminal={(gid, cwd) => void handleSplitTerminal(gid, cwd)}
-                onClosePane={handleCloseTerminalPane}
-                onOpenExternal={(cwd) => void handleOpenExternalTerminal(cwd)}
-                onUpdatePane={handleUpdateTerminalPane}
-                onAttachText={async (label, text) => {
-                  const res = await bridge.attachContextPill(label, text);
-                  showToast(
-                    res === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'),
-                    'success',
-                  );
-                }}
-                onCommandFinished={() => {
-                  if (activeProject) {
-                    void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
+              <ErrorBoundary name="内置终端" compact>
+                <TerminalPanel
+                  locale={locale}
+                  isDark={isDark}
+                  visible={terminalOpen}
+                  creating={creatingTerminal}
+                  groups={terminalGroups}
+                  activeGroupId={activeTermGroupId}
+                  height={terminalHeight}
+                  onStartResize={startTerminalResize}
+                  onSelectGroup={(gid) => setActiveTermGroupId(gid)}
+                  onFocusPane={(gid, sid) =>
+                    setTerminalGroups((prev) =>
+                      prev.map((g) => (g.id === gid ? { ...g, focusedSessionId: sid } : g)),
+                    )
                   }
-                }}
-                onHidePanel={() => setTerminalOpen(false)}
-                onToast={showToast}
-              />
+                  onNewTerminal={(cwd) => void handleOpenTerminal(cwd)}
+                  onSplitTerminal={(gid, cwd) => void handleSplitTerminal(gid, cwd)}
+                  onClosePane={handleCloseTerminalPane}
+                  onOpenExternal={(cwd) => void handleOpenExternalTerminal(cwd)}
+                  onUpdatePane={handleUpdateTerminalPane}
+                  onAttachText={async (label, text) => {
+                    const res = await bridge.attachContextPill(label, text);
+                    showToast(
+                      res === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'),
+                      'success',
+                    );
+                  }}
+                  onCommandFinished={() => {
+                    if (activeProject) {
+                      void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
+                    }
+                  }}
+                  onHidePanel={() => setTerminalOpen(false)}
+                  onToast={showToast}
+                />
+              </ErrorBoundary>
             )}
           </div>
         </div>
@@ -1668,42 +1706,44 @@ export function App(): JSX.Element {
       )}
 
       {settingsOpen && (
-        <SettingsDrawer
-          locale={locale}
-          settings={settings}
-          activeProject={activeProject}
-          onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
-          onAddRoot={() => {
-            setSettingsOpen(false);
-            setAddModalMode('append-root');
-            setPathInput('');
-            setAddModalOpen(true);
-          }}
-          onRemoveRoot={(dirPath) => {
-            if (!activeProject) return;
-            setConfirmRequest({
-              title: '确认移除项目目录',
-              message: `确定将目录 "${dirPath}" 从项目 "${activeProject.name}" 中移除吗？（不会删除本地磁盘文件）`,
-              confirmLabel: '确认移除',
-              danger: false,
-              onConfirm: async () => {
-                try {
-                  const res = await bridge.callTool<{ state: PersistedState }>('agy_remove_root', {
-                    projectId: activeProject.id,
-                    dirPath,
-                  });
-                  if (res.state) {
-                    setPersisted(res.state);
-                    await refreshProjectSnapshot(activeProject.id, true);
+        <ErrorBoundary name="设置抽屉" compact>
+          <SettingsDrawer
+            locale={locale}
+            settings={settings}
+            activeProject={activeProject}
+            onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
+            onAddRoot={() => {
+              setSettingsOpen(false);
+              setAddModalMode('append-root');
+              setPathInput('');
+              setAddModalOpen(true);
+            }}
+            onRemoveRoot={(dirPath) => {
+              if (!activeProject) return;
+              setConfirmRequest({
+                title: '确认移除项目目录',
+                message: `确定将目录 "${dirPath}" 从项目 "${activeProject.name}" 中移除吗？（不会删除本地磁盘文件）`,
+                confirmLabel: '确认移除',
+                danger: false,
+                onConfirm: async () => {
+                  try {
+                    const res = await bridge.callTool<{ state: PersistedState }>('agy_remove_root', {
+                      projectId: activeProject.id,
+                      dirPath,
+                    });
+                    if (res.state) {
+                      setPersisted(res.state);
+                      await refreshProjectSnapshot(activeProject.id, true);
+                    }
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : String(err), 'error');
                   }
-                } catch (err) {
-                  showToast(err instanceof Error ? err.message : String(err), 'error');
-                }
-              },
-            });
-          }}
-          onClose={() => setSettingsOpen(false)}
-        />
+                },
+              });
+            }}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </ErrorBoundary>
       )}
 
       {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}

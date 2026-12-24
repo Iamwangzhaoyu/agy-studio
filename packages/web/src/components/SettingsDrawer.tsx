@@ -62,88 +62,98 @@ export function SettingsDrawer({
         </div>
 
         <div class="modal-body" style={{ flex: 1 }}>
-          <div class="toggle-row">
-            <span>{t(locale, 'language')}</span>
-            <select
-              class="sc-input"
-              style={{ width: '160px' }}
-              value={settings.locale}
-              onChange={(e) =>
-                onUpdateSettings({ locale: (e.target as HTMLSelectElement).value as Locale })
-              }
-            >
-              <option value="zh-CN">简体中文</option>
-              <option value="en-US">English</option>
-            </select>
+          <div class="settings-section-title">
+            {locale === 'zh-CN' ? '外观与编辑器' : 'Appearance & Editor'}
           </div>
-
-          <div class="toggle-row">
-            <span>{t(locale, 'theme')}</span>
-            <select
-              class="sc-input"
-              style={{ width: '160px' }}
-              value={settings.theme}
-              onChange={(e) =>
-                onUpdateSettings({ theme: (e.target as HTMLSelectElement).value as ThemeMode })
-              }
-            >
-              <option value="auto">{t(locale, 'themeAuto')}</option>
-              <option value="dark">深色界面 (Dark)</option>
-              <option value="light">浅色界面 (Light)</option>
-            </select>
-          </div>
-
-          <div class="toggle-row">
-            <span>{locale === 'zh-CN' ? '代码语法高亮' : 'Syntax Highlighting'}</span>
-            <select
-              class="sc-input"
-              style={{ width: '195px' }}
-              value={settings.syntaxTheme || 'github-dark-default'}
-              onChange={(e) =>
-                onUpdateSettings({
-                  syntaxTheme: (e.target as HTMLSelectElement).value as SyntaxThemeId,
-                })
-              }
-            >
-              {SYNTAX_THEME_LIST.map((th) => (
-                <option key={th.id} value={th.id}>
-                  {th.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div class="toggle-row">
-            <span>{locale === 'zh-CN' ? '编辑器字号 (px)' : 'Font Size (px)'}</span>
-            <input
-              type="number"
-              class="sc-input"
-              style={{ width: '76px' }}
-              min={11}
-              max={20}
-              value={settings.fontSize}
-              onChange={(e) =>
-                onUpdateSettings({ fontSize: Number((e.target as HTMLInputElement).value) || 13 })
-              }
-            />
-          </div>
-
-          <div style={{ marginTop: '10px', fontWeight: 600, color: 'var(--text-secondary)' }}>
-            {t(locale, 'cursorFeatures')}
-          </div>
-
-          {FEATURE_TOGGLES.map((item) => (
-            <label key={item.key} class="toggle-row" style={{ cursor: 'pointer' }}>
-              <span>{t(locale, item.label)}</span>
-              <input
-                type="checkbox"
-                checked={Boolean(settings[item.key])}
+          <div class="settings-card">
+            <div class="toggle-row">
+              <span>{t(locale, 'language')}</span>
+              <select
+                class="sc-input"
+                style={{ width: '165px' }}
+                value={settings.locale}
                 onChange={(e) =>
-                  onUpdateSettings({ [item.key]: (e.target as HTMLInputElement).checked })
+                  onUpdateSettings({ locale: (e.target as HTMLSelectElement).value as Locale })
+                }
+              >
+                <option value="zh-CN">简体中文</option>
+                <option value="en-US">English</option>
+              </select>
+            </div>
+
+            <div class="toggle-row">
+              <span>{t(locale, 'theme')}</span>
+              <select
+                class="sc-input"
+                style={{ width: '165px' }}
+                value={settings.theme}
+                onChange={(e) =>
+                  onUpdateSettings({ theme: (e.target as HTMLSelectElement).value as ThemeMode })
+                }
+              >
+                <option value="auto">{t(locale, 'themeAuto')}</option>
+                <option value="dark">深色毛玻璃 (Dark)</option>
+                <option value="light">浅色毛玻璃 (Light)</option>
+              </select>
+            </div>
+
+            <div class="toggle-row">
+              <span>{locale === 'zh-CN' ? '代码语法高亮' : 'Syntax Highlighting'}</span>
+              <select
+                class="sc-input"
+                style={{ width: '195px' }}
+                value={settings.syntaxTheme || 'github-dark-default'}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    syntaxTheme: (e.target as HTMLSelectElement).value as SyntaxThemeId,
+                  })
+                }
+              >
+                {SYNTAX_THEME_LIST.map((th) => (
+                  <option key={th.id} value={th.id}>
+                    {th.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div class="toggle-row">
+              <span>{locale === 'zh-CN' ? '编辑器字号 (px)' : 'Font Size (px)'}</span>
+              <input
+                type="number"
+                class="sc-input"
+                style={{ width: '76px' }}
+                min={11}
+                max={20}
+                value={settings.fontSize}
+                onChange={(e) =>
+                  onUpdateSettings({ fontSize: Number((e.target as HTMLInputElement).value) || 13 })
                 }
               />
-            </label>
-          ))}
+            </div>
+          </div>
+
+          <div class="settings-section-title">{t(locale, 'cursorFeatures')}</div>
+          <div class="settings-card">
+            {FEATURE_TOGGLES.map((item) => {
+              const checked = Boolean(settings[item.key]);
+              return (
+                <label key={item.key} class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
+                  <span>{t(locale, item.label)}</span>
+                  <span class={`mac-switch ${checked ? 'on' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        onUpdateSettings({ [item.key]: (e.target as HTMLInputElement).checked })
+                      }
+                    />
+                    <span class="mac-switch-thumb" />
+                  </span>
+                </label>
+              );
+            })}
+          </div>
 
           {activeProject && (
             <div style={{ marginTop: '12px' }}>

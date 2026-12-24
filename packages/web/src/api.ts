@@ -1,6 +1,5 @@
 import {
   App,
-  applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import type { OpenToolResult } from '@shared/types';
@@ -114,7 +113,8 @@ class AgyBridge {
 
     app.onhostcontextchanged = (ctx) => {
       if (ctx.theme) {
-        applyDocumentTheme(ctx.theme);
+        // Never overwrite user's explicit light/dark preference directly on <html>;
+        // notify App.tsx so it applies hostTheme ONLY when settings.theme === 'auto'.
         this.capabilities.theme = ctx.theme === 'light' ? 'light' : 'dark';
         for (const fn of this.themeListeners) fn(this.capabilities.theme);
       }
@@ -129,7 +129,6 @@ class AgyBridge {
       this.emitStage('已连接宿主，正在探测当前项目与文件树...', 72, 2);
       const ctx = app.getHostContext();
       if (ctx?.theme) {
-        applyDocumentTheme(ctx.theme);
         this.capabilities.theme = ctx.theme === 'light' ? 'light' : 'dark';
       }
       if (ctx?.styles?.variables) {

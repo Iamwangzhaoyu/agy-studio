@@ -30,6 +30,7 @@ interface Props {
   locale: Locale;
   isDark: boolean;
   visible: boolean;
+  creating?: boolean;
   groups: TerminalGroup[];
   activeGroupId: string | null;
   height: number;
@@ -48,52 +49,52 @@ interface Props {
 }
 
 const DARK_XTERM_THEME: ITheme = {
-  background: '#0a0d12',
+  background: '#0b0e14',
   foreground: '#e6edf3',
-  cursor: '#e6edf3',
-  cursorAccent: '#0a0d12',
-  selectionBackground: 'rgba(56, 189, 248, 0.34)',
-  selectionInactiveBackground: 'rgba(56, 189, 248, 0.18)',
-  black: '#161b22',
-  red: '#ff7b72',
-  green: '#3fb950',
-  yellow: '#d29922',
-  blue: '#58a6ff',
-  magenta: '#bc8cff',
-  cyan: '#39c5cf',
-  white: '#d0d7de',
-  brightBlack: '#6e7681',
-  brightRed: '#ffa198',
-  brightGreen: '#56d364',
-  brightYellow: '#e3b341',
+  cursor: '#58a6ff',
+  cursorAccent: '#0b0e14',
+  selectionBackground: 'rgba(10, 132, 255, 0.34)',
+  selectionInactiveBackground: 'rgba(10, 132, 255, 0.18)',
+  black: '#1c2128',
+  red: '#ff6e67',
+  green: '#4cc38a',
+  yellow: '#f0c674',
+  blue: '#4da3ff',
+  magenta: '#c586ff',
+  cyan: '#56d4dd',
+  white: '#d8dee9',
+  brightBlack: '#768390',
+  brightRed: '#ff938a',
+  brightGreen: '#6ee7b7',
+  brightYellow: '#fde047',
   brightBlue: '#79c0ff',
-  brightMagenta: '#d2a8ff',
-  brightCyan: '#56d4dd',
-  brightWhite: '#f0f6fc',
+  brightMagenta: '#d8b4fe',
+  brightCyan: '#67e8f9',
+  brightWhite: '#f8fafc',
 };
 
 const LIGHT_XTERM_THEME: ITheme = {
-  background: '#ffffff',
-  foreground: '#1f2328',
-  cursor: '#0969da',
-  cursorAccent: '#ffffff',
-  selectionBackground: 'rgba(9, 105, 218, 0.22)',
-  black: '#24292f',
-  red: '#cf222e',
-  green: '#1a7f37',
-  yellow: '#9a6700',
-  blue: '#0969da',
-  magenta: '#8250df',
-  cyan: '#1b7c83',
-  white: '#6e7781',
-  brightBlack: '#57606a',
-  brightRed: '#a40e26',
-  brightGreen: '#2da44e',
-  brightYellow: '#bf8700',
-  brightBlue: '#218bff',
-  brightMagenta: '#a475f9',
-  brightCyan: '#3192aa',
-  brightWhite: '#8c959f',
+  background: '#fbfcfe',
+  foreground: '#1d1d1f',
+  cursor: '#007aff',
+  cursorAccent: '#fbfcfe',
+  selectionBackground: 'rgba(0, 122, 255, 0.2)',
+  black: '#1d1d1f',
+  red: '#d70015',
+  green: '#1e8e3e',
+  yellow: '#b25000',
+  blue: '#007aff',
+  magenta: '#8944ab',
+  cyan: '#0071a4',
+  white: '#6e6e73',
+  brightBlack: '#86868b',
+  brightRed: '#ff3b30',
+  brightGreen: '#34c759',
+  brightYellow: '#ff9500',
+  brightBlue: '#0a84ff',
+  brightMagenta: '#af52de',
+  brightCyan: '#32ade6',
+  brightWhite: '#aeaeb2',
 };
 
 function XtermPane({
@@ -129,8 +130,11 @@ function XtermPane({
   const seqRef = useRef(0);
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const writeBufRef = useRef('');
+  const pipeLineRef = useRef('');
   const writeFlushTimerRef = useRef<number | null>(null);
   const gitRefreshTimerRef = useRef<number | null>(null);
+  const modeRef = useRef<'pty' | 'pipe'>(pane.mode === 'pty' ? 'pty' : 'pipe');
+  modeRef.current = pane.mode === 'pty' ? 'pty' : 'pipe';
   const [selectedText, setSelectedText] = useState('');
 
   // Flush queued keystrokes to PTY session
@@ -148,7 +152,45 @@ function XtermPane({
     }
   };
 
+  // Fallback line-buffered command execution when running in legacy pipe mode (e.g. old server before restart)
+  const handlePipeData = (data: string) => {
+    const term = termRef.current;
+    for (let i = 0; i < data.length; i++) {
+      const ch = data[i];
+      if (ch === '\x03') {
+        pipeLineRef.current = '';
+        term?.write('^C\r\n$ ');
+        void bridge.callTool('agy_term_interrupt', { sessionId: pane.sessionId }).catch(() => {});
+      } else if (ch === '\r' || ch === '\n') {
+        const cmd = pipeLineRef.current;
+        pipeLineRef.current = '';
+        term?.write('\r\n');
+        if (cmd.trim()) {
+          void bridge
+            .callTool('agy_term_exec', { sessionId: pane.sessionId, command: cmd })
+            .catch((err) => onToast(err instanceof Error ? err.message : String(err), 'error'));
+          if (gitRefreshTimerRef.current) window.clearTimeout(gitRefreshTimerRef.current);
+          gitRefreshTimerRef.current = window.setTimeout(() => onCommandFinished(), 900);
+        } else {
+          term?.write('$ ');
+        }
+      } else if (ch === '\x7f' || ch === '\b') {
+        if (pipeLineRef.current.length > 0) {
+          pipeLineRef.current = pipeLineRef.current.slice(0, -1);
+          term?.write('\b \b');
+        }
+      } else if (ch >= ' ') {
+        pipeLineRef.current += ch;
+        term?.write(ch);
+      }
+    }
+  };
+
   const enqueueInput = (data: string) => {
+    if (modeRef.current !== 'pty') {
+      handlePipeData(data);
+      return;
+    }
     writeBufRef.current += data;
     const isImmediate =
       data.includes('\r') ||
@@ -188,6 +230,7 @@ function XtermPane({
       fit.fit();
       const { cols, rows } = term;
       if (
+        modeRef.current === 'pty' &&
         cols >= 20 &&
         rows >= 4 &&
         (cols !== lastSizeRef.current.cols || rows !== lastSizeRef.current.rows)
@@ -343,35 +386,39 @@ function XtermPane({
           });
           if (cancelled || !res.poll) break;
           const p = res.poll;
-          seqRef.current = p.seq;
+          seqRef.current = typeof p.seq === 'number' ? p.seq : seqRef.current;
           if (p.chunk) {
             idleTicks = 0;
-            termRef.current?.write(p.chunk);
+            const out = modeRef.current === 'pty' ? p.chunk : p.chunk.replace(/\r?\n/g, '\r\n');
+            termRef.current?.write(out);
           } else {
             idleTicks = Math.min(10, idleTicks + 1);
           }
           onUpdatePane((prev) => {
-            const nextTitle = p.cwd.split(/[\\/]/).pop() || prev.title;
+            const safeCwd = typeof p.cwd === 'string' && p.cwd ? p.cwd : prev.cwd;
+            const nextTitle = safeCwd.split(/[\\/]/).pop() || prev.title;
+            const nextRunning = typeof p.running === 'boolean' ? p.running : prev.running;
+            const nextExit = p.exitCode !== undefined ? p.exitCode : prev.exitCode;
             if (
-              prev.cwd === p.cwd &&
-              prev.running === p.running &&
-              prev.exitCode === p.exitCode &&
+              prev.cwd === safeCwd &&
+              prev.running === nextRunning &&
+              prev.exitCode === nextExit &&
               prev.processTitle === p.processTitle &&
-              prev.seq === p.seq
+              prev.seq === seqRef.current
             ) {
               return prev;
             }
             return {
               ...prev,
-              cwd: p.cwd,
+              cwd: safeCwd,
               title: nextTitle,
-              running: p.running,
-              exitCode: p.exitCode,
+              running: nextRunning,
+              exitCode: nextExit,
               processTitle: p.processTitle,
-              seq: p.seq,
+              seq: seqRef.current,
             };
           });
-          if (!p.running) {
+          if (modeRef.current === 'pty' && p.running === false) {
             break;
           }
           if (!p.chunk && idleTicks >= 4) {
@@ -399,7 +446,9 @@ function XtermPane({
     }
   };
 
-  const shortCwd = pane.cwd.split(/[\\/]/).slice(-2).join('/') || pane.cwd;
+  const safeCwd = pane.cwd || '';
+  const safeShell = pane.shellName || 'zsh';
+  const shortCwd = safeCwd.split(/[\\/]/).slice(-2).join('/') || safeCwd || 'Terminal';
 
   return (
     <div
@@ -409,9 +458,12 @@ function XtermPane({
       }}
     >
       <div class="term-pane-bar">
-        <span class="term-cwd" data-tip={`${pane.cwd} (${pane.mode === 'pty' ? '交互式 PTY · 已加载本机 Shell 配置' : '兼容管道模式'})`}>
+        <span
+          class="term-cwd"
+          data-tip={`${safeCwd} (${pane.mode === 'pty' ? '交互式 PTY · 已加载本机 Shell / Powerlevel10k 配置' : '兼容管道模式 · 重启插件后自动升级为真 PTY iTerm 终端'})`}
+        >
           {pane.running && <span class="term-run-dot" />}
-          <span class="term-shell-pill">{pane.shellName}</span>
+          <span class="term-shell-pill">{safeShell}</span>
           <span>{shortCwd}</span>
           {!pane.running && pane.exitCode !== null && (
             <span style={{ color: pane.exitCode === 0 ? 'var(--text-muted)' : 'var(--danger)', marginLeft: '4px' }}>
@@ -487,6 +539,7 @@ export function TerminalPanel({
   locale,
   isDark,
   visible,
+  creating = false,
   groups,
   activeGroupId,
   height,
@@ -529,11 +582,18 @@ export function TerminalPanel({
           <span class="terminal-badge-title">
             <TerminalIcon size={13} />
             <span>{locale === 'zh-CN' ? '终端' : 'Terminal'}</span>
-            {focusedPane?.mode === 'pty' && (
+            {focusedPane?.mode === 'pty' ? (
               <span class="term-pty-tag" data-tip="真交互式 PTY 终端：已自动加载您的 ~/.zshrc、Powerlevel10k 皮肤与命令补全">
                 PTY
               </span>
-            )}
+            ) : focusedPane ? (
+              <span
+                class="term-pty-tag compat"
+                data-tip="检测到后台 MCP 进程仍为旧版（未重启）。请在 Antigravity 插件管理中重新启用 AGY Studio 或重启应用，即可立即启用真 PTY / iTerm2 Powerlevel10k 终端"
+              >
+                兼容模式 · 重启生效 PTY
+              </span>
+            ) : null}
           </span>
           {groups.map((g, idx) => {
             const isActive = activeGroup?.id === g.id;
@@ -620,10 +680,17 @@ export function TerminalPanel({
         <div class="terminal-stage">
           {groups.length === 0 ? (
             <div class="empty-editor" style={{ padding: '14px' }}>
-              <button class="btn-primary" onClick={() => onNewTerminal()}>
-                <PlusIcon size={12} />
-                <span>新建终端</span>
-              </button>
+              {creating ? (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', color: 'var(--text-secondary)' }}>
+                  <span class="agy-mini-spinner" />
+                  <span>正在启动本机交互式终端...</span>
+                </div>
+              ) : (
+                <button class="btn-primary" onClick={() => onNewTerminal()}>
+                  <PlusIcon size={12} />
+                  <span>新建终端</span>
+                </button>
+              )}
             </div>
           ) : (
             groups.map((group) => {
@@ -664,15 +731,18 @@ export function TerminalPanel({
               g.panes.map((p, idx) => {
                 const isSelected = activeGroup?.id === g.id && g.focusedSessionId === p.sessionId;
                 const isSplit = g.panes.length > 1;
+                const safeShell = p.shellName || 'zsh';
+                const safeCwd = p.cwd || '';
+                const safeTitle = p.title || safeCwd.split(/[\\/]/).pop() || 'Terminal';
                 const procHint = p.processTitle
-                  ? p.processTitle.split(/\s+/)[0]?.replace(/^.*\//, '') || p.shellName
-                  : p.shellName;
-                const shortProc = procHint.length > 10 ? p.shellName : procHint;
+                  ? p.processTitle.split(/\s+/)[0]?.replace(/^.*\//, '') || safeShell
+                  : safeShell;
+                const shortProc = procHint.length > 10 ? safeShell : procHint;
                 return (
                   <div
                     key={p.sessionId}
                     class={`term-side-item ${isSelected ? 'active' : ''}`}
-                    data-tip={`${p.cwd} (${p.shellName})`}
+                    data-tip={`${safeCwd} (${safeShell})`}
                     onClick={() => {
                       onSelectGroup(g.id);
                       onFocusPane(g.id, p.sessionId);
@@ -685,7 +755,7 @@ export function TerminalPanel({
                     )}
                     <TerminalIcon size={11} />
                     <span class="term-side-proc">{shortProc}</span>
-                    <span class="term-side-dir">{p.title}</span>
+                    <span class="term-side-dir">{safeTitle}</span>
                     <span class="term-side-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         class="tab-icon-btn"

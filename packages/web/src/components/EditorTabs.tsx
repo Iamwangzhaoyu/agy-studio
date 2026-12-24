@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale, SplitDirection } from '@shared/types';
 import { t } from '../i18n';
@@ -40,14 +41,24 @@ export function EditorTabs({
   onSplitActive,
   onClosePane,
 }: Props): JSX.Element {
+  const barRef = useRef<HTMLDivElement>(null);
   const nameCounts = new Map<string, number>();
   for (const tab of tabs) {
     nameCounts.set(tab.fileName, (nameCounts.get(tab.fileName) || 0) + 1);
   }
 
+  // Keep newly opened / selected tab scrolled into view
+  useEffect(() => {
+    if (!activeKey || !barRef.current) return;
+    const activeEl = barRef.current.querySelector('.editor-tab.active');
+    if (activeEl && typeof (activeEl as HTMLElement).scrollIntoView === 'function') {
+      (activeEl as HTMLElement).scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    }
+  }, [activeKey, tabs.length]);
+
   return (
     <div class="editor-tabs-bar-wrap">
-      <div class="editor-tabs-bar">
+      <div class="editor-tabs-bar" ref={barRef}>
         {tabs.map((tab) => {
           const active = tab.key === activeKey;
           const dup = (nameCounts.get(tab.fileName) || 0) > 1;

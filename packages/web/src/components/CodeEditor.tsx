@@ -98,6 +98,7 @@ export function CodeEditor({
 
   const [fileInfo, setFileInfo] = useState<FileReadResult | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   dirtyRef.current = dirty;
   const [saving, setSaving] = useState(false);
@@ -107,6 +108,16 @@ export function CodeEditor({
   const [mdHtml, setMdHtml] = useState('');
   const [recoveredDraft, setRecoveredDraft] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string; diskSha256: string } | null>(null);
+
+  // Interactive Image Viewer state (zoom, fit, pan, rotate, background toggle)
+  const [imgFit, setImgFit] = useState(true);
+  const [imgZoom, setImgZoom] = useState(1);
+  const [imgRotate, setImgRotate] = useState(0);
+  const [imgPan, setImgPan] = useState({ x: 0, y: 0 });
+  const [imgDragging, setImgDragging] = useState(false);
+  const [imgNatural, setImgNatural] = useState<{ w: number; h: number } | null>(null);
+  const [imgLightBg, setImgLightBg] = useState(false);
+  const imgDragStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
 
   const fileName = relPath.split('/').pop() || absPath.split('/').pop() || '';
   const isMarkdown = fileInfo?.language === 'markdown';
@@ -151,6 +162,7 @@ export function CodeEditor({
     }
 
     setLoading(true);
+    setLoadError(null);
     setDiskConflict(null);
     setRecoveredDraft(false);
     setDiagCount({ errors: 0, warnings: 0 });
@@ -158,6 +170,9 @@ export function CodeEditor({
       const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', { absPath, repoPath });
       if (seq !== loadSeqRef.current) return;
       const info = res.file;
+      if (!info) {
+        throw new Error('后端未返回文件内容');
+      }
       setFileInfo(info);
       shaRef.current = info.sha256;
       diskContentRef.current = info.content;
@@ -172,7 +187,10 @@ export function CodeEditor({
       }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      onToast(err instanceof Error ? err.message : String(err), 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      setFileInfo(null);
+      setLoadError(msg);
+      onToast(msg, 'error');
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -185,6 +203,11 @@ export function CodeEditor({
     lastReloadNonceRef.current = reloadNonce;
     if (!isSameFileReload) {
       setPreviewMode(false);
+      setImgFit(true);
+      setImgZoom(1);
+      setImgRotate(0);
+      setImgPan({ x: 0, y: 0 });
+      setImgNatural(null);
     }
     if (lintTimerRef.current) {
       window.clearTimeout(lintTimerRef.current);
@@ -372,76 +395,93 @@ export function CodeEditor({
       ]),
     );
 
-    const state = EditorState.create({
-      doc: initialDoc,
-      extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightActiveLine(),
-        history(),
-        foldGutter(),
-        indentOnInput(),
-        bracketMatching(),
-        highlightSelectionMatches(),
-        search({ top: true }),
-        buildInternalDragGuard(),
-        buildGitBlameExtension(),
-        buildErrorLensExtension(),
-        tabSizeComp.current.of(EditorState.tabSize.of(curSettings.tabSize)),
-        wrapComp.current.of(curSettings.wordWrap ? EditorView.lineWrapping : []),
-        themeComp.current.of(
-          createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
-        ),
-        phrasesComp.current.of(getSearchPhrases(locale)),
-        ...getLanguageExtension(fileInfo.language),
-        extrasComp.current.of(
-          buildCursorExtras({
-            settings: curSettings,
-            language: fileInfo.language,
-            absPath,
-            repoRoot: repoPath,
-          }),
-        ),
-        customKeys,
-        keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
-        EditorView.updateListener.of((update) => {
-          if (update.selectionSet || update.docChanged) {
-            const head = update.state.selection.main.head;
-            const line = update.state.doc.lineAt(head);
-            onCursorChange(line.number, head - line.from + 1, fileInfo.language);
-          }
-          if (update.docChanged) {
-            const text = update.state.doc.toString();
-            const isDirty = text !== diskContentRef.current;
-            setDirty(isDirty);
-            onDirtyChange(isDirty);
-            if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
-
-            // 800ms shadow draft persistence
-            if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
-            draftTimerRef.current = window.setTimeout(() => {
-              if (text !== diskContentRef.current) {
-                void bridge.callTool('agy_draft_save', {
-                  absPath,
-                  content: text,
-                  baseSha256: shaRef.current,
-                }).catch(() => {});
-              } else {
-                void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
-              }
-            }, 800);
-
-            // 900ms debounced ErrorLens lint
-            if (settingsRef.current.errorLens) {
-              if (lintTimerRef.current) window.clearTimeout(lintTimerRef.current);
-              lintTimerRef.current = window.setTimeout(() => {
-                void runDiagnostics(text);
-              }, 900);
+    let state: EditorState;
+    try {
+      state = EditorState.create({
+        doc: initialDoc,
+        extensions: [
+          lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightActiveLine(),
+          history(),
+          foldGutter(),
+          indentOnInput(),
+          bracketMatching(),
+          highlightSelectionMatches(),
+          search({ top: true }),
+          buildInternalDragGuard(),
+          buildGitBlameExtension(),
+          buildErrorLensExtension(),
+          tabSizeComp.current.of(EditorState.tabSize.of(curSettings.tabSize)),
+          wrapComp.current.of(curSettings.wordWrap ? EditorView.lineWrapping : []),
+          themeComp.current.of(
+            createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
+          ),
+          phrasesComp.current.of(getSearchPhrases(locale)),
+          ...getLanguageExtension(fileInfo.language),
+          extrasComp.current.of(
+            buildCursorExtras({
+              settings: curSettings,
+              language: fileInfo.language,
+              absPath,
+              repoRoot: repoPath,
+            }),
+          ),
+          customKeys,
+          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+          EditorView.updateListener.of((update) => {
+            if (update.selectionSet || update.docChanged) {
+              const head = update.state.selection.main.head;
+              const line = update.state.doc.lineAt(head);
+              onCursorChange(line.number, head - line.from + 1, fileInfo.language);
             }
-          }
-        }),
-      ],
-    });
+            if (update.docChanged) {
+              const text = update.state.doc.toString();
+              const isDirty = text !== diskContentRef.current;
+              setDirty(isDirty);
+              onDirtyChange(isDirty);
+              if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
+
+              // 800ms shadow draft persistence
+              if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+              draftTimerRef.current = window.setTimeout(() => {
+                if (text !== diskContentRef.current) {
+                  void bridge.callTool('agy_draft_save', {
+                    absPath,
+                    content: text,
+                    baseSha256: shaRef.current,
+                  }).catch(() => {});
+                } else {
+                  void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
+                }
+              }, 800);
+
+              // 900ms debounced ErrorLens lint
+              if (settingsRef.current.errorLens) {
+                if (lintTimerRef.current) window.clearTimeout(lintTimerRef.current);
+                lintTimerRef.current = window.setTimeout(() => {
+                  void runDiagnostics(text);
+                }, 900);
+              }
+            }
+          }),
+        ],
+      });
+    } catch {
+      // Safe fallback to plain editable mode if any language/extra extension fails
+      state = EditorState.create({
+        doc: initialDoc,
+        extensions: [
+          lineNumbers(),
+          history(),
+          themeComp.current.of(
+            createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
+          ),
+          customKeys,
+          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+        ],
+      });
+    }
 
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
@@ -564,8 +604,68 @@ export function CodeEditor({
   }, [jumpLine]);
 
   if (loading) {
-    return <div class="empty-editor">Loading {fileName}...</div>;
+    return (
+      <div class="empty-editor">
+        <span class="agy-mini-spinner" />
+        <span>正在加载 {fileName}...</span>
+      </div>
+    );
   }
+
+  if (loadError || !fileInfo) {
+    return (
+      <div class="empty-editor">
+        <div class="agy-error-card">
+          <div class="agy-error-title">无法加载文件：{fileName}</div>
+          <div class="agy-error-msg">{loadError || '未获取到文件内容，请重试'}</div>
+          <button class="btn-primary" onClick={() => void loadFile(false)}>
+            重新加载
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const clampZoom = (z: number) => Math.max(0.1, Math.min(8, Math.round(z * 100) / 100));
+  const stepImageZoom = (factor: number) => {
+    setImgFit(false);
+    setImgZoom((z) => clampZoom(z * factor));
+  };
+  const resetImageFit = () => {
+    setImgFit(true);
+    setImgZoom(1);
+    setImgPan({ x: 0, y: 0 });
+  };
+  const setImageActualSize = () => {
+    setImgFit(false);
+    setImgZoom(1);
+    setImgPan({ x: 0, y: 0 });
+  };
+  const handleImageWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    setImgFit(false);
+    setImgZoom((z) => clampZoom(z * factor));
+  };
+  const handleImageMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0 || imgFit) return;
+    e.preventDefault();
+    setImgDragging(true);
+    imgDragStartRef.current = { mx: e.clientX, my: e.clientY, px: imgPan.x, py: imgPan.y };
+    const onMove = (ev: MouseEvent) => {
+      const s = imgDragStartRef.current;
+      if (!s) return;
+      setImgPan({ x: s.px + (ev.clientX - s.mx), y: s.py + (ev.clientY - s.my) });
+    };
+    const onUp = () => {
+      setImgDragging(false);
+      imgDragStartRef.current = null;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
@@ -734,25 +834,105 @@ export function CodeEditor({
       )}
 
       {/* Content Stage */}
-      {fileInfo?.tooLarge ? (
+      {fileInfo.tooLarge ? (
         <div class="empty-editor">{t(locale, 'readOnlyTooLarge')}</div>
-      ) : fileInfo?.isImage && (fileInfo.isBinary || previewMode) ? (
-        <div class="image-preview-wrap">
-          {fileInfo.imageDataUrl && <img src={fileInfo.imageDataUrl} alt={fileName} />}
-          <span style={{ color: 'var(--text-secondary)', fontSize: '11.5px' }}>
-            {fileName} ({(fileInfo.size / 1024).toFixed(1)} KB)
-          </span>
+      ) : fileInfo.isImage && (fileInfo.isBinary || previewMode) ? (
+        <div class={`image-viewer-root ${imgLightBg ? 'checker-light' : 'checker-dark'}`}>
+          <div class="image-viewer-controls">
+            <button
+              class="img-ctrl-btn"
+              data-tip="缩小 (滚轮向下)"
+              onClick={() => stepImageZoom(1 / 1.25)}
+            >
+              −
+            </button>
+            <span class="img-zoom-label" data-tip="当前缩放比例（点击重置为适应窗口）" onClick={resetImageFit}>
+              {imgFit ? '适应' : `${Math.round(imgZoom * 100)}%`}
+            </span>
+            <button
+              class="img-ctrl-btn"
+              data-tip="放大 (滚轮向上)"
+              onClick={() => stepImageZoom(1.25)}
+            >
+              +
+            </button>
+            <span class="img-ctrl-sep" />
+            <button
+              class={`img-ctrl-btn ${imgFit ? 'active' : ''}`}
+              data-tip="自适应窗口尺寸"
+              onClick={resetImageFit}
+            >
+              适应
+            </button>
+            <button
+              class={`img-ctrl-btn ${!imgFit && Math.abs(imgZoom - 1) < 0.01 ? 'active' : ''}`}
+              data-tip="按 1:1 原始像素查看"
+              onClick={setImageActualSize}
+            >
+              1:1
+            </button>
+            <button
+              class="img-ctrl-btn"
+              data-tip="顺时针旋转 90°"
+              onClick={() => setImgRotate((r) => (r + 90) % 360)}
+            >
+              ↻
+            </button>
+            <button
+              class="img-ctrl-btn"
+              data-tip="切换深/浅预览背景（便于检查透明 PNG）"
+              onClick={() => setImgLightBg((v) => !v)}
+            >
+              {imgLightBg ? '暗底' : '亮底'}
+            </button>
+          </div>
+
+          <div
+            class={`image-viewer-canvas ${imgFit ? 'fit' : 'free'} ${imgDragging ? 'dragging' : ''}`}
+            onWheel={handleImageWheel}
+            onMouseDown={handleImageMouseDown}
+            onDblClick={() => (imgFit ? setImageActualSize() : resetImageFit())}
+          >
+            {fileInfo.imageDataUrl && (
+              <img
+                src={fileInfo.imageDataUrl}
+                alt={fileName}
+                draggable={false}
+                onLoad={(e) => {
+                  const el = e.currentTarget as HTMLImageElement;
+                  if (el.naturalWidth && el.naturalHeight) {
+                    setImgNatural({ w: el.naturalWidth, h: el.naturalHeight });
+                  }
+                }}
+                style={
+                  imgFit
+                    ? {
+                        transform: imgRotate ? `rotate(${imgRotate}deg)` : undefined,
+                      }
+                    : {
+                        transform: `translate(${imgPan.x}px, ${imgPan.y}px) scale(${imgZoom}) rotate(${imgRotate}deg)`,
+                      }
+                }
+              />
+            )}
+          </div>
+
+          <div class="image-viewer-meta">
+            <span>{fileName}</span>
+            {imgNatural && <span>{imgNatural.w} × {imgNatural.h} px</span>}
+            <span>{(fileInfo.size / 1024).toFixed(1)} KB</span>
+            <span style={{ opacity: 0.7 }}>滚轮缩放 · 双击切换 1:1 · 放大后拖拽平移</span>
+          </div>
         </div>
-      ) : fileInfo?.isBinary ? (
+      ) : fileInfo.isBinary ? (
         <div class="empty-editor">{t(locale, 'readOnlyBinary')}</div>
       ) : (
         <div class="editor-stage">
           <div
             ref={hostRef}
+            class="cm-host-wrap"
             style={{
-              flex: 1,
-              minHeight: 0,
-              display: previewMode && isMarkdown ? 'none' : 'block',
+              display: previewMode && isMarkdown ? 'none' : 'flex',
             }}
           />
           {previewMode && isMarkdown && (

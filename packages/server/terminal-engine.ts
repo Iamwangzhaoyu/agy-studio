@@ -391,13 +391,21 @@ export class TerminalEngine {
     if (usePty && python3) {
       const cols = Math.max(20, Math.min(400, opts?.cols ?? 100));
       const rows = Math.max(4, Math.min(120, opts?.rows ?? 24));
+      const extraPath = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+      const currentPath = process.env.PATH || '';
+      const mergedPath = currentPath.includes('/opt/homebrew/bin')
+        ? currentPath
+        : `${extraPath}${currentPath ? `:${currentPath}` : ''}`;
+
       const child = spawn(python3, ['-u', '-c', PYTHON_PTY_BRIDGE, shell, String(cols), String(rows)], {
         cwd: safeCwd,
         env: {
           ...process.env,
+          PATH: mergedPath,
           TERM: 'xterm-256color',
           COLORTERM: 'truecolor',
           TERM_PROGRAM: 'iTerm.app',
+          TERM_PROGRAM_VERSION: '3.5.0',
           LANG: process.env.LANG || 'zh_CN.UTF-8',
           LC_ALL: process.env.LC_ALL || process.env.LANG || 'zh_CN.UTF-8',
         },
