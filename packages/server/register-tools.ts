@@ -656,6 +656,7 @@ export function registerAgyStudioCapabilities(
         twoDot: z.boolean().optional(),
         ignoreWhitespace: z.boolean().optional(),
         includeWorkingTree: z.boolean().optional(),
+        forceLoad: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1138,12 +1139,13 @@ export function registerAgyStudioCapabilities(
       inputSchema: {
         absPath: z.string().min(1),
         repoPath: z.string().optional(),
+        forceLoad: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const file = fsEngine.readFile(args.absPath, args.repoPath);
+        const file = fsEngine.readFile(args.absPath, args.repoPath, Boolean(args.forceLoad));
         return okResult({ file });
       } catch (err) {
         return errResult(err);

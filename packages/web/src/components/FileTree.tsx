@@ -577,6 +577,7 @@ export function FileTree({
           )}
 
           {node.gitStatus && !node.isDir && <span class={`git-badge ${node.gitStatus}`}>{node.gitStatus}</span>}
+          {node.gitStatus && node.isDir && <span class={`git-dir-dot ${node.gitStatus}`} />}
 
           <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
             {node.isDir ? (

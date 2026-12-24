@@ -237,7 +237,7 @@ export const SYNTAX_THEME_LIST: SyntaxThemePalette[] = Object.values(SYNTAX_THEM
 
 function buildHighlightStyle(p: SyntaxThemePalette): HighlightStyle {
   return HighlightStyle.define([
-    { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: p.comment, fontStyle: 'italic' },
+    { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: p.comment },
     {
       tag: [
         t.keyword,
@@ -287,7 +287,8 @@ function buildHighlightStyle(p: SyntaxThemePalette): HighlightStyle {
     { tag: [t.tagName], color: p.tag },
     { tag: [t.attributeName], color: p.attr },
     { tag: [t.propertyName, t.definition(t.propertyName)], color: p.prop },
-    { tag: [t.definition(t.variableName), t.local(t.variableName), t.special(t.variableName)], color: p.param },
+    { tag: [t.definition(t.variableName), t.local(t.variableName)], color: p.variable },
+    { tag: [t.special(t.variableName)], color: p.attr },
     { tag: [t.variableName, t.labelName], color: p.variable },
     { tag: [t.operator, t.arithmeticOperator, t.logicOperator, t.compareOperator, t.definitionOperator, t.typeOperator], color: p.operator },
     { tag: [t.punctuation, t.bracket, t.angleBracket, t.separator, t.meta], color: p.punctuation },

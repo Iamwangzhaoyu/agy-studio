@@ -73,7 +73,7 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   formatOnSave: false,
   hygieneGuard: true,
   diffIgnoreWhitespace: false,
-  diffCollapseUnchanged: true,
+  diffCollapseUnchanged: false,
   diffLayout: 'split',
   changesViewMode: 'list',
   autoRevealFile: true,
@@ -165,6 +165,8 @@ export interface FileReadResult {
   isImage: boolean;
   imageDataUrl?: string;
   tooLarge: boolean;
+  largeFileMode?: boolean;
+  superLongLine?: boolean;
   draft?: DraftEntry | null;
 }
 
@@ -220,6 +222,8 @@ export interface DiffResult {
   language: string;
   isBinary: boolean;
   tooLarge: boolean;
+  largeFileMode?: boolean;
+  superLongLine?: boolean;
   isUntracked: boolean;
   isDeleted: boolean;
   conflicted: boolean;

@@ -45,6 +45,69 @@ interface Props {
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
+interface RulerMark {
+  id: number;
+  kind: 'add' | 'del' | 'mod';
+  topPct: number;
+  heightPct: number;
+  targetLine: number;
+  addCount: number;
+  delCount: number;
+}
+
+function computeMarksFromMergeView(mv: MergeView): RulerMark[] {
+  const docA = mv.a.state.doc;
+  const docB = mv.b.state.doc;
+  const totalLines = Math.max(1, docB.lines);
+  return mv.chunks.map((c, idx) => {
+    const startA = docA.lineAt(Math.min(c.fromA, docA.length)).number;
+    const endA = c.toA > c.fromA ? docA.lineAt(Math.min(Math.max(c.fromA, c.toA - 1), docA.length)).number : startA - 1;
+    const delCount = Math.max(0, endA - startA + 1);
+    const startB = docB.lineAt(Math.min(c.fromB, docB.length)).number;
+    const endB = c.toB > c.fromB ? docB.lineAt(Math.min(Math.max(c.fromB, c.toB - 1), docB.length)).number : startB - 1;
+    const addCount = Math.max(0, endB - startB + 1);
+    const kind: RulerMark['kind'] = addCount > 0 && delCount > 0 ? 'mod' : addCount > 0 ? 'add' : 'del';
+    const topPct = ((Math.max(1, startB) - 1) / totalLines) * 100;
+    const spanLines = Math.max(1, addCount || 1);
+    const heightPct = Math.max(0.9, (spanLines / totalLines) * 100);
+    return {
+      id: idx,
+      kind,
+      topPct: Math.min(99, topPct),
+      heightPct: Math.min(100 - Math.min(99, topPct), heightPct),
+      targetLine: Math.max(1, startB),
+      addCount,
+      delCount,
+    };
+  });
+}
+
+function computeMarksFromHunks(diff: DiffResult, totalLines: number): RulerMark[] {
+  const safeTotal = Math.max(1, totalLines);
+  return diff.hunks.map((h, idx) => {
+    let addCount = 0;
+    let delCount = 0;
+    for (const l of h.lines) {
+      if (l.startsWith('+') && !l.startsWith('+++')) addCount++;
+      else if (l.startsWith('-') && !l.startsWith('---')) delCount++;
+    }
+    const kind: RulerMark['kind'] = addCount > 0 && delCount > 0 ? 'mod' : addCount > 0 ? 'add' : 'del';
+    const targetLine = Math.max(1, h.newStart || h.oldStart || 1);
+    const topPct = ((targetLine - 1) / safeTotal) * 100;
+    const spanLines = Math.max(1, h.newLines || addCount || 1);
+    const heightPct = Math.max(0.9, (spanLines / safeTotal) * 100);
+    return {
+      id: idx,
+      kind,
+      topPct: Math.min(99, topPct),
+      heightPct: Math.min(100 - Math.min(99, topPct), heightPct),
+      targetLine,
+      addCount,
+      delCount,
+    };
+  });
+}
+
 export function DiffEditor({
   locale,
   repoPath,
@@ -64,6 +127,7 @@ export function DiffEditor({
   onToast,
 }: Props): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
+  const rulerRef = useRef<HTMLDivElement>(null);
   const onCloseSelfRef = useRef(onCloseSelf);
   onCloseSelfRef.current = onCloseSelf;
   const mergeRef = useRef<MergeView | null>(null);
@@ -75,6 +139,8 @@ export function DiffEditor({
   const dirtyRef = useRef(false);
   const lastTargetKeyRef = useRef(`${repoPath}:${relPath}:${mode}:${compareRef || ''}`);
   const lastReloadNonceRef = useRef(reloadNonce);
+  const scrolledKeyRef = useRef('');
+  const rulerDragCleanupRef = useRef<(() => void) | null>(null);
 
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [loading, setLoading] = useState(true);
@@ -83,6 +149,10 @@ export function DiffEditor({
   const [saving, setSaving] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string } | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [largeBannerDismissed, setLargeBannerDismissed] = useState(false);
+  const [rulerMarks, setRulerMarks] = useState<RulerMark[]>([]);
+  const [cursorPct, setCursorPct] = useState<number>(0);
+  const [viewport, setViewport] = useState<{ top: number; height: number }>({ top: 0, height: 100 });
   const liveEditedDocRef = useRef<string | null>(null);
   const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
   const handleQuoteRightRef = useRef<() => Promise<void>>(async () => {});
@@ -92,6 +162,39 @@ export function DiffEditor({
   const getRightView = (): EditorView | null => {
     if (mergeRef.current) return mergeRef.current.b;
     return unifiedRef.current;
+  };
+
+  const getScrollContainer = (): HTMLElement | null => {
+    if (mergeRef.current) return mergeRef.current.dom;
+    if (unifiedRef.current) return unifiedRef.current.scrollDOM;
+    return null;
+  };
+
+  const syncViewportFromScroll = () => {
+    const sc = getScrollContainer();
+    if (!sc) return;
+    const total = Math.max(1, sc.scrollHeight);
+    const vis = sc.clientHeight;
+    if (total <= vis + 1) {
+      setViewport({ top: 0, height: 100 });
+      return;
+    }
+    const height = Math.max(6, (vis / total) * 100);
+    const maxTop = 100 - height;
+    const ratio = sc.scrollTop / Math.max(1, total - vis);
+    setViewport({ top: Math.max(0, Math.min(maxTop, ratio * maxTop)), height });
+  };
+
+  const scrollToLineBuffered = (lineNum: number, bufferRatio = 0.22) => {
+    const view = getRightView();
+    const sc = getScrollContainer();
+    if (!view || !sc) return;
+    const safeLine = Math.max(1, Math.min(view.state.doc.lines, lineNum));
+    const lineObj = view.state.doc.line(safeLine);
+    const block = view.lineBlockAt(lineObj.from);
+    const targetTop = Math.max(0, block.top - sc.clientHeight * bufferRatio);
+    sc.scrollTop = targetTop;
+    syncViewportFromScroll();
   };
 
   const flushPendingDraft = () => {
@@ -114,7 +217,7 @@ export function DiffEditor({
     }
   };
 
-  const loadDiff = async (preserveDirtyOnReload = false, silent = false) => {
+  const loadDiff = async (preserveDirtyOnReload = false, silent = false, forceLoad = false) => {
     const seq = ++loadSeqRef.current;
 
     if (preserveDirtyOnReload && dirtyRef.current && getRightView()) {
@@ -137,6 +240,7 @@ export function DiffEditor({
     }
 
     if (!silent) setLoading(true);
+    if (!preserveDirtyOnReload && !silent) setLargeBannerDismissed(false);
     setDiskConflict(null);
     try {
       const res = await bridge.callTool<{ diff: DiffResult }>('agy_git_diff', {
@@ -145,6 +249,7 @@ export function DiffEditor({
         mode,
         compareRef,
         ignoreWhitespace: settings.diffIgnoreWhitespace,
+        ...(forceLoad ? { forceLoad: true } : {}),
       });
       if (seq !== loadSeqRef.current) return;
       setDiff(res.diff);
@@ -172,6 +277,8 @@ export function DiffEditor({
     void loadDiff(isSameTargetReload);
     return () => {
       flushPendingDraft();
+      rulerDragCleanupRef.current?.();
+      rulerDragCleanupRef.current = null;
     };
   }, [repoPath, relPath, mode, compareRef, settings.diffIgnoreWhitespace, reloadNonce]);
 
@@ -303,9 +410,11 @@ export function DiffEditor({
   // Mount Split MergeView or Unified MergeView
   useEffect(() => {
     if (loading || !diff || !hostRef.current) return;
-    if (diff.isBinary || diff.tooLarge) return;
+    if (diff.isBinary || diff.tooLarge) {
+      setRulerMarks([]);
+      return;
+    }
 
-    // Preserve in-memory unsaved edits across layout/theme/setting rebuilds (#4)
     const initialModified =
       diff.editable && liveEditedDocRef.current !== null
         ? liveEditedDocRef.current
@@ -336,6 +445,7 @@ export function DiffEditor({
         language: diff.language,
         absPath,
         repoRoot: repoPath,
+        largeFileMode: Boolean(diff.largeFileMode),
       }),
       Prec.highest(
         keymap.of([
@@ -371,6 +481,17 @@ export function DiffEditor({
       EditorView.editable.of(diff.editable),
       EditorState.readOnly.of(!diff.editable),
       EditorView.updateListener.of((update) => {
+        if (update.selectionSet || update.docChanged) {
+          const doc = update.state.doc;
+          const curLine = doc.lineAt(update.state.selection.main.head).number;
+          setCursorPct(((curLine - 1) / Math.max(1, doc.lines)) * 100);
+        }
+        if (update.docChanged && mergeRef.current) {
+          setRulerMarks(computeMarksFromMergeView(mergeRef.current));
+        }
+        if (update.docChanged) {
+          requestAnimationFrame(() => syncViewportFromScroll());
+        }
         if (!update.docChanged || !diff.editable) return;
         const text = update.state.doc.toString();
         const isDirty = text !== origModifiedRef.current;
@@ -395,6 +516,7 @@ export function DiffEditor({
     ];
 
     const collapseConfig = settings.diffCollapseUnchanged ? { margin: 3, minSize: 4 } : undefined;
+    const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${settings.diffLayout}`;
 
     if (settings.diffLayout === 'split') {
       const mv = new MergeView({
@@ -417,7 +539,38 @@ export function DiffEditor({
       });
       mergeRef.current = mv;
       unifiedRef.current = null;
+      const sc = mv.dom;
+      const onScroll = () => syncViewportFromScroll();
+      sc.addEventListener('scroll', onScroll, { passive: true });
+      const ro = new ResizeObserver(() => syncViewportFromScroll());
+      ro.observe(sc);
+
+      let raf2 = 0;
+      const raf = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setRulerMarks(computeMarksFromMergeView(mv));
+          if (scrolledKeyRef.current !== scrollKey) {
+            scrolledKeyRef.current = scrollKey;
+            const firstChunk = mv.chunks[0];
+            const firstLine = firstChunk
+              ? mv.b.state.doc.lineAt(Math.min(firstChunk.fromB, mv.b.state.doc.length)).number
+              : (diff.hunks[0]?.newStart || diff.hunks[0]?.oldStart || 0);
+            if (firstLine > 1) {
+              scrollToLineBuffered(firstLine, 0.22);
+            } else {
+              syncViewportFromScroll();
+            }
+          } else {
+            syncViewportFromScroll();
+          }
+        });
+      });
+
       return () => {
+        cancelAnimationFrame(raf);
+        if (raf2) cancelAnimationFrame(raf2);
+        sc.removeEventListener('scroll', onScroll);
+        ro.disconnect();
         if (dirtyRef.current) {
           liveEditedDocRef.current = mv.b.state.doc.toString();
         }
@@ -443,7 +596,31 @@ export function DiffEditor({
       });
       unifiedRef.current = view;
       mergeRef.current = null;
+      const sc = view.scrollDOM;
+      const onScroll = () => syncViewportFromScroll();
+      sc.addEventListener('scroll', onScroll, { passive: true });
+      const ro = new ResizeObserver(() => syncViewportFromScroll());
+      ro.observe(sc);
+
+      const raf = requestAnimationFrame(() => {
+        setRulerMarks(computeMarksFromHunks(diff, view.state.doc.lines));
+        if (scrolledKeyRef.current !== scrollKey) {
+          scrolledKeyRef.current = scrollKey;
+          const firstLine = diff.hunks[0]?.newStart || diff.hunks[0]?.oldStart || 0;
+          if (firstLine > 1) {
+            scrollToLineBuffered(firstLine, 0.22);
+          } else {
+            syncViewportFromScroll();
+          }
+        } else {
+          syncViewportFromScroll();
+        }
+      });
+
       return () => {
+        cancelAnimationFrame(raf);
+        sc.removeEventListener('scroll', onScroll);
+        ro.disconnect();
         if (dirtyRef.current) {
           liveEditedDocRef.current = view.state.doc.toString();
         }
@@ -468,6 +645,33 @@ export function DiffEditor({
     settings.syntaxTheme,
   ]);
 
+  const scrubRulerAtClientY = (clientY: number) => {
+    const ruler = rulerRef.current;
+    const sc = getScrollContainer();
+    if (!ruler || !sc) return;
+    const rect = ruler.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+    const maxScroll = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    sc.scrollTop = ratio * maxScroll;
+    syncViewportFromScroll();
+  };
+
+  const handleRulerMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    rulerDragCleanupRef.current?.();
+    scrubRulerAtClientY(e.clientY);
+    const onMove = (ev: MouseEvent) => scrubRulerAtClientY(ev.clientY);
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      rulerDragCleanupRef.current = null;
+    };
+    rulerDragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+  };
+
   if (loading) {
     return <div class="empty-editor">Loading diff for {fileName}...</div>;
   }
@@ -484,6 +688,8 @@ export function DiffEditor({
     const y = Math.min(rect.bottom + 4, window.innerHeight - 190);
     setMoreMenuPos((prev) => (prev ? null : { x, y }));
   };
+
+  const approxBytes = Math.max(diff.baseContent.length, diff.modifiedContent.length);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
@@ -531,6 +737,25 @@ export function DiffEditor({
           </button>
         </div>
       </div>
+
+      {/* Large File Performance Mode Banner */}
+      {diff.largeFileMode && !diff.tooLarge && !largeBannerDismissed && (
+        <div class="large-file-banner">
+          <span>
+            大文件 Diff 性能模式（{(approxBytes / (1024 * 1024)).toFixed(1)} MB
+            {diff.superLongLine ? ' · 含超长单行' : ''}）：已自动关闭装饰扩展以保持流畅
+          </span>
+          <button
+            type="button"
+            class="icon-btn"
+            style={{ width: '18px', height: '18px', fontSize: '12px' }}
+            data-tip="关闭提示"
+            onClick={() => setLargeBannerDismissed(true)}
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {/* Disk Conflict Banner */}
       {diskConflict && (
@@ -641,7 +866,7 @@ export function DiffEditor({
                 gap: '3px',
                 background: 'var(--bg-primary)',
                 border: '1px solid var(--border-primary)',
-                borderRadius: '6px',
+                borderRadius: '5px',
                 padding: '1px 5px',
               }}
             >
@@ -687,13 +912,55 @@ export function DiffEditor({
         </div>
       )}
 
-      {/* Diff Editor Stage */}
+      {/* Diff Editor Stage + Right-Edge Overview Ruler */}
       {diff.isBinary ? (
         <div class="empty-editor">{t(locale, 'readOnlyBinary')}</div>
       ) : diff.tooLarge ? (
-        <div class="empty-editor">{t(locale, 'readOnlyTooLarge')}</div>
+        <div class="empty-editor">
+          <div class="agy-error-card">
+            <div class="agy-error-title">
+              {diff.superLongLine ? `检测到超长压缩单行：${fileName}` : `超大文件 Diff：${fileName}`}
+            </div>
+            <div class="agy-error-msg">
+              文件超过 10 MB 或含超长单行（&gt; 50,000 字符），默认不自动渲染 Diff；仍可强制以纯文本轻量模式加载（上限 25 MB）。
+            </div>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
+              <button class="btn-primary" onClick={() => void loadDiff(false, false, true)}>
+                仍然加载
+              </button>
+              <button class="btn-secondary" onClick={onOpenSource}>
+                打开源文件
+              </button>
+            </div>
+          </div>
+        </div>
       ) : (
-        <div ref={hostRef} class="editor-stage" />
+        <div class="diff-stage-wrap">
+          <div ref={hostRef} class="editor-stage diff-editor-stage" />
+          <div
+            ref={rulerRef}
+            class="diff-overview-ruler"
+            onMouseDown={handleRulerMouseDown}
+          >
+            <div
+              class="diff-ruler-viewport"
+              style={{ top: `${viewport.top}%`, height: `${viewport.height}%` }}
+            />
+            {rulerMarks.map((m) => (
+              <div
+                key={m.id}
+                class={`diff-ruler-mark ${m.kind}`}
+                style={{ top: `${m.topPct}%`, height: `${m.heightPct}%` }}
+                data-tip={`L${m.targetLine} · +${m.addCount} / -${m.delCount}`}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  scrollToLineBuffered(m.targetLine, 0.22);
+                }}
+              />
+            ))}
+            <div class="diff-ruler-cursor" style={{ top: `${cursorPct}%` }} />
+          </div>
+        </div>
       )}
 
       {/* Portaled Diff More Menu */}

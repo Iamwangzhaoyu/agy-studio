@@ -157,7 +157,8 @@ export function App(): JSX.Element {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', effectiveTheme);
-  }, [effectiveTheme]);
+    document.documentElement.setAttribute('data-host-theme', hostTheme);
+  }, [effectiveTheme, hostTheme]);
 
   const activeProject =
     persisted.projects.find((p) => p.id === persisted.activeProjectId) ?? null;

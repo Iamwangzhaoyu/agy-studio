@@ -43,7 +43,41 @@ import { AGY_DRAG_MIME, isInternalDragActive } from '../components/FileTree';
 export function getLanguageExtension(language: string): Extension[] {
   switch (language) {
     case 'vue':
-      return [vue()];
+      return [
+        vue({
+          base: html({
+            matchClosingTags: true,
+            autoCloseTags: false,
+            nestedLanguages: [
+              {
+                tag: 'script',
+                attrs: (a) => a.lang === 'ts' || a.lang === 'typescript',
+                parser: javascript({ typescript: true }).language.parser,
+              },
+              {
+                tag: 'script',
+                attrs: (a) => a.lang === 'tsx',
+                parser: javascript({ typescript: true, jsx: true }).language.parser,
+              },
+              {
+                tag: 'script',
+                attrs: (a) => a.lang === 'jsx',
+                parser: javascript({ jsx: true }).language.parser,
+              },
+              {
+                tag: 'style',
+                attrs: (a) =>
+                  !a.lang ||
+                  a.lang === 'css' ||
+                  a.lang === 'scss' ||
+                  a.lang === 'sass' ||
+                  a.lang === 'less',
+                parser: css().language.parser,
+              },
+            ],
+          }),
+        }),
+      ];
     case 'typescript':
       return [javascript({ typescript: true })];
     case 'tsx':
@@ -1002,27 +1036,105 @@ function buildCompletions(
   return [autocompletion({ override: sources })];
 }
 
+// =========================================================================
+// 11. Lightweight Bracket Pair Colorization (cycling 3 depth colors)
+// =========================================================================
+
+const bracketDepthMarks = [
+  Decoration.mark({ class: 'cm-bracket-d0' }),
+  Decoration.mark({ class: 'cm-bracket-d1' }),
+  Decoration.mark({ class: 'cm-bracket-d2' }),
+];
+
+function buildBracketPairColorization(): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.viewportChanged) {
+          this.decorations = this.compute(update.view);
+        }
+      }
+      compute(view: EditorView): DecorationSet {
+        const builder = new RangeSetBuilder<Decoration>();
+        let depth = 0;
+        const maxLines = 1500;
+        const doc = view.state.doc;
+        const firstVisible = view.visibleRanges[0]?.from ?? 0;
+        if (doc.lineAt(firstVisible).number <= maxLines) {
+          const prefix = doc.sliceString(0, firstVisible);
+          for (let i = 0; i < prefix.length; i++) {
+            const c = prefix.charCodeAt(i);
+            if (c === 40 || c === 91 || c === 123) depth++;
+            else if (c === 41 || c === 93 || c === 125) depth = Math.max(0, depth - 1);
+          }
+        }
+        for (const { from, to } of view.visibleRanges) {
+          const text = doc.sliceString(from, to);
+          let inStr: string | null = null;
+          for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (inStr) {
+              if (ch === '\\') { i++; continue; }
+              if (ch === inStr) inStr = null;
+              continue;
+            }
+            if (ch === '"' || ch === "'" || ch === '`') {
+              inStr = ch;
+              continue;
+            }
+            if (ch === '/' && text[i + 1] === '/') {
+              const nl = text.indexOf('\n', i);
+              if (nl === -1) break;
+              i = nl;
+              continue;
+            }
+            if (ch === '(' || ch === '[' || ch === '{') {
+              builder.add(from + i, from + i + 1, bracketDepthMarks[depth % 3]);
+              depth++;
+            } else if (ch === ')' || ch === ']' || ch === '}') {
+              depth = Math.max(0, depth - 1);
+              builder.add(from + i, from + i + 1, bracketDepthMarks[depth % 3]);
+            }
+          }
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
+
 export function buildCursorExtras(params: {
   settings: EditorFeatureSettings;
   language: string;
   absPath?: string;
   repoRoot?: string;
+  largeFileMode?: boolean;
 }): Extension[] {
-  const { settings, language, absPath, repoRoot } = params;
+  const { settings, language, absPath, repoRoot, largeFileMode } = params;
   const exts: Extension[] = [];
 
-  if (settings.indentRainbow || settings.indentGuides) {
-    exts.push(buildIndentRainbowAndGuides(settings.tabSize, settings.indentRainbow, settings.indentGuides));
-  }
-  const isMarkup = ['vue', 'html', 'jsx', 'tsx'].includes(language);
-  if (settings.highlightMatchingTag && isMarkup) {
-    exts.push(buildMatchingTagHighlight());
-  }
-  if (settings.autoCloseTag && isMarkup) {
-    exts.push(buildAutoCloseTag());
-  }
-  if (settings.autoRenameTag && isMarkup) {
-    exts.push(buildAutoRenameTag());
+  if (!largeFileMode) {
+    if (settings.indentRainbow || settings.indentGuides) {
+      exts.push(buildIndentRainbowAndGuides(settings.tabSize, settings.indentRainbow, settings.indentGuides));
+    }
+    const isMarkup = ['vue', 'html', 'jsx', 'tsx'].includes(language);
+    if (settings.highlightMatchingTag && isMarkup) {
+      exts.push(buildMatchingTagHighlight());
+    }
+    if (settings.autoCloseTag && isMarkup) {
+      exts.push(buildAutoCloseTag());
+    }
+    if (settings.autoRenameTag && isMarkup) {
+      exts.push(buildAutoRenameTag());
+    }
+    if (language !== 'markdown' && language !== 'text') {
+      exts.push(buildBracketPairColorization());
+    }
   }
   if (settings.templateStringConverter && ['vue', 'typescript', 'tsx', 'javascript', 'jsx'].includes(language)) {
     exts.push(buildTemplateStringConverter());

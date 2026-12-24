@@ -13,7 +13,25 @@ const baseSvg = (size: number) => ({
   style: { flexShrink: 0, display: 'block' },
 });
 
-/** Colored vscode-icons style folder icon (color-coded by common directory names) */
+/** Muted vscode-icons style folder icon with subtle bottom-right semantic badge */
+const FOLDER_BADGE: Record<string, string> = {
+  src: '#4EA8DE', source: '#4EA8DE', packages: '#4EA8DE',
+  components: '#41B883', views: '#41B883', pages: '#41B883', modules: '#34D399',
+  styles: '#38BDF8', css: '#38BDF8',
+  utils: '#F59E0B', lib: '#F59E0B',
+  api: '#38BDF8', server: '#38BDF8', backend: '#38BDF8',
+  router: '#FB923C', routes: '#FB923C',
+  assets: '#EC6E9F', public: '#EC6E9F', images: '#EC6E9F', static: '#EC6E9F',
+  data: '#2DD4BF', mock: '#2DD4BF',
+  config: '#94A3B8', scripts: '#F59E0B', tools: '#F59E0B',
+  types: '#3178C6',
+  tests: '#A78BFA', test: '#A78BFA', __tests__: '#A78BFA',
+  docs: '#60A5FA', doc: '#60A5FA',
+  hooks: '#A78BFA', composables: '#41B883',
+  store: '#FACC15', stores: '#FACC15',
+  dist: '#64748B', build: '#64748B', node_modules: '#525866',
+};
+
 export function FolderIcon({
   open,
   name = '',
@@ -24,31 +42,9 @@ export function FolderIcon({
   size?: number;
 }): JSX.Element {
   const lower = name.toLowerCase();
-  let fill = '#D9A54A';
-  let tab = '#B8842E';
-
-  if (lower === 'src' || lower === 'source' || lower === 'packages') {
-    fill = '#4EA8DE';
-    tab = '#2D7FB8';
-  } else if (lower === 'components' || lower === 'views' || lower === 'pages') {
-    fill = '#41B883';
-    tab = '#2D8F63';
-  } else if (lower === 'assets' || lower === 'public' || lower === 'images' || lower === 'static') {
-    fill = '#EC6E9F';
-    tab = '#C54A7B';
-  } else if (lower === 'tests' || lower === 'test' || lower === '__tests__') {
-    fill = '#A78BFA';
-    tab = '#7C5CE0';
-  } else if (lower === 'scripts' || lower === 'tools' || lower === 'config') {
-    fill = '#F59E0B';
-    tab = '#C97B04';
-  } else if (lower === 'server' || lower === 'api' || lower === 'backend') {
-    fill = '#38BDF8';
-    tab = '#0284C7';
-  } else if (lower === 'docs' || lower === 'doc') {
-    fill = '#60A5FA';
-    tab = '#3B82F6';
-  }
+  const badge = FOLDER_BADGE[lower];
+  const fill = lower === 'node_modules' || lower === 'dist' || lower === 'build' ? '#636874' : '#8F96A3';
+  const tab = lower === 'node_modules' || lower === 'dist' || lower === 'build' ? '#4B505A' : '#6E7582';
 
   return (
     <svg {...baseSvg(size)}>
@@ -63,6 +59,9 @@ export function FolderIcon({
           <rect x="1.5" y="4.8" width="13" height="8.7" rx="1.6" fill={fill} />
         </>
       )}
+      {badge && (
+        <rect x="8.6" y="8.4" width="6.2" height="5.4" rx="1.4" fill={badge} stroke="var(--bg-secondary, #131418)" stroke-width="0.9" />
+      )}
     </svg>
   );
 }
@@ -71,12 +70,41 @@ export function FolderIcon({
 export function FileIcon({ name, size = 15 }: { name: string; size?: number }): JSX.Element {
   const lower = name.toLowerCase();
 
-  // package.json (Node/NPM green badge)
+  // package.json / lockfiles
   if (lower === 'package.json' || lower === 'package-lock.json') {
     return (
       <svg {...baseSvg(size)}>
         <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#CB3837" />
         <text x="8" y="11" text-anchor="middle" font-size="6.4" font-weight="800" fill="#FFFFFF" font-family="system-ui, sans-serif">npm</text>
+      </svg>
+    );
+  }
+  if (lower === 'pnpm-lock.yaml' || lower === 'pnpm-workspace.yaml') {
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#F69220" />
+        <rect x="3.5" y="3.5" width="2.6" height="2.6" fill="#fff" />
+        <rect x="6.7" y="3.5" width="2.6" height="2.6" fill="#fff" />
+        <rect x="9.9" y="3.5" width="2.6" height="2.6" fill="#fff" />
+        <rect x="6.7" y="6.7" width="2.6" height="2.6" fill="#4E4E4E" />
+        <rect x="9.9" y="6.7" width="2.6" height="2.6" fill="#4E4E4E" />
+        <rect x="6.7" y="9.9" width="2.6" height="2.6" fill="#4E4E4E" />
+      </svg>
+    );
+  }
+  if (lower === '.nvmrc' || lower === '.npmrc') {
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill={lower === '.nvmrc' ? '#68A063' : '#CB3837'} />
+        <text x="8" y="10.8" text-anchor="middle" font-size="5.8" font-weight="800" fill="#FFF" font-family="system-ui, sans-serif">{lower === '.nvmrc' ? 'nv' : 'rc'}</text>
+      </svg>
+    );
+  }
+  if (/^nginx.*\.conf$/.test(lower)) {
+    return (
+      <svg {...baseSvg(size)}>
+        <path d="M8 1.5 13.8 4.8v6.4L8 14.5l-5.8-3.3V4.8L8 1.5Z" fill="#009639" />
+        <text x="8" y="10.8" text-anchor="middle" font-size="7.2" font-weight="800" fill="#FFF" font-family="system-ui, sans-serif">N</text>
       </svg>
     );
   }
@@ -134,6 +162,16 @@ export function FileIcon({ name, size = 15 }: { name: string; size?: number }): 
     );
   }
 
+  // TypeScript declaration (.d.ts) teal badge
+  if (lower.endsWith('.d.ts')) {
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill="#14B8A6" />
+        <text x="8.1" y="11.4" text-anchor="middle" font-size="6.4" font-weight="800" fill="#FFFFFF" font-family="system-ui, sans-serif">dT</text>
+      </svg>
+    );
+  }
+
   // TypeScript badge
   if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
     return (
@@ -164,21 +202,31 @@ export function FileIcon({ name, size = 15 }: { name: string; size?: number }): 
     );
   }
 
-  // HTML
+  // HTML shield
   if (lower.endsWith('.html') || lower.endsWith('.htm')) {
     return (
       <svg {...baseSvg(size)}>
-        <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5M9 3.5 7 12.5" stroke="#E44D26" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M2.2 1.6h11.6L12.7 12.6 8 14.4l-4.7-1.8L2.2 1.6Z" fill="#E44D26" />
+        <text x="8" y="10.4" text-anchor="middle" font-size="6.4" font-weight="800" fill="#FFF" font-family="system-ui, sans-serif">5</text>
       </svg>
     );
   }
 
-  // CSS / SCSS / LESS
-  if (lower.endsWith('.css') || lower.endsWith('.scss') || lower.endsWith('.sass') || lower.endsWith('.less')) {
-    const color = lower.endsWith('.scss') || lower.endsWith('.sass') ? '#CD6799' : '#42A5F5';
+  // CSS shield / SCSS / LESS
+  if (lower.endsWith('.css')) {
     return (
       <svg {...baseSvg(size)}>
-        <path d="M5.5 3.2 4.3 12.8M11.7 3.2l-1.2 9.6M2.8 6.2h10.8M2.4 10h10.8" stroke={color} stroke-width="1.5" stroke-linecap="round" />
+        <path d="M2.2 1.6h11.6L12.7 12.6 8 14.4l-4.7-1.8L2.2 1.6Z" fill="#264DE4" />
+        <text x="8" y="10.4" text-anchor="middle" font-size="6.4" font-weight="800" fill="#FFF" font-family="system-ui, sans-serif">3</text>
+      </svg>
+    );
+  }
+  if (lower.endsWith('.scss') || lower.endsWith('.sass') || lower.endsWith('.less')) {
+    const color = lower.endsWith('.less') ? '#1D365D' : '#CD6799';
+    return (
+      <svg {...baseSvg(size)}>
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2.4" fill={color} />
+        <text x="8" y="10.9" text-anchor="middle" font-size="6" font-weight="800" fill="#FFF" font-family="system-ui, sans-serif">{lower.endsWith('.less') ? '{L}' : 'S'}</text>
       </svg>
     );
   }

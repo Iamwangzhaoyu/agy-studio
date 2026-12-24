@@ -109,6 +109,7 @@ export function CodeEditor({
   const [mdHtml, setMdHtml] = useState('');
   const [recoveredDraft, setRecoveredDraft] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string; diskSha256: string } | null>(null);
+  const [largeBannerDismissed, setLargeBannerDismissed] = useState(false);
 
   // Interactive Image Viewer state (zoom, fit, pan, rotate, background toggle)
   const [imgFit, setImgFit] = useState(true);
@@ -159,7 +160,7 @@ export function CodeEditor({
     }
   };
 
-  const loadFile = async (preserveDirtyOnReload = false) => {
+  const loadFile = async (preserveDirtyOnReload = false, forceLoad = false) => {
     const seq = ++loadSeqRef.current;
 
     // If an external reload (e.g. branch switch / another file save) fires while the user has unsaved edits,
@@ -182,9 +183,14 @@ export function CodeEditor({
     setLoadError(null);
     setDiskConflict(null);
     setRecoveredDraft(false);
+    if (!preserveDirtyOnReload) setLargeBannerDismissed(false);
     setDiagCount({ errors: 0, warnings: 0 });
     try {
-      const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', { absPath, repoPath });
+      const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', {
+        absPath,
+        repoPath,
+        ...(forceLoad ? { forceLoad: true } : {}),
+      });
       if (seq !== loadSeqRef.current) return;
       const info = res.file;
       if (!info) {
@@ -528,6 +534,7 @@ export function CodeEditor({
               language: fileInfo.language,
               absPath,
               repoRoot: repoPath,
+              largeFileMode: Boolean(fileInfo.largeFileMode),
             }),
           ),
           customKeys,
@@ -623,8 +630,8 @@ export function CodeEditor({
       });
     }
 
-    // Async non-blocking initial ErrorLens check
-    if (curSettings.errorLens) {
+    // Async non-blocking initial ErrorLens check (skipped in largeFileMode)
+    if (curSettings.errorLens && !fileInfo.largeFileMode) {
       lintTimerRef.current = window.setTimeout(() => {
         void runDiagnostics(initialDoc);
       }, 350);
@@ -659,6 +666,7 @@ export function CodeEditor({
             language: fileInfo.language,
             absPath,
             repoRoot: repoPath,
+            largeFileMode: Boolean(fileInfo.largeFileMode),
           }),
         ),
       ],
@@ -681,11 +689,11 @@ export function CodeEditor({
     settings.codeSnippets,
   ]);
 
-  // Async GitLens Blame loader (only when enabled & file belongs to a Git repo)
+  // Async GitLens Blame loader (only when enabled, file belongs to a Git repo, and not largeFileMode)
   useEffect(() => {
     const view = viewRef.current;
     if (!view || loading || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
-    if (!settings.gitBlameInline || !repoPath) {
+    if (!settings.gitBlameInline || !repoPath || fileInfo.largeFileMode) {
       view.dispatch({ effects: setBlameMapEffect.of(new Map()) });
       return;
     }
@@ -928,9 +936,57 @@ export function CodeEditor({
         </div>
       )}
 
+      {/* Large File Performance Mode Banner */}
+      {fileInfo.largeFileMode && !fileInfo.tooLarge && !largeBannerDismissed && (
+        <div class="large-file-banner">
+          <span>
+            大文件性能模式（{(fileInfo.size / (1024 * 1024)).toFixed(1)} MB
+            {fileInfo.superLongLine ? ' · 含超长单行' : ''}）：已自动关闭装饰扩展以保持流畅
+          </span>
+          <button
+            type="button"
+            class="icon-btn"
+            style={{ width: '18px', height: '18px', fontSize: '12px' }}
+            data-tip="关闭提示"
+            onClick={() => setLargeBannerDismissed(true)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {/* Content Stage */}
       {fileInfo.tooLarge ? (
-        <div class="empty-editor">{t(locale, 'readOnlyTooLarge')}</div>
+        <div class="empty-editor">
+          <div class="agy-error-card">
+            <div class="agy-error-title">
+              {fileInfo.superLongLine
+                ? `检测到超长压缩单行：${fileName}`
+                : `超大文件：${fileName}（${(fileInfo.size / (1024 * 1024)).toFixed(1)} MB）`}
+            </div>
+            <div class="agy-error-msg">
+              {fileInfo.size > 25 * 1024 * 1024
+                ? '文件超过 25 MB 轻量纯文本加载上限，建议在原生视图或外部编辑器中打开。'
+                : '为保证编辑流畅，超过 10 MB 或含超长单行的文件默认不自动加载；你仍可选择以纯文本性能模式强制打开。'}
+            </div>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
+              {fileInfo.size <= 25 * 1024 * 1024 && (
+                <button class="btn-primary" onClick={() => void loadFile(false, true)}>
+                  仍然加载
+                </button>
+              )}
+              <button
+                class="btn-secondary"
+                onClick={async () => {
+                  const ok = await bridge.openInNativeFileView(absPath);
+                  if (!ok) onToast('Native fileView unavailable in current surface', 'info');
+                }}
+              >
+                {t(locale, 'openInNativeView')}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : fileInfo.isImage && (fileInfo.isBinary || previewMode) ? (
         <div class={`image-viewer-root ${imgLightBg ? 'checker-light' : 'checker-dark'}`}>
           <div class="image-viewer-controls">

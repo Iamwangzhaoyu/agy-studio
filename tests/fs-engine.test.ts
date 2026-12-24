@@ -251,4 +251,36 @@ describe('FsEngine, shadow drafts & VS Code-grade search', () => {
     });
     expect(linkRes.matches.some((m) => m.relPath.includes('helper.ts'))).toBe(true);
   });
+
+  it('applies 3-tier large file strategy (2-10 MB largeFileMode, >10 MB & super-long line forceLoad)', () => {
+    // 1. 2-10 MB file: directly readable with largeFileMode: true
+    const midFile = path.join(projectDir, 'src', 'mid.txt');
+    const midLine = 'a'.repeat(100) + '\n';
+    fs.writeFileSync(midFile, midLine.repeat(22_000)); // ~2.22 MB
+    const midRes = fsEngine.readFile(midFile, projectDir);
+    expect(midRes.tooLarge).toBe(false);
+    expect(midRes.largeFileMode).toBe(true);
+    expect(midRes.content.length).toBeGreaterThan(2 * 1024 * 1024);
+
+    // 2. >10 MB file: blocked by default, loadable with forceLoad: true
+    const hugeFile = path.join(projectDir, 'src', 'huge.txt');
+    fs.writeFileSync(hugeFile, midLine.repeat(105_000)); // ~10.6 MB
+    const hugeBlocked = fsEngine.readFile(hugeFile, projectDir);
+    expect(hugeBlocked.tooLarge).toBe(true);
+    const hugeForced = fsEngine.readFile(hugeFile, projectDir, true);
+    expect(hugeForced.tooLarge).toBe(false);
+    expect(hugeForced.largeFileMode).toBe(true);
+    expect(hugeForced.content.length).toBeGreaterThan(10 * 1024 * 1024);
+
+    // 3. Super-long single line (>50,000 chars): blocked by default with superLongLine, loadable with forceLoad
+    const longLineFile = path.join(projectDir, 'src', 'minified.js');
+    fs.writeFileSync(longLineFile, 'const x="' + 'z'.repeat(60_000) + '";');
+    const llBlocked = fsEngine.readFile(longLineFile, projectDir);
+    expect(llBlocked.tooLarge).toBe(true);
+    expect(llBlocked.superLongLine).toBe(true);
+    const llForced = fsEngine.readFile(longLineFile, projectDir, true);
+    expect(llForced.tooLarge).toBe(false);
+    expect(llForced.largeFileMode).toBe(true);
+    expect(llForced.superLongLine).toBe(true);
+  });
 });

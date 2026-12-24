@@ -22,7 +22,14 @@ import {
   discoverReposInProject,
   type DiscoveredRepo,
 } from './discovery';
-import { detectLanguage, isBinaryBuffer, MAX_EDITABLE_BYTES } from './fs-engine';
+import {
+  detectLanguage,
+  FORCE_LOAD_MAX_BYTES,
+  HARD_LARGE_BYTES,
+  hasSuperLongLine,
+  isBinaryBuffer,
+  SOFT_LARGE_BYTES,
+} from './fs-engine';
 import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots, execGit } from './security';
 import type { StateStore } from './state';
@@ -208,24 +215,31 @@ export class GitEngine {
   private async readGitObjectSafe(
     cwd: string,
     spec: string,
-  ): Promise<{ exists: boolean; content: string; isBinary: boolean; tooLarge: boolean }> {
+    forceLoad = false,
+  ): Promise<{ exists: boolean; content: string; isBinary: boolean; tooLarge: boolean; largeFileMode: boolean; superLongLine: boolean }> {
     const sizeRes = await execGit({ cwd, args: ['cat-file', '-s', spec] });
     if (sizeRes.code !== 0) {
-      return { exists: false, content: '', isBinary: false, tooLarge: false };
+      return { exists: false, content: '', isBinary: false, tooLarge: false, largeFileMode: false, superLongLine: false };
     }
     const byteSize = Number(sizeRes.stdout.trim());
-    if (Number.isFinite(byteSize) && byteSize > MAX_EDITABLE_BYTES) {
-      return { exists: true, content: '', isBinary: false, tooLarge: true };
+    const maxAllowed = forceLoad ? FORCE_LOAD_MAX_BYTES : HARD_LARGE_BYTES;
+    if (Number.isFinite(byteSize) && byteSize > maxAllowed) {
+      return { exists: true, content: '', isBinary: false, tooLarge: true, largeFileMode: true, superLongLine: false };
     }
     const showRes = await execGit({ cwd, args: ['show', spec] });
     if (showRes.code !== 0) {
-      return { exists: false, content: '', isBinary: false, tooLarge: false };
+      return { exists: false, content: '', isBinary: false, tooLarge: false, largeFileMode: false, superLongLine: false };
     }
     const buf = Buffer.from(showRes.stdout, 'utf8');
     if (showRes.stdout.includes('\0') || isBinaryBuffer(buf)) {
-      return { exists: true, content: '', isBinary: true, tooLarge: false };
+      return { exists: true, content: '', isBinary: true, tooLarge: false, largeFileMode: false, superLongLine: false };
     }
-    return { exists: true, content: showRes.stdout, isBinary: false, tooLarge: false };
+    const superLongLine = hasSuperLongLine(showRes.stdout);
+    const largeFileMode = (Number.isFinite(byteSize) && byteSize > SOFT_LARGE_BYTES) || superLongLine;
+    if (superLongLine && !forceLoad) {
+      return { exists: true, content: '', isBinary: false, tooLarge: true, largeFileMode: true, superLongLine: true };
+    }
+    return { exists: true, content: showRes.stdout, isBinary: false, tooLarge: false, largeFileMode, superLongLine };
   }
 
   async getFileDiff(params: {
@@ -236,9 +250,12 @@ export class GitEngine {
     twoDot?: boolean;
     ignoreWhitespace?: boolean;
     includeWorkingTree?: boolean;
+    forceLoad?: boolean;
   }): Promise<DiffResult> {
     const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
     const gitRel = params.relPath.replace(/\\/g, '/');
+    const forceLoad = Boolean(params.forceLoad);
+    const maxAllowed = forceLoad ? FORCE_LOAD_MAX_BYTES : HARD_LARGE_BYTES;
 
     let isUntracked = false;
     let isDeleted = false;
@@ -262,6 +279,8 @@ export class GitEngine {
     let mtimeMs = 0;
     let isBinary = false;
     let tooLarge = false;
+    let largeFileMode = false;
+    let superLongLine = false;
     let editable = params.mode === 'working';
 
     if (params.mode === 'working') {
@@ -269,17 +288,32 @@ export class GitEngine {
       if (fs.existsSync(absPath)) {
         const st = fs.statSync(absPath);
         mtimeMs = st.mtimeMs;
-        if (st.size > MAX_EDITABLE_BYTES) {
+        if (st.size > maxAllowed) {
           tooLarge = true;
+          largeFileMode = true;
           editable = false;
         } else {
+          if (st.size > SOFT_LARGE_BYTES) largeFileMode = true;
           const buf = fs.readFileSync(absPath);
           if (isBinaryBuffer(buf)) {
             isBinary = true;
             editable = false;
           } else {
-            modifiedContent = buf.toString('utf8');
-            sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            const text = buf.toString('utf8');
+            if (hasSuperLongLine(text)) {
+              superLongLine = true;
+              largeFileMode = true;
+              if (!forceLoad) {
+                tooLarge = true;
+                editable = false;
+              } else {
+                modifiedContent = text;
+                sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+              }
+            } else {
+              modifiedContent = text;
+              sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            }
           }
         }
       } else {
@@ -288,14 +322,18 @@ export class GitEngine {
       }
 
       if (!isUntracked && !isBinary && !tooLarge) {
-        const idxObj = await this.readGitObjectSafe(realRepo, `:${gitRel}`);
+        const idxObj = await this.readGitObjectSafe(realRepo, `:${gitRel}`, forceLoad);
         if (idxObj.exists) {
+          if (idxObj.largeFileMode) largeFileMode = true;
+          if (idxObj.superLongLine) superLongLine = true;
           if (idxObj.tooLarge) { tooLarge = true; editable = false; modifiedContent = ''; }
           else if (idxObj.isBinary) { isBinary = true; editable = false; modifiedContent = ''; }
           else baseContent = idxObj.content;
         } else {
-          const headObj = await this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`);
+          const headObj = await this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`, forceLoad);
           baseRef = 'HEAD';
+          if (headObj.largeFileMode) largeFileMode = true;
+          if (headObj.superLongLine) superLongLine = true;
           if (headObj.tooLarge) { tooLarge = true; editable = false; modifiedContent = ''; }
           else if (headObj.isBinary) { isBinary = true; editable = false; modifiedContent = ''; }
           else baseContent = headObj.content;
@@ -305,9 +343,11 @@ export class GitEngine {
       baseRef = 'HEAD';
       editable = false;
       const [headObj, idxObj] = await Promise.all([
-        this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`),
-        this.readGitObjectSafe(realRepo, `:${gitRel}`),
+        this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`, forceLoad),
+        this.readGitObjectSafe(realRepo, `:${gitRel}`, forceLoad),
       ]);
+      if (headObj.largeFileMode || idxObj.largeFileMode) largeFileMode = true;
+      if (headObj.superLongLine || idxObj.superLongLine) superLongLine = true;
       if (headObj.tooLarge || idxObj.tooLarge) {
         tooLarge = true;
       } else if (headObj.isBinary || idxObj.isBinary) {
@@ -331,16 +371,31 @@ export class GitEngine {
         if (fs.existsSync(absPath)) {
           const st = fs.statSync(absPath);
           mtimeMs = st.mtimeMs;
-          if (st.size > MAX_EDITABLE_BYTES) {
+          if (st.size > maxAllowed) {
             tooLarge = true;
+            largeFileMode = true;
           } else {
+            if (st.size > SOFT_LARGE_BYTES) largeFileMode = true;
             const buf = fs.readFileSync(absPath);
             if (isBinaryBuffer(buf)) {
               isBinary = true;
             } else {
-              modifiedContent = buf.toString('utf8');
-              sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-              editable = true;
+              const text = buf.toString('utf8');
+              if (hasSuperLongLine(text)) {
+                superLongLine = true;
+                largeFileMode = true;
+                if (!forceLoad) {
+                  tooLarge = true;
+                } else {
+                  modifiedContent = text;
+                  sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+                  editable = true;
+                }
+              } else {
+                modifiedContent = text;
+                sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+                editable = true;
+              }
             }
           }
         } else {
@@ -348,7 +403,9 @@ export class GitEngine {
         }
       } else {
         editable = false;
-        const headObj = await this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`);
+        const headObj = await this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`, forceLoad);
+        if (headObj.largeFileMode) largeFileMode = true;
+        if (headObj.superLongLine) superLongLine = true;
         if (headObj.tooLarge) tooLarge = true;
         else if (headObj.isBinary) isBinary = true;
         else if (headObj.exists) {
@@ -359,7 +416,9 @@ export class GitEngine {
         }
       }
       if (!isBinary && !tooLarge) {
-        const baseObj = await this.readGitObjectSafe(realRepo, `${baseRef}:${gitRel}`);
+        const baseObj = await this.readGitObjectSafe(realRepo, `${baseRef}:${gitRel}`, forceLoad);
+        if (baseObj.largeFileMode) largeFileMode = true;
+        if (baseObj.superLongLine) superLongLine = true;
         if (baseObj.tooLarge) { tooLarge = true; editable = false; modifiedContent = ''; }
         else if (baseObj.isBinary) { isBinary = true; editable = false; modifiedContent = ''; }
         else baseContent = baseObj.content;
@@ -399,6 +458,8 @@ export class GitEngine {
       language: detectLanguage(gitRel),
       isBinary,
       tooLarge,
+      largeFileMode: largeFileMode || undefined,
+      superLongLine: superLongLine || undefined,
       isUntracked,
       isDeleted,
       conflicted,

@@ -18,8 +18,24 @@ import { discoverReposInProject, pickRepoColor } from './discovery';
 import { assertWithinAllowedRoots, execGit, execSafeBinary } from './security';
 import type { StateStore } from './state';
 
-export const MAX_EDITABLE_BYTES = 512 * 1024; // 512 KB editor guard
+export const SOFT_LARGE_BYTES = 2 * 1024 * 1024; // 2 MB: auto performance mode
+export const HARD_LARGE_BYTES = 10 * 1024 * 1024; // 10 MB: confirm before loading
+export const FORCE_LOAD_MAX_BYTES = 25 * 1024 * 1024; // 25 MB: hard ceiling when forceLoad=true
+export const SUPER_LONG_LINE_CHARS = 50_000; // minified single-line guard
+export const MAX_EDITABLE_BYTES = HARD_LARGE_BYTES;
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB image preview guard
+
+export function hasSuperLongLine(content: string, threshold = SUPER_LONG_LINE_CHARS): boolean {
+  let lineStart = 0;
+  while (lineStart < content.length) {
+    const nl = content.indexOf('\n', lineStart);
+    const lineEnd = nl === -1 ? content.length : nl;
+    if (lineEnd - lineStart > threshold) return true;
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  return false;
+}
 
 const HEAVY_IGNORE_DIRS = new Set([
   'node_modules',
@@ -345,7 +361,7 @@ export class FsEngine {
     return out;
   }
 
-  readFile(absPath: string, repoPath?: string): FileReadResult {
+  readFile(absPath: string, repoPath?: string, forceLoad = false): FileReadResult {
     const realPath = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
     const stat = fs.statSync(realPath);
     if (!stat.isFile()) throw new Error(`Not a file: ${absPath}`);
@@ -389,7 +405,8 @@ export class FsEngine {
       };
     }
 
-    if (stat.size > MAX_EDITABLE_BYTES) {
+    const maxAllowed = forceLoad ? FORCE_LOAD_MAX_BYTES : HARD_LARGE_BYTES;
+    if (stat.size > maxAllowed) {
       return {
         absPath: realPath,
         relPath,
@@ -402,6 +419,7 @@ export class FsEngine {
         isBinary: false,
         isImage: false,
         tooLarge: true,
+        largeFileMode: true,
       };
     }
 
@@ -423,6 +441,27 @@ export class FsEngine {
     }
 
     const content = buf.toString('utf8');
+    const superLongLine = hasSuperLongLine(content);
+    const largeFileMode = stat.size > SOFT_LARGE_BYTES || superLongLine;
+
+    if (superLongLine && !forceLoad) {
+      return {
+        absPath: realPath,
+        relPath,
+        repoPath,
+        content: '',
+        sha256: '',
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        language,
+        isBinary: false,
+        isImage: false,
+        tooLarge: true,
+        largeFileMode: true,
+        superLongLine: true,
+      };
+    }
+
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
     const draft = this.state.getDraft(realPath);
 
@@ -439,6 +478,8 @@ export class FsEngine {
       isImage: ext === '.svg',
       imageDataUrl: ext === '.svg' ? `data:image/svg+xml;base64,${buf.toString('base64')}` : undefined,
       tooLarge: false,
+      largeFileMode: largeFileMode || undefined,
+      superLongLine: superLongLine || undefined,
       draft,
     };
   }
