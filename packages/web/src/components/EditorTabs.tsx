@@ -1,10 +1,11 @@
 import type { JSX } from 'preact';
-import type { Locale } from '@shared/types';
+import type { Locale, SplitDirection } from '@shared/types';
 import { t } from '../i18n';
-import { FileIcon } from './Icons';
+import { AGY_DRAG_MIME } from './FileTree';
+import { FileIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
 
 export interface OpenEditorTab {
-  key: string; // unique tab key: "edit:<absPath>" or "diff:<mode>:<absPath>"
+  key: string;
   kind: 'edit' | 'diff';
   absPath: string;
   relPath: string;
@@ -25,7 +26,7 @@ interface Props {
   activeKey: string | null;
   onSelect: (key: string) => void;
   onClose: (key: string) => void;
-  onSplitActive?: () => void;
+  onSplitActive?: (direction: SplitDirection) => void;
   onClosePane?: () => void;
 }
 
@@ -58,7 +59,19 @@ export function EditorTabs({
             <div
               key={tab.key}
               class={`editor-tab ${active ? 'active' : ''}`}
-              data-tip={`${tab.absPath}${tab.kind === 'diff' ? ` (${tab.diffMode} Diff)` : ''}\n提示：鼠标中键可快速关闭标签`}
+              draggable
+              onDragStart={(e) => {
+                e.dataTransfer?.setData('text/plain', tab.absPath);
+                e.dataTransfer?.setData(
+                  AGY_DRAG_MIME,
+                  JSON.stringify({
+                    source: 'tab',
+                    fromPane: pane,
+                    tab,
+                  }),
+                );
+              }}
+              data-tip={`${tab.absPath}${tab.kind === 'diff' ? ` (${tab.diffMode} Diff)` : ''}\n提示：可拖拽标签到编辑区边缘自定义横/竖分屏；中键关闭`}
               onClick={() => onSelect(tab.key)}
               onMouseDown={(e) => {
                 if (e.button === 1) {
@@ -68,7 +81,7 @@ export function EditorTabs({
               }}
             >
               {tab.repoColor && <span class="repo-dot" style={{ background: tab.repoColor }} />}
-              <FileIcon name={tab.fileName} size={13} />
+              <FileIcon name={tab.fileName} size={14} />
               <span>{tab.fileName}</span>
               {tab.kind === 'diff' && (
                 <span class="editor-tab-disambig">
@@ -85,7 +98,7 @@ export function EditorTabs({
                   onClose(tab.key);
                 }}
               >
-                ×
+                <XIcon size={11} />
               </button>
             </div>
           );
@@ -94,17 +107,26 @@ export function EditorTabs({
 
       <div class="editor-tabs-actions">
         {onSplitActive && activeKey && (
-          <button
-            class="icon-btn"
-            data-tip={pane === 'primary' ? t(locale, 'openToSide') : t(locale, 'moveToOtherPane')}
-            onClick={onSplitActive}
-          >
-            ◫
-          </button>
+          <>
+            <button
+              class="icon-btn"
+              data-tip="横向分屏预览（左右并排对比）"
+              onClick={() => onSplitActive('horizontal')}
+            >
+              <SplitHIcon size={13} />
+            </button>
+            <button
+              class="icon-btn"
+              data-tip="竖向分屏预览（上下并排对比）"
+              onClick={() => onSplitActive('vertical')}
+            >
+              <SplitVIcon size={13} />
+            </button>
+          </>
         )}
         {pane === 'secondary' && onClosePane && (
           <button class="icon-btn" data-tip={t(locale, 'closeSplitPane')} onClick={onClosePane}>
-            ×
+            <XIcon size={12} />
           </button>
         )}
       </div>

@@ -2,6 +2,7 @@ import { useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
 import { t } from '../i18n';
+import { FolderIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -31,7 +32,8 @@ export function WelcomeView({ locale, busy, onPickFolder, onAddPath }: Props): J
         </div>
 
         <button class="btn-primary" style={{ height: '34px' }} disabled={busy} onClick={onPickFolder}>
-          📁 {t(locale, 'pickFolder')}
+          <FolderIcon open size={15} />
+          <span>{t(locale, 'pickFolder')}</span>
         </button>
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', gap: '6px' }}>

@@ -3,7 +3,16 @@ import type { JSX } from 'preact';
 import type { Locale, SearchMatch, SearchResult } from '@shared/types';
 import { bridge } from '../api';
 import { t } from '../i18n';
-import { ChevronIcon, FileIcon, RefreshIcon } from './Icons';
+import type { ConfirmDialogRequest } from './ConfirmDialog';
+import {
+  BookOpenIcon,
+  ChevronIcon,
+  FileIcon,
+  RefreshIcon,
+  ReplaceIcon,
+  SettingsIcon,
+  XIcon,
+} from './Icons';
 
 interface Props {
   locale: Locale;
@@ -11,6 +20,8 @@ interface Props {
   openFilePaths: string[];
   folderScopePreset?: { includePath: string; nonce: number } | null;
   onOpenMatch: (absPath: string, line: number, repoPath?: string, repoColor?: string) => void;
+  onRequestConfirm: (req: ConfirmDialogRequest) => void;
+  onReplaced: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -20,6 +31,8 @@ export function SearchPanel({
   openFilePaths,
   folderScopePreset,
   onOpenMatch,
+  onRequestConfirm,
+  onReplaced,
   onToast,
 }: Props): JSX.Element {
   const queryRef = useRef<HTMLTextAreaElement>(null);
@@ -44,7 +57,6 @@ export function SearchPanel({
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [dismissedFiles, setDismissedFiles] = useState<Record<string, boolean>>({});
 
-  // Respond to "Find in Folder" from FileTree right-click menu
   useEffect(() => {
     if (!folderScopePreset) return;
     setIncludePattern(folderScopePreset.includePath);
@@ -66,13 +78,23 @@ export function SearchPanel({
     useIgnoreOverride?: boolean;
   }) => {
     if (!projectId || !query) return;
+    const useRe = overrides?.regexOverride ?? regex;
+    if (useRe) {
+      try {
+        new RegExp(query);
+      } catch (e) {
+        onToast(`正则表达式语法错误: ${e instanceof Error ? e.message : String(e)}`, 'error');
+        return;
+      }
+    }
+
     setLoading(true);
     setDismissedFiles({});
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
         query,
-        regex: overrides?.regexOverride ?? regex,
+        regex: useRe,
         caseSensitive: overrides?.caseOverride ?? caseSensitive,
         wholeWord: overrides?.wholeWordOverride ?? wholeWord,
         includePattern: (overrides?.includeOverride ?? includePattern).trim() || undefined,
@@ -90,29 +112,36 @@ export function SearchPanel({
     }
   };
 
-  const handleReplaceFiles = async (targetPaths: string[]) => {
+  const requestReplaceFiles = (targetPaths: string[]) => {
     if (!query || targetPaths.length === 0) return;
-    if (!confirm(`${t(locale, 'replaceAllBtn')} "${query}" -> "${replaceText}" (${targetPaths.length} files)?`)) {
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await bridge.callTool<{ updatedFiles: number; totalReplacements: number }>('agy_fs_replace', {
-        filePaths: targetPaths,
-        query,
-        replacement: replaceText,
-        regex,
-        caseSensitive,
-        wholeWord,
-        preserveCase,
-      });
-      onToast(`已替换 ${res.totalReplacements} 处（${res.updatedFiles} 个文件）`, 'success');
-      await runSearch();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setLoading(false);
-    }
+    onRequestConfirm({
+      title: '确认批量替换',
+      message: `确定将 ${targetPaths.length} 个文件中的匹配内容替换为新文本吗？`,
+      detail: `查找: "${query}"\n替换为: "${replaceText}"`,
+      confirmLabel: '确认替换',
+      danger: true,
+      onConfirm: async () => {
+        setLoading(true);
+        try {
+          const res = await bridge.callTool<{ updatedFiles: number; totalReplacements: number }>('agy_fs_replace', {
+            filePaths: targetPaths,
+            query,
+            replacement: replaceText,
+            regex,
+            caseSensitive,
+            wholeWord,
+            preserveCase,
+          });
+          onToast(`已替换 ${res.totalReplacements} 处（${res.updatedFiles} 个文件）`, 'success');
+          onReplaced();
+          await runSearch();
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : String(err), 'error');
+        } finally {
+          setLoading(false);
+        }
+      },
+    });
   };
 
   const grouped = new Map<string, SearchMatch[]>();
@@ -153,21 +182,20 @@ export function SearchPanel({
 
   return (
     <>
-      {/* Header matching VS Code / Cursor Search toolbar */}
       <div class="sidebar-header">
         <span>{t(locale, 'search')}</span>
         <div style={{ display: 'flex', gap: '2px' }}>
           <button
             class="icon-btn"
-            title={t(locale, 'refresh')}
+            data-tip={t(locale, 'refresh')}
             disabled={!query || loading}
             onClick={() => void runSearch()}
           >
-            <RefreshIcon />
+            <RefreshIcon size={13} />
           </button>
           <button
             class="icon-btn"
-            title={t(locale, 'clearSearch')}
+            data-tip={t(locale, 'clearSearch')}
             disabled={!result && !query}
             onClick={() => {
               setQuery('');
@@ -175,34 +203,32 @@ export function SearchPanel({
               setDismissedFiles({});
             }}
           >
-            ✕
+            <XIcon size={12} />
           </button>
           <button
             class="icon-btn"
-            title={allCollapsed ? t(locale, 'expandAll') : t(locale, 'collapseAll')}
+            data-tip={allCollapsed ? t(locale, 'expandAll') : t(locale, 'collapseAll')}
             disabled={allFileKeys.length === 0}
             onClick={toggleCollapseAll}
           >
-            {allCollapsed ? '⊞' : '⊟'}
+            <ChevronIcon open={!allCollapsed} size={11} />
           </button>
         </div>
       </div>
 
-      {/* Search + Replace + Include/Exclude Controls */}
       <div class="search-box-section">
         <div class="search-row-grid">
           <button
             type="button"
             class="search-collapse-btn"
-            title={t(locale, 'toggleReplace')}
+            data-tip={t(locale, 'toggleReplace')}
             onClick={() => setShowReplace((v) => !v)}
           >
             <ChevronIcon open={showReplace} size={11} />
           </button>
 
           <div class="search-inputs-col">
-            {/* Multiline Search Box with Aa / ab / .* */}
-            <div class="search-input-wrap">
+            <div class={`search-input-wrap ${loading ? 'border-beam' : ''}`}>
               <textarea
                 ref={queryRef}
                 class="search-textarea"
@@ -221,7 +247,7 @@ export function SearchPanel({
                 <button
                   type="button"
                   class={`search-opt-btn ${caseSensitive ? 'active' : ''}`}
-                  title={t(locale, 'matchCase')}
+                  data-tip={t(locale, 'matchCase')}
                   onClick={() => {
                     const next = !caseSensitive;
                     setCaseSensitive(next);
@@ -233,7 +259,7 @@ export function SearchPanel({
                 <button
                   type="button"
                   class={`search-opt-btn ${wholeWord ? 'active' : ''}`}
-                  title={t(locale, 'wholeWord')}
+                  data-tip={t(locale, 'wholeWord')}
                   style={{ textDecoration: 'underline' }}
                   onClick={() => {
                     const next = !wholeWord;
@@ -246,7 +272,7 @@ export function SearchPanel({
                 <button
                   type="button"
                   class={`search-opt-btn ${regex ? 'active' : ''}`}
-                  title={t(locale, 'useRegex')}
+                  data-tip={t(locale, 'useRegex')}
                   onClick={() => {
                     const next = !regex;
                     setRegex(next);
@@ -258,7 +284,6 @@ export function SearchPanel({
               </div>
             </div>
 
-            {/* Replace Box with AB (Preserve Case) & Replace All */}
             {showReplace && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                 <div class="search-input-wrap" style={{ flex: 1 }}>
@@ -272,7 +297,7 @@ export function SearchPanel({
                     <button
                       type="button"
                       class={`search-opt-btn ${preserveCase ? 'active' : ''}`}
-                      title={t(locale, 'preserveCase')}
+                      data-tip={t(locale, 'preserveCase')}
                       onClick={() => setPreserveCase((v) => !v)}
                     >
                       AB
@@ -283,22 +308,21 @@ export function SearchPanel({
                   type="button"
                   class="icon-btn"
                   style={{ border: '1px solid var(--border-primary)', height: '28px', width: '28px' }}
-                  title={t(locale, 'replaceAllBtn')}
+                  data-tip={t(locale, 'replaceAllBtn')}
                   disabled={loading || allFileKeys.length === 0}
-                  onClick={() => void handleReplaceFiles(allFileKeys)}
+                  onClick={() => requestReplaceFiles(allFileKeys)}
                 >
-                  ⇄
+                  <ReplaceIcon size={13} />
                 </button>
               </div>
             )}
           </div>
         </div>
 
-        {/* Toggle Files to Include / Exclude */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingLeft: '22px' }}>
           <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
             {loading
-              ? '...'
+              ? '正在搜索...'
               : result
                 ? `${visibleMatchCount} ${locale === 'zh-CN' ? '个结果，位于' : 'results in'} ${allFileKeys.length} ${locale === 'zh-CN' ? '个文件' : 'files'}${result.truncated ? '+' : ''}`
                 : ''}
@@ -306,7 +330,7 @@ export function SearchPanel({
           <button
             type="button"
             class={`icon-btn ${showDetails ? 'active' : ''}`}
-            title={t(locale, 'toggleSearchDetails')}
+            data-tip={t(locale, 'toggleSearchDetails')}
             onClick={() => setShowDetails((v) => !v)}
           >
             ···
@@ -315,11 +339,8 @@ export function SearchPanel({
 
         {showDetails && (
           <div style={{ paddingLeft: '22px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {/* Files to include + Only Open Editors toggle */}
             <div>
-              <div class="search-field-label">
-                <span>{t(locale, 'includeFilesLabel')}</span>
-              </div>
+              <div class="search-field-label">{t(locale, 'includeFilesLabel')}</div>
               <div class="search-input-wrap">
                 <input
                   class="search-inline-input"
@@ -333,23 +354,20 @@ export function SearchPanel({
                 <button
                   type="button"
                   class={`search-opt-btn ${onlyOpenFiles ? 'solid-active' : ''}`}
-                  title={t(locale, 'onlyOpenFiles')}
+                  data-tip={t(locale, 'onlyOpenFiles')}
                   onClick={() => {
                     const next = !onlyOpenFiles;
                     setOnlyOpenFiles(next);
                     if (query) void runSearch({ onlyOpenOverride: next });
                   }}
                 >
-                  📖
+                  <BookOpenIcon size={12} />
                 </button>
               </div>
             </div>
 
-            {/* Files to exclude + Use Ignore Files toggle */}
             <div>
-              <div class="search-field-label">
-                <span>{t(locale, 'excludeFilesLabel')}</span>
-              </div>
+              <div class="search-field-label">{t(locale, 'excludeFilesLabel')}</div>
               <div class="search-input-wrap">
                 <input
                   class="search-inline-input"
@@ -363,14 +381,14 @@ export function SearchPanel({
                 <button
                   type="button"
                   class={`search-opt-btn ${useIgnoreFiles ? 'solid-active' : ''}`}
-                  title={t(locale, 'useIgnoreFiles')}
+                  data-tip={t(locale, 'useIgnoreFiles')}
                   onClick={() => {
                     const next = !useIgnoreFiles;
                     setUseIgnoreFiles(next);
                     if (query) void runSearch({ useIgnoreOverride: next });
                   }}
                 >
-                  ⚙
+                  <SettingsIcon size={12} />
                 </button>
               </div>
             </div>
@@ -378,7 +396,6 @@ export function SearchPanel({
         )}
       </div>
 
-      {/* Grouped Search Results */}
       <div class="sidebar-scroll">
         {result && allFileKeys.length === 0 && (
           <div class="empty-editor" style={{ padding: '20px' }}>
@@ -403,25 +420,25 @@ export function SearchPanel({
                 <ChevronIcon open={!isCollapsed} />
                 <span class="repo-dot" style={{ background: first.repoColor }} />
                 <FileIcon name={base} />
-                <span class="tree-row-label" title={`${first.repoName}/${first.relPath}`}>
+                <span class="tree-row-label" data-tip={`${first.repoName}/${first.relPath}`}>
                   {base} <span class="tree-row-sub">{first.repoName}/{first.relPath}</span>
                 </span>
                 <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
                   {showReplace && (
                     <button
                       class="tab-icon-btn"
-                      title={t(locale, 'replaceFileBtn')}
-                      onClick={() => void handleReplaceFiles([absPath])}
+                      data-tip={t(locale, 'replaceFileBtn')}
+                      onClick={() => requestReplaceFiles([absPath])}
                     >
-                      ⇄
+                      <ReplaceIcon size={12} />
                     </button>
                   )}
                   <button
                     class="tab-icon-btn"
-                    title={t(locale, 'close')}
+                    data-tip="从结果列表中隐藏此文件"
                     onClick={() => setDismissedFiles((prev) => ({ ...prev, [absPath]: true }))}
                   >
-                    ×
+                    <XIcon size={11} />
                   </button>
                 </span>
                 <span class="project-tab-badge">{matches.length}</span>

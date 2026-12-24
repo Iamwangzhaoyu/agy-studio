@@ -54,18 +54,38 @@ export interface DiscoveredRepo {
   isSubmodule: boolean;
 }
 
+interface DiscoveryCacheEntry {
+  key: string;
+  ts: number;
+  value: { repos: DiscoveredRepo[]; nonGitRoots: string[] };
+}
+
+const discoveryCache = new Map<string, DiscoveryCacheEntry>();
+const DISCOVERY_TTL_MS = 30_000;
+
+export function invalidateDiscoveryCache(projectId?: string): void {
+  if (projectId) discoveryCache.delete(projectId);
+  else discoveryCache.clear();
+}
+
 /**
  * Discover Git repositories inside a project's configured root directories.
- * Supports:
- * - Single repo (root itself contains .git)
- * - Flat multi-repo workspace (parent dir containing multiple child repos)
- * - Nested repos / submodules / worktrees (up to maxDepth = 4)
- * - Multi-root projects (multiple arbitrary directories in one tab)
+ * Cached for 30s per project to keep 2s poll_rev under 1ms without repeated recursive scans.
  */
-export function discoverReposInProject(project: ProjectTabConfig, maxDepth = 4): {
+export function discoverReposInProject(
+  project: ProjectTabConfig,
+  maxDepth = 4,
+  forceRefresh = false,
+): {
   repos: DiscoveredRepo[];
   nonGitRoots: string[];
 } {
+  const key = `${project.roots.join('|')}#${maxDepth}`;
+  const cached = discoveryCache.get(project.id);
+  if (!forceRefresh && cached && cached.key === key && Date.now() - cached.ts < DISCOVERY_TTL_MS) {
+    return cached.value;
+  }
+
   const seen = new Set<string>();
   const repos: DiscoveredRepo[] = [];
   const nonGitRoots: string[] = [];
@@ -82,7 +102,9 @@ export function discoverReposInProject(project: ProjectTabConfig, maxDepth = 4):
   }
 
   repos.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
-  return { repos, nonGitRoots };
+  const value = { repos, nonGitRoots };
+  discoveryCache.set(project.id, { key, ts: Date.now(), value });
+  return value;
 }
 
 function scanDirForGit(

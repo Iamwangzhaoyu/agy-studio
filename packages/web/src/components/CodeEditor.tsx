@@ -17,6 +17,8 @@ import { buildCursorExtras, getLanguageExtension, insertTurboConsoleLog } from '
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import { renderMarkdownSafe } from '../utils/markdown';
+import type { ConfirmDialogRequest } from './ConfirmDialog';
+import { DiffIcon, ExternalIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -24,12 +26,14 @@ interface Props {
   relPath: string;
   repoPath?: string;
   jumpLine?: number;
+  reloadNonce?: number;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onDirtyChange: (dirty: boolean) => void;
   onCursorChange: (line: number, col: number, lang: string) => void;
   onSaved: () => void;
   onOpenDiff?: () => void;
+  onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -39,12 +43,14 @@ export function CodeEditor({
   relPath,
   repoPath,
   jumpLine,
+  reloadNonce = 0,
   isDark,
   settings,
   onDirtyChange,
   onCursorChange,
   onSaved,
   onOpenDiff,
+  onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -92,11 +98,18 @@ export function CodeEditor({
 
   useEffect(() => {
     setPreviewMode(false);
+    if (draftTimerRef.current) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
     void loadFile();
     return () => {
-      if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+      if (draftTimerRef.current) {
+        window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
     };
-  }, [absPath]);
+  }, [absPath, reloadNonce]);
 
   const handleSave = async (force = false) => {
     const view = viewRef.current;
@@ -198,7 +211,7 @@ export function CodeEditor({
         highlightSelectionMatches(),
         EditorState.tabSize.of(settings.tabSize),
         ...(settings.wordWrap ? [EditorView.lineWrapping] : []),
-        ...createEditorTheme(isDark, settings.fontSize),
+        ...createEditorTheme(settings.syntaxTheme || 'github-dark-default', isDark, settings.fontSize),
         ...getLanguageExtension(fileInfo.language),
         ...buildCursorExtras({
           settings,
@@ -333,7 +346,8 @@ export function CodeEditor({
               data-tip={t(locale, 'viewDiffTip')}
               onClick={onOpenDiff}
             >
-              {t(locale, 'viewDiff')}
+              <DiffIcon size={12} />
+              <span>{t(locale, 'viewDiff')}</span>
             </button>
           )}
           <button
@@ -344,7 +358,7 @@ export function CodeEditor({
               if (!ok) onToast('Native fileView unavailable in current surface', 'info');
             }}
           >
-            ↗
+            <ExternalIcon size={13} />
           </button>
         </div>
       </div>
@@ -352,13 +366,21 @@ export function CodeEditor({
       {/* Shadow Draft Recovery Banner */}
       {recoveredDraft && (
         <div class="inline-banner info">
-          <span>💾 {t(locale, 'draftRecovered')}</span>
+          <span>{t(locale, 'draftRecovered')}</span>
           <button
             class="btn-secondary"
-            onClick={async () => {
-              await bridge.callTool('agy_draft_clear', { absPath });
-              await loadFile();
-            }}
+            onClick={() =>
+              onRequestConfirm({
+                title: '确认丢弃影子草稿',
+                message: `确定丢弃 "${fileName}" 未保存的草稿并恢复磁盘内容吗？`,
+                confirmLabel: '确认丢弃',
+                danger: true,
+                onConfirm: async () => {
+                  await bridge.callTool('agy_draft_clear', { absPath });
+                  await loadFile();
+                },
+              })
+            }
           >
             {t(locale, 'discardDraft')}
           </button>
@@ -368,12 +390,23 @@ export function CodeEditor({
       {/* External Agent Concurrent Modification Guard */}
       {diskConflict && (
         <div class="inline-banner danger">
-          <span>⚠️ {t(locale, 'diskConflictTitle')}</span>
+          <span>{t(locale, 'diskConflictTitle')}</span>
           <div style={{ display: 'flex', gap: '6px' }}>
             <button class="btn-primary" onClick={() => void loadFile()}>
               {t(locale, 'reloadDisk')}
             </button>
-            <button class="btn-danger" onClick={() => void handleSave(true)}>
+            <button
+              class="btn-danger"
+              onClick={() =>
+                onRequestConfirm({
+                  title: '确认强制覆盖磁盘文件',
+                  message: `磁盘上的 "${fileName}" 已被外部修改。强制覆盖将丢失磁盘最新改动，确认继续吗？`,
+                  confirmLabel: '强制覆盖',
+                  danger: true,
+                  onConfirm: () => handleSave(true),
+                })
+              }
+            >
               {t(locale, 'overwriteDisk')}
             </button>
           </div>

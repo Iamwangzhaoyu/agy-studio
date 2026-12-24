@@ -12,7 +12,28 @@ import type {
 } from '@shared/types';
 import { bridge } from '../api';
 import { t } from '../i18n';
-import { ChevronIcon, FileIcon, GitBranchIcon, RefreshIcon } from './Icons';
+import type { ConfirmDialogRequest } from './ConfirmDialog';
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  BanIcon,
+  CheckIcon,
+  ChevronIcon,
+  ClockIcon,
+  FileIcon,
+  FolderIcon,
+  GitBranchIcon,
+  ListIcon,
+  MinusIcon,
+  PencilIcon,
+  PlusIcon,
+  RefreshIcon,
+  SparklesIcon,
+  TrashIcon,
+  TreeViewIcon,
+  UndoIcon,
+  XIcon,
+} from './Icons';
 
 interface Props {
   locale: Locale;
@@ -23,6 +44,8 @@ interface Props {
   onOpenDiff: (file: GitChangedFile, diffMode: 'working' | 'staged' | 'branch', compareRef?: string) => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
   onRefresh: () => Promise<void>;
+  onFilesMutated: () => void;
+  onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -50,27 +73,27 @@ export function SourceControl({
   onOpenDiff,
   onAttachPath,
   onRefresh,
+  onFilesMutated,
+  onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
   const [filterText, setFilterText] = useState('');
   const [collapsedRepos, setCollapsedRepos] = useState<Record<string, boolean>>({});
   const [commitMsgs, setCommitMsgs] = useState<Record<string, string>>({});
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
+  const [aiBusyRepo, setAiBusyRepo] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState<'working' | 'branch'>('working');
   const [compareRef, setCompareRef] = useState('main');
   const [compareResults, setCompareResults] = useState<Record<string, GitChangedFile[]>>({});
 
-  // Branch picker modal
   const [branchModalRepo, setBranchModalRepo] = useState<string | null>(null);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [newBranchName, setNewBranchName] = useState('');
 
-  // Batch checkout modal
   const [batchCheckoutOpen, setBatchCheckoutOpen] = useState(false);
   const [batchBranchName, setBatchBranchName] = useState('');
   const [batchCreateBranch, setBatchCreateBranch] = useState(false);
 
-  // Hygiene modal & smart Git error recovery banner
   const [pendingHygiene, setPendingHygiene] = useState<PendingHygieneCommit | null>(null);
   const [repoError, setRepoError] = useState<RepoErrorBanner | null>(null);
 
@@ -116,7 +139,8 @@ export function SourceControl({
       if (!res.ok) throw new Error(res.message || res.stderr || 'Checkout failed');
       setBranchModalRepo(null);
       await onRefresh();
-      onToast(`Switched to ${branch}`, 'success');
+      onFilesMutated();
+      onToast(`已切换到分支 ${branch}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -124,16 +148,24 @@ export function SourceControl({
     }
   };
 
-  const handleDeleteBranch = async (repoPath: string, branch: string) => {
-    if (!confirm(`${t(locale, 'delete')} branch "${branch}"?`)) return;
-    try {
-      const res = await bridge.callTool<GitActionResult>('agy_git_delete_branch', { repoPath, branch });
-      if (!res.ok) throw new Error(res.message || res.stderr);
-      await openBranchModal(repoPath);
-      onToast(`Deleted ${branch}`, 'success');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    }
+  const requestDeleteBranch = (repoPath: string, branch: string) => {
+    onRequestConfirm({
+      title: '确认删除本地分支',
+      message: `确定删除本地分支 "${branch}" 吗？`,
+      detail: branch,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          const res = await bridge.callTool<GitActionResult>('agy_git_delete_branch', { repoPath, branch });
+          if (!res.ok) throw new Error(res.message || res.stderr);
+          await openBranchModal(repoPath);
+          onToast(`已删除分支 ${branch}`, 'success');
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : String(err), 'error');
+        }
+      },
+    });
   };
 
   const handleStage = async (repoPath: string, relPaths: string[]) => {
@@ -160,25 +192,40 @@ export function SourceControl({
     }
   };
 
-  const handleDiscard = async (repoPath: string, relPaths: string[]) => {
-    if (!confirm(t(locale, 'discardConfirm'))) return;
-    setBusyRepo(repoPath);
-    try {
-      await bridge.callTool('agy_git_discard', { repoPath, relPaths });
-      await onRefresh();
-      onToast('Discarded changes', 'info');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusyRepo(null);
-    }
+  const requestDiscard = (repoPath: string, repoName: string, relPaths: string[]) => {
+    const isAll = relPaths.length === 0;
+    onRequestConfirm({
+      title: isAll ? '确认放弃全部未暂存更改' : '确认放弃文件修改',
+      message: isAll
+        ? `确定放弃仓库 "${repoName}" 中的全部未暂存更改吗？未跟踪的新文件将被永久删除且无法恢复。`
+        : `确定放弃以下文件的未暂存修改吗？若为未跟踪的新文件将被永久删除且无法恢复。`,
+      detail: isAll ? `${repoName} (全部未暂存/未跟踪文件)` : relPaths.join('\n'),
+      confirmLabel: '确认放弃',
+      danger: true,
+      onConfirm: async () => {
+        setBusyRepo(repoPath);
+        try {
+          const res = await bridge.callTool<GitActionResult>('agy_git_discard', { repoPath, relPaths });
+          if (res && res.ok === false) {
+            throw new Error(res.message || res.stderr || '放弃修改失败');
+          }
+          await onRefresh();
+          onFilesMutated();
+          onToast(isAll ? `已放弃 ${repoName} 全部更改` : `已放弃修改: ${relPaths[0]}`, 'success');
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : String(err), 'error');
+        } finally {
+          setBusyRepo(null);
+        }
+      },
+    });
   };
 
   const handleGitignore = async (repoPath: string, pattern: string) => {
     try {
       await bridge.callTool('agy_git_ignore', { repoPath, pattern });
       await onRefresh();
-      onToast(`Added ${pattern} to .gitignore`, 'success');
+      onToast(`已加入 .gitignore: ${pattern}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -193,7 +240,6 @@ export function SourceControl({
     setBusyRepo(repoPath);
     setRepoError(null);
     try {
-      // Ensure something is staged (auto-stage all if nothing staged, matching Cursor UX)
       const repoState = repos.find((r) => r.repo.path === repoPath);
       const willAutoStage = Boolean(repoState && repoState.staged.length === 0 && repoState.changes.length > 0);
       if (willAutoStage) {
@@ -227,13 +273,13 @@ export function SourceControl({
         if (res.errorCode === 'HOOK_FAILED') {
           setRepoError({ repoPath, action: 'commit', result: res, commitMessage: message });
         } else {
-          onToast(res.message || res.stderr || 'Commit failed', 'error');
+          onToast(res.message || res.stderr || '提交失败', 'error');
         }
         return;
       }
 
       setCommitMsgs((prev) => ({ ...prev, [repoPath]: '' }));
-      onToast(`Committed ${res.commitHash || ''}`, 'success');
+      onToast(`提交成功 ${res.commitHash || ''}`, 'success');
 
       if (opts.pushAfter) {
         await handlePush(repoPath, false);
@@ -247,18 +293,26 @@ export function SourceControl({
     }
   };
 
-  const handleUndoCommit = async (repoPath: string) => {
-    setBusyRepo(repoPath);
-    try {
-      const res = await bridge.callTool<GitActionResult>('agy_git_undo_commit', { repoPath });
-      if (!res.ok) throw new Error(res.message || res.stderr);
-      await onRefresh();
-      onToast('Undid last commit (changes kept staged)', 'success');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusyRepo(null);
-    }
+  const requestUndoCommit = (repoPath: string, repoName: string) => {
+    onRequestConfirm({
+      title: '确认撤销上次提交',
+      message: `确定对 "${repoName}" 执行 git reset --soft HEAD~1 吗？上次提交的改动会保留在暂存区。`,
+      confirmLabel: '确认撤销',
+      danger: false,
+      onConfirm: async () => {
+        setBusyRepo(repoPath);
+        try {
+          const res = await bridge.callTool<GitActionResult>('agy_git_undo_commit', { repoPath });
+          if (!res.ok) throw new Error(res.message || res.stderr);
+          await onRefresh();
+          onToast('已撤销上次提交（改动已保留在暂存区）', 'success');
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : String(err), 'error');
+        } finally {
+          setBusyRepo(null);
+        }
+      },
+    });
   };
 
   const handleFetch = async (repoPath: string) => {
@@ -267,7 +321,7 @@ export function SourceControl({
       const res = await bridge.callTool<GitActionResult>('agy_git_fetch', { repoPath });
       if (!res.ok) throw new Error(res.message || res.stderr);
       await onRefresh();
-      onToast('Fetch completed', 'success');
+      onToast('Fetch 完成', 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -282,7 +336,8 @@ export function SourceControl({
       const res = await bridge.callTool<GitActionResult>('agy_git_pull', { repoPath, rebase });
       if (!res.ok) throw new Error(res.message || res.stderr);
       await onRefresh();
-      onToast(rebase ? 'Pull --rebase completed' : 'Pull completed', 'success');
+      onFilesMutated();
+      onToast(rebase ? 'Pull --rebase 完成' : 'Pull 完成', 'success');
       return true;
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -301,12 +356,12 @@ export function SourceControl({
         if (res.errorCode === 'NO_UPSTREAM' || res.errorCode === 'NON_FAST_FORWARD') {
           setRepoError({ repoPath, action: 'push', result: res });
         } else {
-          onToast(res.message || res.stderr || 'Push failed', 'error');
+          onToast(res.message || res.stderr || 'Push 失败', 'error');
         }
         return;
       }
       await onRefresh();
-      onToast('Push succeeded', 'success');
+      onToast('Push 成功', 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -328,11 +383,12 @@ export function SourceControl({
       });
       const failed = (res.results || []).filter((x) => !x.result.ok);
       await onRefresh();
+      if (action === 'pull' || action === 'checkout') onFilesMutated();
       if (failed.length === 0) {
-        onToast(`Batch ${action} succeeded (${repos.length} repos)`, 'success');
+        onToast(`全仓 ${action} 成功（${repos.length} 个仓库）`, 'success');
       } else {
         onToast(
-          `Batch ${action}: ${failed.length} failed (${failed.map((f) => f.repoName).join(', ')})`,
+          `全仓 ${action}：${failed.length} 个失败（${failed.map((f) => f.repoName).join(', ')}）`,
           'error',
         );
       }
@@ -344,12 +400,13 @@ export function SourceControl({
   };
 
   const handleAIWriteCommit = async (repo: RepoStatusResult) => {
+    setAiBusyRepo(repo.repo.path);
     try {
       const summary = await bridge.callTool<{ diff: string; files: string[] }>('agy_git_ai_diff_summary', {
         repoPath: repo.repo.path,
       });
       const prompt = [
-        `请根据仓库 "${repo.repo.name}" (分支 ${repo.repo.branch}) 的以下变更，用 Conventional Commits 规范生成一条简洁准确的中文/英文 Commit Message：`,
+        `请根据仓库 "${repo.repo.name}" (分支 ${repo.repo.branch}) 的以下变更，用 Conventional Commits 规范生成一条简洁准确的 Commit Message：`,
         '',
         '变更文件：',
         summary.files.join('\n'),
@@ -363,10 +420,13 @@ export function SourceControl({
       onToast(status === 'sent' ? '已发送给 Antigravity 生成 Commit 消息' : t(locale, 'copiedFallback'), 'info');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setAiBusyRepo(null);
     }
   };
 
   const handleAIReviewRepo = async (repo: RepoStatusResult, targetNew: boolean) => {
+    setAiBusyRepo(repo.repo.path);
     try {
       const summary = await bridge.callTool<{ diff: string; files: string[] }>('agy_git_ai_diff_summary', {
         repoPath: repo.repo.path,
@@ -391,6 +451,8 @@ export function SourceControl({
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setAiBusyRepo(null);
     }
   };
 
@@ -410,7 +472,6 @@ export function SourceControl({
     const list = filterAndSort(files);
 
     if (viewMode === 'tree') {
-      // Group by parent directory for clean tree-like indentation
       const grouped = new Map<string, GitChangedFile[]>();
       for (const f of list) {
         const idx = f.relPath.lastIndexOf('/');
@@ -425,20 +486,21 @@ export function SourceControl({
             <div
               key={`dir:${section}:${dir}`}
               class="tree-row"
-              style={{ paddingLeft: '14px', color: 'var(--text-muted)', fontSize: '11px', cursor: 'default' }}
+              style={{ paddingLeft: '12px', color: 'var(--text-muted)', fontSize: '11px', cursor: 'default' }}
             >
-              📁 {dir}
+              <FolderIcon open name={dir.split('/').pop() || ''} size={13} />
+              <span class="tree-row-label">{dir}</span>
             </div>,
           );
         }
         for (const f of items) {
-          out.push(renderSingleFileRow(f, section, dir === '.' ? 14 : 26));
+          out.push(renderSingleFileRow(f, section, dir === '.' ? 12 : 24));
         }
       }
       return out;
     }
 
-    return list.map((f) => renderSingleFileRow(f, section, 14));
+    return list.map((f) => renderSingleFileRow(f, section, 12));
   };
 
   const renderSingleFileRow = (
@@ -473,7 +535,7 @@ export function SourceControl({
         }
       >
         <FileIcon name={base} />
-        <span class="tree-row-label" title={f.relPath}>
+        <span class="tree-row-label" data-tip={f.relPath}>
           {base}
           {viewMode !== 'tree' && dir && <span class="tree-row-sub">{dir}</span>}
         </span>
@@ -481,7 +543,7 @@ export function SourceControl({
         <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
           <button
             class="tab-icon-btn at-btn"
-            title={t(locale, 'attachFileContext')}
+            data-tip={t(locale, 'attachFileContext')}
             onClick={() => onAttachPath(f.absPath, false, base)}
           >
             @
@@ -490,43 +552,43 @@ export function SourceControl({
             <>
               <button
                 class="tab-icon-btn"
-                title={t(locale, 'stage')}
-                onClick={() => handleStage(f.repoPath, [f.relPath])}
+                data-tip={t(locale, 'stage')}
+                onClick={() => void handleStage(f.repoPath, [f.relPath])}
               >
-                +
+                <PlusIcon size={12} />
+              </button>
+              <button
+                class="tab-icon-btn danger"
+                data-tip={t(locale, 'discard')}
+                onClick={() => requestDiscard(f.repoPath, f.repoName, [f.relPath])}
+              >
+                <UndoIcon size={12} />
               </button>
               <button
                 class="tab-icon-btn"
-                title={t(locale, 'discard')}
-                onClick={() => handleDiscard(f.repoPath, [f.relPath])}
+                data-tip={t(locale, 'addToGitignore')}
+                onClick={() => void handleGitignore(f.repoPath, f.relPath)}
               >
-                ↺
-              </button>
-              <button
-                class="tab-icon-btn"
-                title={t(locale, 'addToGitignore')}
-                onClick={() => handleGitignore(f.repoPath, f.relPath)}
-              >
-                ⊗
+                <BanIcon size={11} />
               </button>
             </>
           )}
           {section === 'staged' && (
             <button
               class="tab-icon-btn"
-              title={t(locale, 'unstage')}
-              onClick={() => handleUnstage(f.repoPath, [f.relPath])}
+              data-tip={t(locale, 'unstage')}
+              onClick={() => void handleUnstage(f.repoPath, [f.relPath])}
             >
-              −
+              <MinusIcon size={12} />
             </button>
           )}
           {section === 'conflicts' && (
             <button
               class="tab-icon-btn"
-              title={t(locale, 'markResolved')}
-              onClick={() => handleStage(f.repoPath, [f.relPath])}
+              data-tip={t(locale, 'markResolved')}
+              onClick={() => void handleStage(f.repoPath, [f.relPath])}
             >
-              ✓
+              <CheckIcon size={12} />
             </button>
           )}
         </span>
@@ -543,32 +605,31 @@ export function SourceControl({
         <div style={{ display: 'flex', gap: '2px' }}>
           <button
             class={`icon-btn ${viewMode === 'list' ? 'active' : ''}`}
-            title={t(locale, 'viewList')}
+            data-tip={t(locale, 'viewList')}
             onClick={() => onChangeViewMode('list')}
           >
-            ☰
+            <ListIcon size={13} />
           </button>
           <button
             class={`icon-btn ${viewMode === 'tree' ? 'active' : ''}`}
-            title={t(locale, 'viewTree')}
+            data-tip={t(locale, 'viewTree')}
             onClick={() => onChangeViewMode('tree')}
           >
-            🌲
+            <TreeViewIcon size={13} />
           </button>
           <button
             class={`icon-btn ${viewMode === 'recent' ? 'active' : ''}`}
-            title={t(locale, 'viewRecent')}
+            data-tip={t(locale, 'viewRecent')}
             onClick={() => onChangeViewMode('recent')}
           >
-            ⏱
+            <ClockIcon size={13} />
           </button>
-          <button class="icon-btn" title={t(locale, 'refresh')} onClick={() => void onRefresh()}>
-            <RefreshIcon />
+          <button class="icon-btn" data-tip={t(locale, 'refresh')} onClick={() => void onRefresh()}>
+            <RefreshIcon size={13} />
           </button>
         </div>
       </div>
 
-      {/* Top filter, compare mode & multi-repo batch controls */}
       <div class="sc-toolbar">
         <input
           class="sc-input"
@@ -580,7 +641,7 @@ export function SourceControl({
         <div class="sc-toolbar-row">
           <button
             class={`btn-secondary ${compareMode === 'working' ? 'active' : ''}`}
-            style={{ flex: 1, borderColor: compareMode === 'working' ? 'var(--accent)' : undefined }}
+            style={{ flex: 1 }}
             data-tip="查看当前工作区与暂存区的未提交更改"
             onClick={() => setCompareMode('working')}
           >
@@ -588,7 +649,7 @@ export function SourceControl({
           </button>
           <button
             class={`btn-secondary ${compareMode === 'branch' ? 'active' : ''}`}
-            style={{ flex: 1, borderColor: compareMode === 'branch' ? 'var(--accent)' : undefined }}
+            style={{ flex: 1 }}
             data-tip="将当前分支与 main 或任意目标分支做差异对比"
             onClick={() => {
               setCompareMode('branch');
@@ -610,7 +671,7 @@ export function SourceControl({
               }}
               placeholder="main / origin/main"
             />
-            <button class="btn-secondary" onClick={() => void runBranchCompare(compareRef)}>
+            <button class="btn-secondary" data-tip="立即执行分支差异对比" onClick={() => void runBranchCompare(compareRef)}>
               Go
             </button>
           </div>
@@ -649,9 +710,12 @@ export function SourceControl({
         )}
       </div>
 
-      {/* Multi-repo cards list */}
       <div class="sidebar-scroll">
-        {repos.length === 0 ? (
+        {!snapshot ? (
+          <div class="empty-editor" style={{ padding: '24px 12px', fontSize: '12px' }}>
+            正在检查多仓库 Git 状态...
+          </div>
+        ) : repos.length === 0 ? (
           <div class="empty-editor" style={{ padding: '24px 12px', fontSize: '12px' }}>
             {t(locale, 'noRepos')}
           </div>
@@ -661,6 +725,7 @@ export function SourceControl({
             const totalCount = r.staged.length + r.changes.length + r.conflicts.length;
             const msg = commitMsgs[r.repo.path] || '';
             const isBusy = busyRepo === r.repo.path || busyRepo === '__batch__';
+            const isAiBusy = aiBusyRepo === r.repo.path;
             const errBanner = repoError && repoError.repoPath === r.repo.path ? repoError : null;
             const branchDiffFiles = compareResults[r.repo.path] || [];
 
@@ -674,12 +739,12 @@ export function SourceControl({
                 >
                   <ChevronIcon open={!collapsed} />
                   <span class="repo-dot" style={{ background: r.repo.color }} />
-                  <span class="repo-name" title={r.repo.path}>
+                  <span class="repo-name" data-tip={r.repo.path}>
                     {r.repo.name}
                   </span>
                   <button
                     class="repo-branch-pill"
-                    title={t(locale, 'branchSwitch')}
+                    data-tip={t(locale, 'branchSwitch')}
                     onClick={(e) => {
                       e.stopPropagation();
                       void openBranchModal(r.repo.path);
@@ -689,41 +754,42 @@ export function SourceControl({
                     <span>{r.repo.branch}</span>
                   </button>
                   {(r.repo.ahead > 0 || r.repo.behind > 0) && (
-                    <span class="repo-sync-counts">
+                    <span class="repo-sync-counts" data-tip={`领先远程 ${r.repo.ahead} 个提交，落后 ${r.repo.behind} 个提交`}>
                       {r.repo.ahead > 0 ? `↑${r.repo.ahead}` : ''}
                       {r.repo.behind > 0 ? `↓${r.repo.behind}` : ''}
                     </span>
                   )}
                   <div style={{ marginLeft: 'auto', display: 'flex', gap: '2px' }} onClick={(e) => e.stopPropagation()}>
-                    <button class="tab-icon-btn" title={t(locale, 'fetch')} disabled={isBusy} onClick={() => void handleFetch(r.repo.path)}>
-                      ⟳
+                    <button class="tab-icon-btn" data-tip={t(locale, 'fetch')} disabled={isBusy} onClick={() => void handleFetch(r.repo.path)}>
+                      <RefreshIcon size={12} />
                     </button>
-                    <button class="tab-icon-btn" title={t(locale, 'pull')} disabled={isBusy} onClick={() => void handlePull(r.repo.path)}>
-                      ↓
+                    <button class="tab-icon-btn" data-tip={t(locale, 'pull')} disabled={isBusy} onClick={() => void handlePull(r.repo.path)}>
+                      <ArrowDownIcon size={12} />
                     </button>
-                    <button class="tab-icon-btn" title={t(locale, 'push')} disabled={isBusy} onClick={() => void handlePush(r.repo.path)}>
-                      ↑
+                    <button class="tab-icon-btn" data-tip={t(locale, 'push')} disabled={isBusy} onClick={() => void handlePush(r.repo.path)}>
+                      <ArrowUpIcon size={12} />
                     </button>
                   </div>
                 </div>
 
                 {!collapsed && (
                   <>
-                    {/* Merge/Rebase Active Banner */}
                     {r.repo.mergeState !== 'none' && (
                       <div class="inline-banner danger">
-                        <span>⚠️ {r.repo.mergeState.toUpperCase()}</span>
+                        <span>{r.repo.mergeState.toUpperCase()} 进行中</span>
                         <div style={{ display: 'flex', gap: '4px' }}>
                           <button
                             class="btn-primary"
                             style={{ height: '22px', fontSize: '11px' }}
+                            data-tip="继续完成当前的合并/变基操作"
                             onClick={async () => {
                               const res = await bridge.callTool<GitActionResult>('agy_git_merge_action', {
                                 repoPath: r.repo.path,
                                 operation: 'continue',
                               });
-                              if (!res.ok) onToast(res.message || res.stderr || 'Failed', 'error');
+                              if (!res.ok) onToast(res.message || res.stderr || '操作失败', 'error');
                               await onRefresh();
+                              onFilesMutated();
                             }}
                           >
                             {t(locale, 'continueMerge')}
@@ -731,13 +797,23 @@ export function SourceControl({
                           <button
                             class="btn-danger"
                             style={{ height: '22px', fontSize: '11px' }}
-                            onClick={async () => {
-                              await bridge.callTool('agy_git_merge_action', {
-                                repoPath: r.repo.path,
-                                operation: 'abort',
-                              });
-                              await onRefresh();
-                            }}
+                            data-tip="中止当前合并/变基并恢复到之前状态"
+                            onClick={() =>
+                              onRequestConfirm({
+                                title: `确认中止 ${r.repo.mergeState}`,
+                                message: `确定中止仓库 "${r.repo.name}" 当前的 ${r.repo.mergeState} 操作并恢复现场吗？`,
+                                confirmLabel: '确认中止',
+                                danger: true,
+                                onConfirm: async () => {
+                                  await bridge.callTool('agy_git_merge_action', {
+                                    repoPath: r.repo.path,
+                                    operation: 'abort',
+                                  });
+                                  await onRefresh();
+                                  onFilesMutated();
+                                },
+                              })
+                            }
                           >
                             {t(locale, 'abortMerge')}
                           </button>
@@ -745,7 +821,6 @@ export function SourceControl({
                       </div>
                     )}
 
-                    {/* Smart Git Error Recovery Banner */}
                     {errBanner && (
                       <div class="inline-banner warning" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
                         <div style={{ fontWeight: 600 }}>
@@ -761,7 +836,7 @@ export function SourceControl({
                               overflow: 'auto',
                               background: 'var(--bg-primary)',
                               padding: '5px',
-                              borderRadius: '4px',
+                              borderRadius: '5px',
                             }}
                           >
                             {errBanner.result.stderr.slice(0, 600)}
@@ -835,7 +910,6 @@ export function SourceControl({
                       </div>
                     ) : (
                       <>
-                        {/* Commit Box */}
                         <div class="commit-box">
                           <textarea
                             class="commit-textarea"
@@ -863,7 +937,8 @@ export function SourceControl({
                               disabled={isBusy || !msg.trim()}
                               onClick={() => void executeCommit(r.repo.path, msg)}
                             >
-                              ✓ {t(locale, 'commit')}
+                              <CheckIcon size={13} />
+                              <span>{t(locale, 'commit')}</span>
                             </button>
                             <button
                               class="btn-secondary"
@@ -871,7 +946,7 @@ export function SourceControl({
                               disabled={isBusy || !msg.trim()}
                               onClick={() => void executeCommit(r.repo.path, msg, { pushAfter: true })}
                             >
-                              ↑
+                              <ArrowUpIcon size={12} />
                             </button>
                             <button
                               class="btn-secondary"
@@ -879,41 +954,42 @@ export function SourceControl({
                               disabled={isBusy}
                               onClick={() => void executeCommit(r.repo.path, msg, { amend: true })}
                             >
-                              ✎
+                              <PencilIcon size={12} />
                             </button>
                             <button
                               class="btn-secondary"
                               data-tip={t(locale, 'undoCommit')}
                               disabled={isBusy}
-                              onClick={() => void handleUndoCommit(r.repo.path)}
+                              onClick={() => requestUndoCommit(r.repo.path, r.repo.name)}
                             >
-                              ↶
+                              <UndoIcon size={12} />
                             </button>
                           </div>
 
-                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', gap: '4px' }}>
                             <button
-                              class="btn-secondary"
+                              class={`btn-secondary ${isAiBusy ? 'border-beam' : ''}`}
                               style={{ flex: 1, fontSize: '11px' }}
                               data-tip="将当前仓库 Diff 发送给 Antigravity 自动生成规范 Commit 消息"
-                              disabled={totalCount === 0}
+                              disabled={totalCount === 0 || isAiBusy}
                               onClick={() => void handleAIWriteCommit(r)}
                             >
-                              {t(locale, 'aiWriteCommit')}
+                              <SparklesIcon size={12} />
+                              <span>AI 写 Commit</span>
                             </button>
                             <button
-                              class="btn-secondary"
+                              class={`btn-secondary ${isAiBusy ? 'border-beam' : ''}`}
                               style={{ fontSize: '11px' }}
                               data-tip={t(locale, 'aiReviewNewChat')}
-                              disabled={totalCount === 0}
+                              disabled={totalCount === 0 || isAiBusy}
                               onClick={() => void handleAIReviewRepo(r, true)}
                             >
-                              ✨ Review
+                              <SparklesIcon size={12} />
+                              <span>Review</span>
                             </button>
                           </div>
                         </div>
 
-                        {/* Conflicts Section */}
                         {r.conflicts.length > 0 && (
                           <div>
                             <div class="section-label" style={{ color: 'var(--danger)' }}>
@@ -925,7 +1001,6 @@ export function SourceControl({
                           </div>
                         )}
 
-                        {/* Staged Section */}
                         {r.staged.length > 0 && (
                           <div>
                             <div class="section-label">
@@ -934,17 +1009,16 @@ export function SourceControl({
                               </span>
                               <button
                                 class="tab-icon-btn"
-                                title={t(locale, 'unstageAll')}
+                                data-tip={t(locale, 'unstageAll')}
                                 onClick={() => void handleUnstage(r.repo.path, [])}
                               >
-                                −
+                                <MinusIcon size={12} />
                               </button>
                             </div>
                             {renderFileRows(r.staged, 'staged')}
                           </div>
                         )}
 
-                        {/* Working Changes Section */}
                         {r.changes.length > 0 && (
                           <div>
                             <div class="section-label">
@@ -954,17 +1028,17 @@ export function SourceControl({
                               <div style={{ display: 'flex', gap: '2px' }}>
                                 <button
                                   class="tab-icon-btn"
-                                  title={t(locale, 'stageAll')}
+                                  data-tip={t(locale, 'stageAll')}
                                   onClick={() => void handleStage(r.repo.path, [])}
                                 >
-                                  +
+                                  <PlusIcon size={12} />
                                 </button>
                                 <button
-                                  class="tab-icon-btn"
-                                  title={t(locale, 'discardAll')}
-                                  onClick={() => void handleDiscard(r.repo.path, [])}
+                                  class="tab-icon-btn danger"
+                                  data-tip={t(locale, 'discardAll')}
+                                  onClick={() => requestDiscard(r.repo.path, r.repo.name, [])}
                                 >
-                                  ↺
+                                  <UndoIcon size={12} />
                                 </button>
                               </div>
                             </div>
@@ -993,8 +1067,8 @@ export function SourceControl({
           <div class="modal-box" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <span>{t(locale, 'branchSwitch')}</span>
-              <button class="icon-btn" onClick={() => setBranchModalRepo(null)}>
-                ×
+              <button class="icon-btn" data-tip={t(locale, 'close')} onClick={() => setBranchModalRepo(null)}>
+                <XIcon size={13} />
               </button>
             </div>
             <div class="modal-body">
@@ -1013,7 +1087,8 @@ export function SourceControl({
                   placeholder={t(locale, 'newBranchPlaceholder')}
                 />
                 <button class="btn-primary" type="submit" disabled={!newBranchName.trim()}>
-                  + Create
+                  <PlusIcon size={12} />
+                  <span>创建</span>
                 </button>
               </form>
               <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
@@ -1031,14 +1106,14 @@ export function SourceControl({
                     </span>
                     {!b.current && !b.isRemote && (
                       <button
-                        class="tab-icon-btn"
-                        title={t(locale, 'delete')}
+                        class="tab-icon-btn danger"
+                        data-tip={`${t(locale, 'delete')}分支 ${b.name}`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleDeleteBranch(branchModalRepo, b.name);
+                          requestDeleteBranch(branchModalRepo, b.name);
                         }}
                       >
-                        🗑
+                        <TrashIcon size={12} />
                       </button>
                     )}
                   </div>
@@ -1055,8 +1130,8 @@ export function SourceControl({
           <div class="modal-box" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <span>{t(locale, 'batchCheckout')}</span>
-              <button class="icon-btn" onClick={() => setBatchCheckoutOpen(false)}>
-                ×
+              <button class="icon-btn" data-tip={t(locale, 'close')} onClick={() => setBatchCheckoutOpen(false)}>
+                <XIcon size={13} />
               </button>
             </div>
             <div class="modal-body">
@@ -1073,7 +1148,7 @@ export function SourceControl({
                   checked={batchCreateBranch}
                   onChange={(e) => setBatchCreateBranch((e.target as HTMLInputElement).checked)}
                 />
-                <span>git checkout -b (Create branch if not exists)</span>
+                <span>分支不存在时自动创建 (git checkout -b)</span>
               </label>
             </div>
             <div class="modal-footer">
@@ -1101,9 +1176,9 @@ export function SourceControl({
         <div class="modal-backdrop" onClick={() => setPendingHygiene(null)}>
           <div class="modal-box" onClick={(e) => e.stopPropagation()}>
             <div class="modal-header" style={{ color: 'var(--warning)' }}>
-              <span>🛡️ {t(locale, 'hygieneTitle')}</span>
-              <button class="icon-btn" onClick={() => setPendingHygiene(null)}>
-                ×
+              <span>{t(locale, 'hygieneTitle')}</span>
+              <button class="icon-btn" data-tip={t(locale, 'close')} onClick={() => setPendingHygiene(null)}>
+                <XIcon size={13} />
               </button>
             </div>
             <div class="modal-body">
@@ -1112,14 +1187,14 @@ export function SourceControl({
                 <div
                   key={idx}
                   style={{
-                    padding: '6px 8px',
-                    borderRadius: '6px',
+                    padding: '7px 9px',
+                    borderRadius: '7px',
                     background: issue.severity === 'error' ? 'var(--danger-bg)' : 'var(--warning-bg)',
                     fontSize: '12px',
                   }}
                 >
                   <div style={{ fontWeight: 600 }}>
-                    {issue.severity === 'error' ? '❌' : '⚠️'} {issue.file}
+                    {issue.severity === 'error' ? '[高危]' : '[提示]'} {issue.file}
                     {issue.line ? `:${issue.line}` : ''} — {issue.message}
                   </div>
                   {issue.snippet && (
@@ -1135,7 +1210,7 @@ export function SourceControl({
                 {t(locale, 'cancel')}
               </button>
               <button
-                class="btn-danger"
+                class="btn-danger-solid"
                 onClick={() => {
                   const p = pendingHygiene;
                   setPendingHygiene(null);

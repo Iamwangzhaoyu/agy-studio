@@ -8,14 +8,16 @@ import {
   type PersistedState,
   type ProjectSnapshot,
   type ProjectTabConfig,
+  type SplitDirection,
 } from '@shared/types';
 import { bridge } from './api';
-import { ActivityBar } from './components/ActivityBar';
 import { CodeEditor } from './components/CodeEditor';
+import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
 import { DiffEditor } from './components/DiffEditor';
 import { EditorTabs, type OpenEditorTab } from './components/EditorTabs';
-import { FileTree } from './components/FileTree';
+import { AGY_DRAG_MIME, FileTree } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
+import { FilesNavIcon, FolderIcon, GitBranchIcon, SearchNavIcon, XIcon } from './components/Icons';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
@@ -26,12 +28,14 @@ import { WelcomeView } from './components/WelcomeView';
 import { t } from './i18n';
 
 type PaneId = 'primary' | 'secondary';
+type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center' | null;
 
 interface ProjectRuntimeCache {
   tabs: OpenEditorTab[];
   activeTabKey: string | null;
   splitTabs: OpenEditorTab[];
   splitActiveTabKey: string | null;
+  splitDirection: SplitDirection;
   focusedPane: PaneId;
   activity: ActivityTab;
   snapshot: ProjectSnapshot | null;
@@ -44,6 +48,7 @@ function emptyRuntime(): ProjectRuntimeCache {
     activeTabKey: null,
     splitTabs: [],
     splitActiveTabKey: null,
+    splitDirection: 'horizontal',
     focusedPane: 'primary',
     activity: 'files',
     snapshot: null,
@@ -63,14 +68,17 @@ export function App(): JSX.Element {
   const [connected, setConnected] = useState(false);
 
   const [runtimeByProject, setRuntimeByProject] = useState<Record<string, ProjectRuntimeCache>>({});
-  const [sidebarWidth, setSidebarWidth] = useState(245);
+  const [sidebarWidth, setSidebarWidth] = useState(255);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [splitRatio, setSplitRatio] = useState(0.5);
   const [draggingSplit, setDraggingSplit] = useState(false);
+  const [dropZone, setDropZone] = useState<DropZone>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
 
-  // Modals & drawers
+  // Modals, confirm dialog & drawers
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmDialogRequest | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalMode, setAddModalMode] = useState<'new-project' | 'append-root'>('new-project');
   const [pathInput, setPathInput] = useState('');
@@ -117,10 +125,11 @@ export function App(): JSX.Element {
     });
   };
 
-  const refreshProjectSnapshot = async (projectId: string) => {
+  const refreshProjectSnapshot = async (projectId: string, forceRefresh = false) => {
     try {
       const res = await bridge.callTool<{ snapshot: ProjectSnapshot }>('agy_project_snapshot', {
         projectId,
+        forceRefresh,
       });
       if (res.snapshot) {
         revRef.current = res.snapshot.rev;
@@ -131,7 +140,7 @@ export function App(): JSX.Element {
     }
   };
 
-  // Bootstrap MCP App connection with instant state & preloaded snapshot hydration
+  // Bootstrap MCP App connection cleanly with instant state hydration
   useEffect(() => {
     const offStage = bridge.onStage((s) => setBootStage(s));
     const offTheme = bridge.onThemeChange((th) => setHostTheme(th));
@@ -177,7 +186,6 @@ export function App(): JSX.Element {
       .then(async () => {
         setHostTheme(bridge.capabilities.theme);
         setConnected(bridge.capabilities.canCallServer);
-        // Only call agy_get_state if ontoolresult did NOT already hydrate state
         if (bridge.capabilities.canCallServer && !hydratedFromToolRef.current && !bridge.hasInitialPayload()) {
           try {
             const res = await bridge.callTool<{ state: PersistedState }>('agy_get_state');
@@ -203,7 +211,7 @@ export function App(): JSX.Element {
     };
   }, []);
 
-  // Load snapshot when switching to a project that does not yet have one cached
+  // Load snapshot when switching to a project without cached snapshot
   useEffect(() => {
     if (!activeProject || !connected) return;
     if (!runtimeByProject[activeProject.id]?.snapshot) {
@@ -211,7 +219,7 @@ export function App(): JSX.Element {
     }
   }, [activeProject?.id, connected]);
 
-  // Lightweight 2s polling ONLY for the active project while visible
+  // Lightweight 2s polling ONLY for active project while visible
   useEffect(() => {
     if (!activeProject || !connected) return;
     const projectId = activeProject.id;
@@ -242,7 +250,7 @@ export function App(): JSX.Element {
     };
   }, [activeProject?.id, connected]);
 
-  // Global keyboard shortcuts (Cmd+P, Cmd+Shift+F, Cmd+B toggle sidebar, Alt+W close tab)
+  // Global keyboard shortcuts (Cmd+P, Cmd+Shift+F, Cmd+B, Alt+W)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -270,15 +278,22 @@ export function App(): JSX.Element {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeProject?.id, currentRuntime.focusedPane, currentRuntime.activeTabKey, currentRuntime.splitActiveTabKey]);
 
-  const openEditorTab = (projectId: string, tab: OpenEditorTab, targetPane?: PaneId) => {
+  const openEditorTab = (
+    projectId: string,
+    tab: OpenEditorTab,
+    targetPane?: PaneId,
+    direction?: SplitDirection,
+  ) => {
     updateProjectRuntime(projectId, (cur) => {
       const pane: PaneId =
         targetPane ?? (cur.splitTabs.length > 0 ? cur.focusedPane : 'primary');
+      const nextDirection = direction ?? cur.splitDirection;
 
       if (pane === 'secondary') {
         const exists = cur.splitTabs.find((x) => x.key === tab.key);
         return {
           ...cur,
+          splitDirection: nextDirection,
           focusedPane: 'secondary',
           splitTabs: exists
             ? cur.splitTabs.map((x) => (x.key === tab.key ? { ...x, jumpLine: tab.jumpLine } : x))
@@ -290,6 +305,7 @@ export function App(): JSX.Element {
       const exists = cur.tabs.find((x) => x.key === tab.key);
       return {
         ...cur,
+        splitDirection: nextDirection,
         focusedPane: 'primary',
         tabs: exists
           ? cur.tabs.map((x) => (x.key === tab.key ? { ...x, jumpLine: tab.jumpLine } : x))
@@ -322,7 +338,6 @@ export function App(): JSX.Element {
       const nextTabs = cur.tabs.filter((x) => x.key !== key);
       const nextActive =
         cur.activeTabKey === key ? (nextTabs[Math.max(0, idx - 1)]?.key ?? null) : cur.activeTabKey;
-      // If primary empties while secondary still has tabs, promote secondary to primary cleanly
       if (nextTabs.length === 0 && cur.splitTabs.length > 0) {
         return {
           ...cur,
@@ -337,7 +352,7 @@ export function App(): JSX.Element {
     });
   };
 
-  const splitOrMoveActiveTab = (projectId: string, fromPane: PaneId) => {
+  const splitActiveTab = (projectId: string, fromPane: PaneId, direction: SplitDirection) => {
     updateProjectRuntime(projectId, (cur) => {
       if (fromPane === 'primary') {
         const tab = cur.tabs.find((x) => x.key === cur.activeTabKey);
@@ -345,6 +360,7 @@ export function App(): JSX.Element {
         const exists = cur.splitTabs.some((x) => x.key === tab.key);
         return {
           ...cur,
+          splitDirection: direction,
           focusedPane: 'secondary',
           splitTabs: exists ? cur.splitTabs : [...cur.splitTabs, { ...tab }],
           splitActiveTabKey: tab.key,
@@ -352,15 +368,10 @@ export function App(): JSX.Element {
       } else {
         const tab = cur.splitTabs.find((x) => x.key === cur.splitActiveTabKey);
         if (!tab) return cur;
-        const nextSplit = cur.splitTabs.filter((x) => x.key !== tab.key);
-        const existsInPrimary = cur.tabs.some((x) => x.key === tab.key);
         return {
           ...cur,
-          focusedPane: 'primary',
-          tabs: existsInPrimary ? cur.tabs : [...cur.tabs, { ...tab }],
-          activeTabKey: tab.key,
-          splitTabs: nextSplit,
-          splitActiveTabKey: nextSplit[nextSplit.length - 1]?.key ?? null,
+          splitDirection: direction,
+          focusedPane: 'secondary',
         };
       }
     });
@@ -381,6 +392,37 @@ export function App(): JSX.Element {
       if (res.state) setPersisted(res.state);
     } catch {
       // keep optimistic UI
+    }
+  };
+
+  // Circular Reveal Theme Switch (Note #8)
+  const handleToggleThemeReveal = (e: MouseEvent) => {
+    const nextTheme = isDark ? 'light' : 'dark';
+    const nextSyntax =
+      nextTheme === 'light' && settings.syntaxTheme.includes('dark')
+        ? 'github-light-default'
+        : nextTheme === 'dark' && settings.syntaxTheme.includes('light')
+          ? 'github-dark-default'
+          : settings.syntaxTheme;
+
+    const apply = () => {
+      void handleUpdateSettings({ theme: nextTheme, syntaxTheme: nextSyntax });
+    };
+
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
+    if (typeof doc.startViewTransition === 'function') {
+      const x = e.clientX;
+      const y = e.clientY;
+      const r = Math.hypot(
+        Math.max(x, window.innerWidth - x),
+        Math.max(y, window.innerHeight - y),
+      );
+      document.documentElement.style.setProperty('--reveal-x', `${x}px`);
+      document.documentElement.style.setProperty('--reveal-y', `${y}px`);
+      document.documentElement.style.setProperty('--reveal-r', `${Math.ceil(r)}px`);
+      doc.startViewTransition(apply);
+    } else {
+      apply();
     }
   };
 
@@ -414,7 +456,7 @@ export function App(): JSX.Element {
         });
         if (res.state) {
           setPersisted(res.state);
-          await refreshProjectSnapshot(activeProject.id);
+          await refreshProjectSnapshot(activeProject.id, true);
         }
       } else {
         const res = await bridge.callTool<{ project: ProjectTabConfig; state: PersistedState }>(
@@ -423,7 +465,7 @@ export function App(): JSX.Element {
         );
         if (res.state) {
           setPersisted(res.state);
-          if (res.project) await refreshProjectSnapshot(res.project.id);
+          if (res.project) await refreshProjectSnapshot(res.project.id, true);
         }
       }
       setAddModalOpen(false);
@@ -460,7 +502,7 @@ export function App(): JSX.Element {
       }
       const status = await bridge.attachContextPill(`📦 ${project.name}`, lines.join('\n'));
       showToast(
-        status === 'attached' ? `${t(locale, 'attachedPill')}: 📦 ${project.name}` : t(locale, 'copiedFallback'),
+        status === 'attached' ? `${t(locale, 'attachedPill')}: ${project.name}` : t(locale, 'copiedFallback'),
         'success',
       );
     } catch (err) {
@@ -537,9 +579,15 @@ export function App(): JSX.Element {
     repoColor?: string,
     jumpLine?: number,
     targetPane?: PaneId,
+    direction?: SplitDirection,
   ) => {
     if (!activeProject) return;
-    openEditorTab(activeProject.id, makeFileTab(absPath, repoPath, repoColor, jumpLine), targetPane);
+    openEditorTab(
+      activeProject.id,
+      makeFileTab(absPath, repoPath, repoColor, jumpLine),
+      targetPane,
+      direction,
+    );
   };
 
   const handleOpenDiff = (
@@ -573,7 +621,89 @@ export function App(): JSX.Element {
     }));
   };
 
-  // Drag sidebar border
+  // Drag-and-drop custom horizontal/vertical split handler on editor stage
+  const handleEditorDragOver = (e: DragEvent) => {
+    if (!e.dataTransfer?.types.includes(AGY_DRAG_MIME)) return;
+    e.preventDefault();
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const rx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ry = (e.clientY - rect.top) / Math.max(1, rect.height);
+
+    let zone: DropZone = 'center';
+    if (rx < 0.22) zone = 'left';
+    else if (rx > 0.78) zone = 'right';
+    else if (ry < 0.22) zone = 'top';
+    else if (ry > 0.78) zone = 'bottom';
+    setDropZone(zone);
+  };
+
+  const handleEditorDrop = (e: DragEvent) => {
+    e.preventDefault();
+    const zone = dropZone;
+    setDropZone(null);
+    if (!activeProject) return;
+    const raw = e.dataTransfer?.getData(AGY_DRAG_MIME);
+    if (!raw) return;
+
+    try {
+      const data = JSON.parse(raw) as
+        | { source: 'tree'; absPath: string; repoPath?: string; repoColor?: string }
+        | { source: 'tab'; fromPane: PaneId; tab: OpenEditorTab };
+
+      const tab: OpenEditorTab =
+        data.source === 'tab'
+          ? data.tab
+          : makeFileTab(data.absPath, data.repoPath, data.repoColor);
+
+      if (zone === 'right') {
+        openEditorTab(activeProject.id, tab, 'secondary', 'horizontal');
+      } else if (zone === 'bottom') {
+        openEditorTab(activeProject.id, tab, 'secondary', 'vertical');
+      } else if (zone === 'left') {
+        updateProjectRuntime(activeProject.id, (cur) => {
+          const existingPrimary = cur.tabs;
+          const nextSecondary =
+            cur.splitTabs.length > 0 ? cur.splitTabs : existingPrimary;
+          const nextSecActive =
+            cur.splitTabs.length > 0 ? cur.splitActiveTabKey : cur.activeTabKey;
+          return {
+            ...cur,
+            splitDirection: 'horizontal',
+            tabs: [tab],
+            activeTabKey: tab.key,
+            splitTabs: nextSecondary.filter((x) => x.key !== tab.key),
+            splitActiveTabKey: nextSecActive,
+            focusedPane: 'primary',
+          };
+        });
+      } else if (zone === 'top') {
+        updateProjectRuntime(activeProject.id, (cur) => {
+          const existingPrimary = cur.tabs;
+          const nextSecondary =
+            cur.splitTabs.length > 0 ? cur.splitTabs : existingPrimary;
+          const nextSecActive =
+            cur.splitTabs.length > 0 ? cur.splitActiveTabKey : cur.activeTabKey;
+          return {
+            ...cur,
+            splitDirection: 'vertical',
+            tabs: [tab],
+            activeTabKey: tab.key,
+            splitTabs: nextSecondary.filter((x) => x.key !== tab.key),
+            splitActiveTabKey: nextSecActive,
+            focusedPane: 'primary',
+          };
+        });
+      } else {
+        openEditorTab(activeProject.id, tab);
+      }
+    } catch {
+      // ignore invalid drag payload
+    }
+  };
+
+  // Drag sidebar right border
   const startSidebarResize = (e: MouseEvent) => {
     e.preventDefault();
     setDraggingSidebar(true);
@@ -581,7 +711,7 @@ export function App(): JSX.Element {
     const startW = sidebarWidth;
     const onMove = (ev: MouseEvent) => {
       const maxW = Math.max(260, Math.floor(window.innerWidth * 0.65));
-      setSidebarWidth(Math.max(140, Math.min(maxW, startW + (ev.clientX - startX))));
+      setSidebarWidth(Math.max(170, Math.min(maxW, startW + (ev.clientX - startX))));
     };
     const onUp = () => {
       setDraggingSidebar(false);
@@ -592,16 +722,19 @@ export function App(): JSX.Element {
     window.addEventListener('mouseup', onUp);
   };
 
-  // Drag split-editor pane divider
+  // Drag split-editor pane divider (supports both horizontal & vertical!)
   const startSplitResize = (e: MouseEvent) => {
     e.preventDefault();
     const container = splitContainerRef.current;
     if (!container) return;
     setDraggingSplit(true);
     const rect = container.getBoundingClientRect();
+    const isVertical = currentRuntime.splitDirection === 'vertical';
     const onMove = (ev: MouseEvent) => {
-      const ratio = (ev.clientX - rect.left) / Math.max(1, rect.width);
-      setSplitRatio(Math.max(0.22, Math.min(0.78, ratio)));
+      const ratio = isVertical
+        ? (ev.clientY - rect.top) / Math.max(1, rect.height)
+        : (ev.clientX - rect.left) / Math.max(1, rect.width);
+      setSplitRatio(Math.max(0.2, Math.min(0.8, ratio)));
     };
     const onUp = () => {
       setDraggingSplit(false);
@@ -615,6 +748,27 @@ export function App(): JSX.Element {
   const openFilePaths = [
     ...new Set([...currentRuntime.tabs, ...currentRuntime.splitTabs].map((tab) => tab.absPath)),
   ];
+
+  const triggerReloadOpenEditors = () => setReloadNonce((n) => n + 1);
+
+  const renderDropPreview = () => {
+    if (!dropZone) return null;
+    const map: Record<Exclude<DropZone, null>, { style: Record<string, string>; label: string }> = {
+      left: { style: { top: '6px', bottom: '6px', left: '6px', width: '48%' }, label: '左侧横向分屏' },
+      right: { style: { top: '6px', bottom: '6px', right: '6px', width: '48%' }, label: '右侧横向分屏' },
+      top: { style: { left: '6px', right: '6px', top: '6px', height: '48%' }, label: '上方竖向分屏' },
+      bottom: { style: { left: '6px', right: '6px', bottom: '6px', height: '48%' }, label: '下方竖向分屏' },
+      center: { style: { inset: '8px' }, label: '在当前窗口打开' },
+    };
+    const cfg = map[dropZone];
+    return (
+      <div class="split-drop-overlay">
+        <div class="split-drop-preview" style={cfg.style}>
+          {cfg.label}
+        </div>
+      </div>
+    );
+  };
 
   const renderEditorPane = (pane: PaneId, tabs: OpenEditorTab[], activeTab: OpenEditorTab | null) => {
     if (!activeProject) return null;
@@ -648,7 +802,7 @@ export function App(): JSX.Element {
               )
             }
             onClose={(key) => closeEditorTab(activeProject.id, pane, key)}
-            onSplitActive={() => splitOrMoveActiveTab(activeProject.id, pane)}
+            onSplitActive={(dir) => splitActiveTab(activeProject.id, pane, dir)}
             onClosePane={
               pane === 'secondary'
                 ? () =>
@@ -665,13 +819,17 @@ export function App(): JSX.Element {
 
         {!activeTab ? (
           <div class="empty-editor">
-            <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--text-primary)' }}>
+            <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
               {activeProject.name}
             </div>
-            <div>
-              <span class="kbd">⌘P</span> {t(locale, 'quickOpen')} · <span class="kbd">⌘⇧F</span>{' '}
-              {t(locale, 'search')} · <span class="kbd">⌘L</span> {t(locale, 'quoteSelection')} ·{' '}
-              <span class="kbd">⌘B</span> {t(locale, 'toggleSidebar')}
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center' }}>
+              <span><span class="kbd">⌘P</span> 快速打开</span>
+              <span><span class="kbd">⌘⇧F</span> 全局搜索</span>
+              <span><span class="kbd">⌘L</span> 引用选区</span>
+              <span><span class="kbd">⌘B</span> 折叠侧栏</span>
+            </div>
+            <div style={{ fontSize: '11.5px', opacity: 0.7 }}>
+              提示：可将左侧文件直接拖拽到此处左/右/上/下边缘实现自定义横/竖分屏
             </div>
           </div>
         ) : activeTab.kind === 'edit' ? (
@@ -682,6 +840,7 @@ export function App(): JSX.Element {
             relPath={activeTab.relPath}
             repoPath={activeTab.repoPath}
             jumpLine={activeTab.jumpLine}
+            reloadNonce={reloadNonce}
             isDark={isDark}
             settings={settings}
             onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
@@ -707,6 +866,7 @@ export function App(): JSX.Element {
                     )
                 : undefined
             }
+            onRequestConfirm={setConfirmRequest}
             onToast={showToast}
           />
         ) : (
@@ -718,14 +878,19 @@ export function App(): JSX.Element {
             absPath={activeTab.absPath}
             mode={activeTab.diffMode || 'working'}
             compareRef={activeTab.compareRef}
+            reloadNonce={reloadNonce}
             isDark={isDark}
             settings={settings}
             onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
             onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
-            onMutated={() => void refreshProjectSnapshot(activeProject.id)}
+            onMutated={() => {
+              void refreshProjectSnapshot(activeProject.id);
+              triggerReloadOpenEditors();
+            }}
             onOpenSource={() =>
               handleOpenFile(activeTab.absPath, activeTab.repoPath, activeTab.repoColor, undefined, pane)
             }
+            onRequestConfirm={setConfirmRequest}
             onToast={showToast}
           />
         )}
@@ -735,12 +900,15 @@ export function App(): JSX.Element {
 
   return (
     <div class="agy-shell">
-      {/* Top 34px Multi-Project Tab Bar */}
       <ProjectTabs
         locale={locale}
+        isDark={isDark}
+        sidebarCollapsed={sidebarCollapsed}
         projects={persisted.projects}
         activeProjectId={persisted.activeProjectId}
         badges={projectBadges}
+        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleThemeReveal={handleToggleThemeReveal}
         onSelectProject={async (id) => {
           setPersisted((prev) => ({ ...prev, activeProjectId: id }));
           try {
@@ -777,7 +945,6 @@ export function App(): JSX.Element {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      {/* Main Body */}
       {booting ? (
         <div class="agy-boot-splash">
           <div class="agy-boot-spinner" />
@@ -792,26 +959,52 @@ export function App(): JSX.Element {
         />
       ) : (
         <div class="workspace-body">
-          <ActivityBar
-            locale={locale}
-            activeTab={currentRuntime.activity}
-            sidebarCollapsed={sidebarCollapsed}
-            totalChanges={activeBadge?.changes ?? 0}
-            totalConflicts={activeBadge?.conflicts ?? 0}
-            onSelect={(tab) => {
-              if (!sidebarCollapsed && currentRuntime.activity === tab) {
-                setSidebarCollapsed(true);
-              } else {
-                setSidebarCollapsed(false);
-                updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: tab }));
-              }
-            }}
-            onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
-          />
-
           {!sidebarCollapsed && (
             <>
               <aside class="sidebar" style={{ width: `${sidebarWidth}px` }}>
+                {/* Top Segmented 3-Tab Switcher ABOVE Tab Content (Zero wasted horizontal bar!) */}
+                <div class="sidebar-tabs-bar" role="tablist">
+                  <button
+                    class={`sidebar-tab-btn ${currentRuntime.activity === 'files' ? 'active' : ''}`}
+                    data-tip="文件资源管理器（浏览多仓文件树、新建与编辑）"
+                    onClick={() =>
+                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }))
+                    }
+                  >
+                    <FilesNavIcon size={13} />
+                    <span>{t(locale, 'files')}</span>
+                  </button>
+
+                  <button
+                    class={`sidebar-tab-btn ${currentRuntime.activity === 'search' ? 'active' : ''}`}
+                    data-tip="跨仓库全局搜索与批量替换 (⌘⇧F)"
+                    onClick={() =>
+                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }))
+                    }
+                  >
+                    <SearchNavIcon size={13} />
+                    <span>{t(locale, 'search')}</span>
+                  </button>
+
+                  <button
+                    class={`sidebar-tab-btn ${currentRuntime.activity === 'changes' ? 'active' : ''}`}
+                    data-tip="多仓库 Git 更改、暂存、提交与可编辑双栏 Diff"
+                    onClick={() =>
+                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'changes' }))
+                    }
+                  >
+                    <GitBranchIcon size={13} />
+                    <span>{t(locale, 'changes')}</span>
+                    {activeBadge && activeBadge.conflicts > 0 ? (
+                      <span class="sidebar-tab-badge conflict">!{activeBadge.conflicts}</span>
+                    ) : activeBadge && activeBadge.changes > 0 ? (
+                      <span class="sidebar-tab-badge">
+                        {activeBadge.changes > 99 ? '99+' : activeBadge.changes}
+                      </span>
+                    ) : null}
+                  </button>
+                </div>
+
                 {currentRuntime.activity === 'files' && (
                   <FileTree
                     locale={locale}
@@ -819,8 +1012,8 @@ export function App(): JSX.Element {
                     activeFilePath={focusedTab?.absPath ?? null}
                     autoReveal={settings.autoRevealFile}
                     onOpenFile={(abs, rp, color) => handleOpenFile(abs, rp, color)}
-                    onOpenFileToSide={(abs, rp, color) =>
-                      handleOpenFile(abs, rp, color, undefined, 'secondary')
+                    onOpenFileSplit={(abs, dir, rp, color) =>
+                      handleOpenFile(abs, rp, color, undefined, 'secondary', dir)
                     }
                     onOpenDiff={(abs, rel, rp, rName, rColor) =>
                       openEditorTab(activeProject.id, {
@@ -842,7 +1035,8 @@ export function App(): JSX.Element {
                       setPathInput('');
                       setAddModalOpen(true);
                     }}
-                    onRefresh={() => void refreshProjectSnapshot(activeProject.id)}
+                    onRefresh={() => void refreshProjectSnapshot(activeProject.id, true)}
+                    onRequestConfirm={setConfirmRequest}
                     onToast={showToast}
                   />
                 )}
@@ -854,6 +1048,11 @@ export function App(): JSX.Element {
                     openFilePaths={openFilePaths}
                     folderScopePreset={currentRuntime.folderScopePreset}
                     onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
+                    onRequestConfirm={setConfirmRequest}
+                    onReplaced={() => {
+                      void refreshProjectSnapshot(activeProject.id);
+                      triggerReloadOpenEditors();
+                    }}
                     onToast={showToast}
                   />
                 )}
@@ -867,7 +1066,9 @@ export function App(): JSX.Element {
                     onChangeViewMode={(m) => void handleUpdateSettings({ changesViewMode: m })}
                     onOpenDiff={handleOpenDiff}
                     onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
-                    onRefresh={() => refreshProjectSnapshot(activeProject.id)}
+                    onRefresh={() => refreshProjectSnapshot(activeProject.id, true)}
+                    onFilesMutated={triggerReloadOpenEditors}
+                    onRequestConfirm={setConfirmRequest}
                     onToast={showToast}
                   />
                 )}
@@ -881,24 +1082,36 @@ export function App(): JSX.Element {
             </>
           )}
 
-          {/* Multi-file Split Editor Container */}
-          <main ref={splitContainerRef} class="editor-split-container">
+          {/* Multi-file Drag-to-Split Editor Stage (Horizontal & Vertical!) */}
+          <main
+            ref={splitContainerRef}
+            class={`editor-split-container ${currentRuntime.splitDirection}`}
+            onDragOver={handleEditorDragOver}
+            onDragLeave={(e) => {
+              if (e.currentTarget === e.target) setDropZone(null);
+            }}
+            onDrop={handleEditorDrop}
+          >
             {renderEditorPane('primary', currentRuntime.tabs, primaryActiveTab)}
             {currentRuntime.splitTabs.length > 0 && (
               <>
                 <div
-                  class={`pane-resizer ${draggingSplit ? 'dragging' : ''}`}
-                  data-tip="左右拖拽调整分屏窗口比例"
+                  class={`${currentRuntime.splitDirection === 'vertical' ? 'pane-resizer-v' : 'pane-resizer-h'} ${draggingSplit ? 'dragging' : ''}`}
+                  data-tip={
+                    currentRuntime.splitDirection === 'vertical'
+                      ? '上下拖拽调整分屏窗口高度比例'
+                      : '左右拖拽调整分屏窗口宽度比例'
+                  }
                   onMouseDown={startSplitResize}
                 />
                 {renderEditorPane('secondary', currentRuntime.splitTabs, secondaryActiveTab)}
               </>
             )}
+            {renderDropPreview()}
           </main>
         </div>
       )}
 
-      {/* Bottom 24px Status Bar */}
       <StatusBar
         activeRepo={activeRepoInfo}
         totalRepos={currentRuntime.snapshot?.repos.length ?? 0}
@@ -919,7 +1132,7 @@ export function App(): JSX.Element {
                   : t(locale, 'addProject')}
               </span>
               <button class="icon-btn" data-tip={t(locale, 'close')} onClick={() => setAddModalOpen(false)}>
-                ×
+                <XIcon size={13} />
               </button>
             </div>
             <div class="modal-body">
@@ -929,7 +1142,8 @@ export function App(): JSX.Element {
                 disabled={busyAdd}
                 onClick={() => void handlePickNativeFolder(addModalMode)}
               >
-                📁 {t(locale, 'pickFolder')}
+                <FolderIcon open size={15} />
+                <span>{t(locale, 'pickFolder')}</span>
               </button>
               <form
                 style={{ display: 'flex', gap: '6px' }}
@@ -959,7 +1173,6 @@ export function App(): JSX.Element {
         </div>
       )}
 
-      {/* Cmd+P Quick Open Modal */}
       {quickOpenVisible && activeProject && (
         <QuickOpen
           locale={locale}
@@ -969,7 +1182,6 @@ export function App(): JSX.Element {
         />
       )}
 
-      {/* Settings Drawer */}
       {settingsOpen && (
         <SettingsDrawer
           locale={locale}
@@ -982,29 +1194,37 @@ export function App(): JSX.Element {
             setPathInput('');
             setAddModalOpen(true);
           }}
-          onRemoveRoot={async (dirPath) => {
+          onRemoveRoot={(dirPath) => {
             if (!activeProject) return;
-            try {
-              const res = await bridge.callTool<{ state: PersistedState }>('agy_remove_root', {
-                projectId: activeProject.id,
-                dirPath,
-              });
-              if (res.state) {
-                setPersisted(res.state);
-                await refreshProjectSnapshot(activeProject.id);
-              }
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err), 'error');
-            }
+            setConfirmRequest({
+              title: '确认移除项目目录',
+              message: `确定将目录 "${dirPath}" 从项目 "${activeProject.name}" 中移除吗？（不会删除本地磁盘文件）`,
+              confirmLabel: '确认移除',
+              danger: false,
+              onConfirm: async () => {
+                try {
+                  const res = await bridge.callTool<{ state: PersistedState }>('agy_remove_root', {
+                    projectId: activeProject.id,
+                    dirPath,
+                  });
+                  if (res.state) {
+                    setPersisted(res.state);
+                    await refreshProjectSnapshot(activeProject.id, true);
+                  }
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : String(err), 'error');
+                }
+              },
+            });
           }}
           onClose={() => setSettingsOpen(false)}
         />
       )}
 
-      {/* Toast Notification */}
-      {toast && <div class={`toast ${toast.type}`}>{toast.msg}</div>}
+      {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}
+      <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
 
-      {/* Global Instant Custom Tooltip */}
+      {toast && <div class={`toast ${toast.type}`}>{toast.msg}</div>}
       <GlobalTooltip />
     </div>
   );

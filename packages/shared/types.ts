@@ -1,9 +1,19 @@
 export type ActivityTab = 'files' | 'changes' | 'search';
 export type Locale = 'zh-CN' | 'en-US';
 export type ThemeMode = 'auto' | 'dark' | 'light';
+export type SyntaxThemeId =
+  | 'github-dark-default'
+  | 'github-dark-dimmed'
+  | 'github-light-default'
+  | 'one-dark-pro'
+  | 'tokyo-night'
+  | 'dracula'
+  | 'monokai-pro'
+  | 'solarized-light';
 export type ChangesViewMode = 'list' | 'tree' | 'recent';
 export type DiffLayoutMode = 'split' | 'unified';
 export type DiffCompareMode = 'working' | 'branch';
+export type SplitDirection = 'horizontal' | 'vertical';
 
 export interface ProjectTabConfig {
   id: string;
@@ -16,6 +26,7 @@ export interface ProjectTabConfig {
 export interface EditorFeatureSettings {
   locale: Locale;
   theme: ThemeMode;
+  syntaxTheme: SyntaxThemeId;
   fontSize: number;
   tabSize: number;
   wordWrap: boolean;
@@ -37,6 +48,7 @@ export interface EditorFeatureSettings {
 export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   locale: 'zh-CN',
   theme: 'auto',
+  syntaxTheme: 'github-dark-default',
   fontSize: 13,
   tabSize: 2,
   wordWrap: false,

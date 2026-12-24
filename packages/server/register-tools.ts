@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ActivityTab, GitFileStatusCode, OpenToolResult } from '@shared/types';
-import { computeProjectRev, pickFolderNative } from './discovery';
+import { computeProjectRev, invalidateDiscoveryCache, pickFolderNative } from './discovery';
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
 import { RepoWriteQueue } from './queue';
@@ -100,7 +100,9 @@ export function registerAgyStudioCapabilities(
 ): void {
   const { state, git, fs: fsEngine } = services;
 
-  // 1. UI Resource (supports live reload via AGY_STUDIO_HTML_PATH)
+  let htmlCache: { path: string; mtimeMs: number; html: string } | null = null;
+
+  // 1. UI Resource (mtime-cached in memory + supports live reload via AGY_STUDIO_HTML_PATH)
   mcp.registerResource(
     'agy_studio_app',
     APP_RESOURCE_URI,
@@ -118,7 +120,13 @@ export function registerAgyStudioCapabilities(
       const targetPath = htmlPathOverride || resolveDefaultHtmlPath();
       let html = '';
       if (fs.existsSync(targetPath)) {
-        html = fs.readFileSync(targetPath, 'utf8');
+        const mtimeMs = fs.statSync(targetPath).mtimeMs;
+        if (htmlCache && htmlCache.path === targetPath && htmlCache.mtimeMs === mtimeMs) {
+          html = htmlCache.html;
+        } else {
+          html = fs.readFileSync(targetPath, 'utf8');
+          htmlCache = { path: targetPath, mtimeMs, html };
+        }
       } else {
         html = `<!doctype html><html><body style="font-family:system-ui;padding:24px;background:#0d1117;color:#e6edf3">
           <h3>AGY Studio UI bundle not found</h3>
@@ -170,21 +178,15 @@ export function registerAgyStudioCapabilities(
 
         const currentState = state.getState();
         const active = currentState.projects.find((p) => p.id === currentState.activeProjectId);
-        let initialSnapshot = null;
-        if (active) {
-          try {
-            initialSnapshot = await git.getProjectSnapshot(active);
-          } catch {
-            initialSnapshot = null;
-          }
-        }
 
+        // Return state immediately (0ms, zero blocking git calls) so the host paints the UI instantly;
+        // the webview hydrates Git repo status asynchronously right after mount.
         const payload: OpenToolResult = {
           workspacePath: resolvedWorkspace,
           tab: args.tab as ActivityTab | undefined,
           file: args.file,
           state: currentState,
-          initialSnapshot,
+          initialSnapshot: null,
         };
 
         const summaryText = active
@@ -379,6 +381,7 @@ export function registerAgyStudioCapabilities(
       description: 'Discover all Git repos in project and return full status snapshot',
       inputSchema: {
         projectId: z.string().min(1),
+        forceRefresh: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -386,6 +389,7 @@ export function registerAgyStudioCapabilities(
       try {
         const project = state.getProject(args.projectId);
         if (!project) throw new Error(`Project not found: ${args.projectId}`);
+        if (args.forceRefresh) invalidateDiscoveryCache(args.projectId);
         const snapshot = await git.getProjectSnapshot(project);
         return okResult({ snapshot });
       } catch (err) {

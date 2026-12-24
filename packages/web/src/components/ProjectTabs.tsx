@@ -1,7 +1,7 @@
 import type { JSX } from 'preact';
 import type { Locale, ProjectTabConfig } from '@shared/types';
 import { t } from '../i18n';
-import { SettingsIcon } from './Icons';
+import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, XIcon } from './Icons';
 
 export interface ProjectBadgeInfo {
   changes: number;
@@ -11,9 +11,13 @@ export interface ProjectBadgeInfo {
 
 interface Props {
   locale: Locale;
+  isDark: boolean;
+  sidebarCollapsed: boolean;
   projects: ProjectTabConfig[];
   activeProjectId: string | null;
   badges: Record<string, ProjectBadgeInfo>;
+  onToggleSidebar: () => void;
+  onToggleThemeReveal: (e: MouseEvent) => void;
   onSelectProject: (id: string) => void;
   onCloseProject: (id: string) => void;
   onAttachProject: (project: ProjectTabConfig) => void;
@@ -25,9 +29,13 @@ interface Props {
 
 export function ProjectTabs({
   locale,
+  isDark,
+  sidebarCollapsed,
   projects,
   activeProjectId,
   badges,
+  onToggleSidebar,
+  onToggleThemeReveal,
   onSelectProject,
   onCloseProject,
   onAttachProject,
@@ -38,6 +46,14 @@ export function ProjectTabs({
 }: Props): JSX.Element {
   return (
     <header class="project-bar">
+      <button
+        class={`icon-btn ${sidebarCollapsed ? 'active' : ''}`}
+        data-tip={t(locale, 'toggleSidebar')}
+        onClick={onToggleSidebar}
+      >
+        <SidebarToggleIcon size={14} />
+      </button>
+
       <div class="project-tabs-scroll">
         {projects.map((p) => {
           const active = p.id === activeProjectId;
@@ -82,20 +98,28 @@ export function ProjectTabs({
                   onCloseProject(p.id);
                 }}
               >
-                ×
+                <XIcon size={11} />
               </button>
             </div>
           );
         })}
 
         <button class="add-project-btn" data-tip={t(locale, 'addProjectTip')} onClick={onOpenAddModal}>
-          + {t(locale, 'addProject')}
+          <PlusIcon size={12} />
+          <span>{t(locale, 'addProject')}</span>
         </button>
       </div>
 
       <div class="project-bar-actions">
         <button class="icon-btn" onClick={onOpenQuickOpen} data-tip={t(locale, 'quickOpen')}>
           <span class="kbd">⌘P</span>
+        </button>
+        <button
+          class="icon-btn"
+          onClick={onToggleThemeReveal}
+          data-tip={isDark ? '切换为浅色主题（径向过渡）' : '切换为深色主题（径向过渡）'}
+        >
+          {isDark ? <SunIcon size={14} /> : <MoonIcon size={14} />}
         </button>
         <button
           class="icon-btn"

@@ -17,6 +17,8 @@ import { bridge } from '../api';
 import { buildCursorExtras, getLanguageExtension } from '../extensions/cursorExtras';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
+import type { ConfirmDialogRequest } from './ConfirmDialog';
+import { CheckIcon, MinusIcon, PlusIcon, SparklesIcon, UndoIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -25,12 +27,14 @@ interface Props {
   absPath: string;
   mode: 'working' | 'staged' | 'branch';
   compareRef?: string;
+  reloadNonce?: number;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
   onDirtyChange: (dirty: boolean) => void;
   onMutated: () => void;
   onOpenSource: () => void;
+  onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -41,12 +45,14 @@ export function DiffEditor({
   absPath,
   mode,
   compareRef,
+  reloadNonce = 0,
   isDark,
   settings,
   onUpdateSettings,
   onDirtyChange,
   onMutated,
   onOpenSource,
+  onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -98,7 +104,7 @@ export function DiffEditor({
     return () => {
       if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
     };
-  }, [repoPath, relPath, mode, compareRef, settings.diffIgnoreWhitespace]);
+  }, [repoPath, relPath, mode, compareRef, settings.diffIgnoreWhitespace, reloadNonce]);
 
   const handleSave = async (force = false) => {
     const view = getRightView();
@@ -217,7 +223,7 @@ export function DiffEditor({
       bracketMatching(),
       EditorState.tabSize.of(settings.tabSize),
       ...(settings.wordWrap ? [EditorView.lineWrapping] : []),
-      ...createEditorTheme(isDark, settings.fontSize),
+      ...createEditorTheme(settings.syntaxTheme || 'github-dark-default', isDark, settings.fontSize),
       ...getLanguageExtension(diff.language),
     ];
 
@@ -338,6 +344,7 @@ export function DiffEditor({
     settings.fontSize,
     settings.wordWrap,
     settings.indentRainbow,
+    settings.syntaxTheme,
   ]);
 
   if (loading) {
@@ -402,7 +409,8 @@ export function DiffEditor({
             data-tip={t(locale, 'aiReviewDiff')}
             onClick={() => void handleAIReview(false)}
           >
-            ✨ AI
+            <SparklesIcon size={12} />
+            <span>AI</span>
           </button>
           <button
             class="btn-secondary"
@@ -410,7 +418,8 @@ export function DiffEditor({
             data-tip={t(locale, 'aiReviewNewChat')}
             onClick={() => void handleAIReview(true)}
           >
-            ✨ New Chat
+            <SparklesIcon size={12} />
+            <span>New Chat</span>
           </button>
           <button
             class="btn-secondary"
@@ -426,12 +435,23 @@ export function DiffEditor({
       {/* Disk Conflict Banner */}
       {diskConflict && (
         <div class="inline-banner danger">
-          <span>⚠️ {t(locale, 'diskConflictTitle')}</span>
+          <span>{t(locale, 'diskConflictTitle')}</span>
           <div style={{ display: 'flex', gap: '6px' }}>
             <button class="btn-primary" onClick={() => void loadDiff()}>
               {t(locale, 'reloadDisk')}
             </button>
-            <button class="btn-danger" onClick={() => void handleSave(true)}>
+            <button
+              class="btn-danger"
+              onClick={() =>
+                onRequestConfirm({
+                  title: '确认强制覆盖磁盘文件',
+                  message: `磁盘上的 "${fileName}" 已被外部修改，确认强制用当前 Diff 编辑内容覆盖吗？`,
+                  confirmLabel: '强制覆盖',
+                  danger: true,
+                  onConfirm: () => handleSave(true),
+                })
+              }
+            >
               {t(locale, 'overwriteDisk')}
             </button>
           </div>
@@ -477,17 +497,19 @@ export function DiffEditor({
               await bridge.callTool('agy_git_stage', { repoPath, relPaths: [relPath] });
               onMutated();
               await loadDiff();
-              onToast('Marked conflict as resolved & staged', 'success');
+              onToast('已标记冲突解决并暂存', 'success');
             }}
           >
-            ✓ {t(locale, 'markResolved')}
+            <CheckIcon size={12} />
+            <span>{t(locale, 'markResolved')}</span>
           </button>
           <button
             class="btn-primary"
             style={{ height: '22px', fontSize: '11px' }}
             onClick={() => void handleAIReview(false)}
           >
-            {t(locale, 'aiResolveConflict')}
+            <SparklesIcon size={12} />
+            <span>AI 解冲突</span>
           </button>
         </div>
       )}
@@ -507,7 +529,7 @@ export function DiffEditor({
                 gap: '3px',
                 background: 'var(--bg-primary)',
                 border: '1px solid var(--border-primary)',
-                borderRadius: '5px',
+                borderRadius: '6px',
                 padding: '1px 5px',
               }}
             >
@@ -518,26 +540,34 @@ export function DiffEditor({
                 <>
                   <button
                     class="tab-icon-btn"
-                    title={t(locale, 'hunkStage')}
+                    data-tip={t(locale, 'hunkStage')}
                     onClick={() => void handleHunkAction(h.index, 'stage')}
                   >
-                    +
+                    <PlusIcon size={11} />
                   </button>
                   <button
-                    class="tab-icon-btn"
-                    title={t(locale, 'hunkRevert')}
-                    onClick={() => void handleHunkAction(h.index, 'revert')}
+                    class="tab-icon-btn danger"
+                    data-tip={t(locale, 'hunkRevert')}
+                    onClick={() =>
+                      onRequestConfirm({
+                        title: `确认还原修改块 #${h.index + 1}`,
+                        message: `确定还原 ${fileName} 第 ${h.newStart} 行附近的修改块吗？此块改动将无法恢复。`,
+                        confirmLabel: '确认还原',
+                        danger: true,
+                        onConfirm: () => handleHunkAction(h.index, 'revert'),
+                      })
+                    }
                   >
-                    ↺
+                    <UndoIcon size={11} />
                   </button>
                 </>
               ) : (
                 <button
                   class="tab-icon-btn"
-                  title={t(locale, 'hunkUnstage')}
+                  data-tip={t(locale, 'hunkUnstage')}
                   onClick={() => void handleHunkAction(h.index, 'unstage')}
                 >
-                  −
+                  <MinusIcon size={11} />
                 </button>
               )}
             </span>

@@ -178,4 +178,17 @@ describe('GitEngine multi-repo integration', () => {
     const content = fs.readFileSync(path.join(frontendDir, '.gitignore'), 'utf8');
     expect(content.trim().split('\n')).toEqual(['local.env']);
   });
+
+  it('discards both modified tracked files and untracked files cleanly', async () => {
+    const trackedFile = path.join(backendDir, 'main.py');
+    const orig = fs.readFileSync(trackedFile, 'utf8');
+    fs.writeFileSync(trackedFile, '# dirty edit\n');
+    const untrackedFile = path.join(backendDir, 'temp-scratch.py');
+    fs.writeFileSync(untrackedFile, 'print(1)\n');
+
+    const res = await engine.discardFiles(backendDir, ['main.py', 'temp-scratch.py']);
+    expect(res.ok).toBe(true);
+    expect(fs.readFileSync(trackedFile, 'utf8')).toBe(orig);
+    expect(fs.existsSync(untrackedFile)).toBe(false);
+  });
 });

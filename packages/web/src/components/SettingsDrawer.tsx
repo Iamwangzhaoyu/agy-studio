@@ -1,6 +1,14 @@
 import type { JSX } from 'preact';
-import type { EditorFeatureSettings, Locale, ProjectTabConfig, ThemeMode } from '@shared/types';
+import type {
+  EditorFeatureSettings,
+  Locale,
+  ProjectTabConfig,
+  SyntaxThemeId,
+  ThemeMode,
+} from '@shared/types';
 import { t, type I18nKey } from '../i18n';
+import { SYNTAX_THEME_LIST } from '../theme';
+import { PlusIcon, SettingsIcon, XIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -38,9 +46,12 @@ export function SettingsDrawer({
     <div class="drawer-backdrop" onClick={onClose}>
       <div class="drawer-panel" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <span>⚙ {t(locale, 'settings')}</span>
-          <button class="icon-btn" onClick={onClose}>
-            ×
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+            <SettingsIcon size={14} />
+            <span>{t(locale, 'settings')}</span>
+          </span>
+          <button class="icon-btn" data-tip={t(locale, 'close')} onClick={onClose}>
+            <XIcon size={13} />
           </button>
         </div>
 
@@ -49,9 +60,11 @@ export function SettingsDrawer({
             <span>{t(locale, 'language')}</span>
             <select
               class="sc-input"
-              style={{ width: '130px' }}
+              style={{ width: '160px' }}
               value={settings.locale}
-              onChange={(e) => onUpdateSettings({ locale: (e.target as HTMLSelectElement).value as Locale })}
+              onChange={(e) =>
+                onUpdateSettings({ locale: (e.target as HTMLSelectElement).value as Locale })
+              }
             >
               <option value="zh-CN">简体中文</option>
               <option value="en-US">English</option>
@@ -62,26 +75,50 @@ export function SettingsDrawer({
             <span>{t(locale, 'theme')}</span>
             <select
               class="sc-input"
-              style={{ width: '130px' }}
+              style={{ width: '160px' }}
               value={settings.theme}
-              onChange={(e) => onUpdateSettings({ theme: (e.target as HTMLSelectElement).value as ThemeMode })}
+              onChange={(e) =>
+                onUpdateSettings({ theme: (e.target as HTMLSelectElement).value as ThemeMode })
+              }
             >
               <option value="auto">{t(locale, 'themeAuto')}</option>
-              <option value="dark">{t(locale, 'themeDark')}</option>
-              <option value="light">{t(locale, 'themeLight')}</option>
+              <option value="dark">深色界面 (Dark)</option>
+              <option value="light">浅色界面 (Light)</option>
             </select>
           </div>
 
           <div class="toggle-row">
-            <span>Font Size</span>
+            <span>{locale === 'zh-CN' ? '代码语法高亮' : 'Syntax Highlighting'}</span>
+            <select
+              class="sc-input"
+              style={{ width: '195px' }}
+              value={settings.syntaxTheme || 'github-dark-default'}
+              onChange={(e) =>
+                onUpdateSettings({
+                  syntaxTheme: (e.target as HTMLSelectElement).value as SyntaxThemeId,
+                })
+              }
+            >
+              {SYNTAX_THEME_LIST.map((th) => (
+                <option key={th.id} value={th.id}>
+                  {th.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <span>{locale === 'zh-CN' ? '编辑器字号 (px)' : 'Font Size (px)'}</span>
             <input
               type="number"
               class="sc-input"
-              style={{ width: '70px' }}
+              style={{ width: '76px' }}
               min={11}
               max={20}
               value={settings.fontSize}
-              onChange={(e) => onUpdateSettings({ fontSize: Number((e.target as HTMLInputElement).value) || 13 })}
+              onChange={(e) =>
+                onUpdateSettings({ fontSize: Number((e.target as HTMLInputElement).value) || 13 })
+              }
             />
           </div>
 
@@ -95,19 +132,29 @@ export function SettingsDrawer({
               <input
                 type="checkbox"
                 checked={Boolean(settings[item.key])}
-                onChange={(e) => onUpdateSettings({ [item.key]: (e.target as HTMLInputElement).checked })}
+                onChange={(e) =>
+                  onUpdateSettings({ [item.key]: (e.target as HTMLInputElement).checked })
+                }
               />
             </label>
           ))}
 
           {activeProject && (
             <div style={{ marginTop: '12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: '6px',
+                }}
+              >
                 <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
                   {t(locale, 'projectRoots')} ({activeProject.name})
                 </span>
                 <button class="btn-secondary" onClick={onAddRoot}>
-                  + {t(locale, 'addFolderToProject')}
+                  <PlusIcon size={11} />
+                  <span>{t(locale, 'addFolderToProject')}</span>
                 </button>
               </div>
               {activeProject.roots.map((root) => (
@@ -118,19 +165,26 @@ export function SettingsDrawer({
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: '6px',
-                    padding: '4px 6px',
+                    padding: '5px 8px',
                     background: 'var(--bg-secondary)',
-                    borderRadius: '5px',
+                    borderRadius: '6px',
                     marginBottom: '4px',
                     fontSize: '11.5px',
                   }}
                 >
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={root}>
+                  <span
+                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                    data-tip={root}
+                  >
                     {root}
                   </span>
                   {activeProject.roots.length > 1 && (
-                    <button class="tab-icon-btn" onClick={() => onRemoveRoot(root)}>
-                      ×
+                    <button
+                      class="tab-icon-btn danger"
+                      data-tip="从当前项目移除此目录"
+                      onClick={() => onRemoveRoot(root)}
+                    >
+                      <XIcon size={11} />
                     </button>
                   )}
                 </div>

@@ -3,7 +3,26 @@ import type { JSX } from 'preact';
 import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
 import { t } from '../i18n';
-import { ChevronIcon, FileIcon, FolderIcon, RefreshIcon } from './Icons';
+import type { ConfirmDialogRequest } from './ConfirmDialog';
+import {
+  ChevronIcon,
+  CopyIcon,
+  DiffIcon,
+  ExternalIcon,
+  EyeIcon,
+  FileIcon,
+  FilePlusIcon,
+  FolderIcon,
+  FolderPlusIcon,
+  PencilIcon,
+  RefreshIcon,
+  SearchNavIcon,
+  SplitHIcon,
+  SplitVIcon,
+  TrashIcon,
+} from './Icons';
+
+export const AGY_DRAG_MIME = 'application/x-agy-studio-item';
 
 interface Props {
   locale: Locale;
@@ -11,12 +30,18 @@ interface Props {
   activeFilePath: string | null;
   autoReveal: boolean;
   onOpenFile: (absPath: string, repoPath?: string, repoColor?: string) => void;
-  onOpenFileToSide: (absPath: string, repoPath?: string, repoColor?: string) => void;
+  onOpenFileSplit: (
+    absPath: string,
+    direction: 'horizontal' | 'vertical',
+    repoPath?: string,
+    repoColor?: string,
+  ) => void;
   onOpenDiff: (absPath: string, relPath: string, repoPath: string, repoName: string, repoColor: string) => void;
   onFindInFolder: (includePath: string) => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
   onAddFolderToProject: () => void;
   onRefresh: () => void;
+  onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -41,24 +66,29 @@ export function FileTree({
   activeFilePath,
   autoReveal,
   onOpenFile,
-  onOpenFileToSide,
+  onOpenFileSplit,
   onOpenDiff,
   onFindInFolder,
   onAttachPath,
   onAddFolderToProject,
   onRefresh,
+  onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [childrenMap, setChildrenMap] = useState<Record<string, FileTreeNode[]>>({});
   const [showIgnored, setShowIgnored] = useState(false);
-  const [creatingIn, setCreatingIn] = useState<{ dir: string; isDir: boolean; repoPath?: string; repoColor?: string } | null>(null);
+  const [creatingIn, setCreatingIn] = useState<{
+    dir: string;
+    isDir: boolean;
+    repoPath?: string;
+    repoColor?: string;
+  } | null>(null);
   const [newName, setNewName] = useState('');
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
-  // Build JSON Schema 2020-12 compliant array of { path, status } objects
   const statusEntries: Array<{ path: string; status: GitFileStatusCode }> = [];
   if (snapshot) {
     for (const r of snapshot.repos) {
@@ -94,7 +124,12 @@ export function FileTree({
       ]
     : [];
 
-  const loadDir = async (dirPath: string, repoPath?: string, repoColor?: string, ignoredFlag = showIgnored) => {
+  const loadDir = async (
+    dirPath: string,
+    repoPath?: string,
+    repoColor?: string,
+    ignoredFlag = showIgnored,
+  ) => {
     try {
       const res = await bridge.callTool<{ nodes: FileTreeNode[] }>('agy_fs_list_dir', {
         dirPath,
@@ -109,7 +144,15 @@ export function FileTree({
     }
   };
 
-  // Close context menu on any outside click / Esc
+  // Reset directory cache cleanly when switching active project
+  useEffect(() => {
+    setExpanded({});
+    setChildrenMap({});
+    setCreatingIn(null);
+    setRenamingPath(null);
+  }, [snapshot?.project.id]);
+
+  // Close context menu on outside click / Esc
   useEffect(() => {
     if (!ctxMenu) return;
     const close = () => setCtxMenu(null);
@@ -124,7 +167,7 @@ export function FileTree({
     };
   }, [ctxMenu]);
 
-  // Auto-expand top-level roots on snapshot load/change & reload expanded folders
+  // Auto-expand roots & keep expanded dirs fresh
   useEffect(() => {
     if (!snapshot) return;
     const nextExpanded: Record<string, boolean> = { ...expanded };
@@ -135,7 +178,6 @@ export function FileTree({
     }
     setExpanded(nextExpanded);
 
-    // Reload all currently expanded directories so child entries stay fresh
     for (const r of roots) {
       if (nextExpanded[r.path]) {
         void loadDir(r.path, r.repoPath, r.color, showIgnored);
@@ -180,6 +222,15 @@ export function FileTree({
     }
   };
 
+  const startCreateIn = (dir: string, isDir: boolean, repoPath?: string, repoColor?: string) => {
+    setExpanded((prev) => ({ ...prev, [dir]: true }));
+    if (!childrenMap[dir]) {
+      void loadDir(dir, repoPath, repoColor, showIgnored);
+    }
+    setCreatingIn({ dir, isDir, repoPath, repoColor });
+    setNewName('');
+  };
+
   const computeIncludePath = (absPath: string, rootName: string, rootPath: string): string => {
     if (absPath === rootPath) return `./${rootName}`;
     const sub = absPath.slice(rootPath.length).replace(/^[\\/]/, '').replace(/\\/g, '/');
@@ -189,8 +240,8 @@ export function FileTree({
   const openMenu = (e: MouseEvent, info: Omit<ContextMenuState, 'x' | 'y'>) => {
     e.preventDefault();
     e.stopPropagation();
-    const x = Math.min(e.clientX, window.innerWidth - 210);
-    const y = Math.min(e.clientY, window.innerHeight - 260);
+    const x = Math.min(e.clientX, window.innerWidth - 220);
+    const y = Math.min(e.clientY, window.innerHeight - 280);
     setCtxMenu({ ...info, x: Math.max(4, x), y: Math.max(4, y) });
   };
 
@@ -239,21 +290,33 @@ export function FileTree({
     }
   };
 
-  const handleDelete = async (
+  const requestDelete = (
     absPath: string,
     parentDir: string,
     name: string,
+    isDir: boolean,
     repoPath?: string,
     repoColor?: string,
   ) => {
-    if (!confirm(`${t(locale, 'delete')} "${name}"?`)) return;
-    try {
-      await bridge.callTool('agy_fs_delete', { absPath });
-      await loadDir(parentDir, repoPath, repoColor, showIgnored);
-      onRefresh();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    }
+    onRequestConfirm({
+      title: isDir ? '确认删除文件夹' : '确认删除文件',
+      message: isDir
+        ? `确定要永久删除文件夹 "${name}" 及其内部所有文件吗？此操作无法撤销。`
+        : `确定要永久删除文件 "${name}" 吗？此操作无法撤销。`,
+      detail: absPath,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await bridge.callTool('agy_fs_delete', { absPath });
+          await loadDir(parentDir, repoPath, repoColor, showIgnored);
+          onRefresh();
+          onToast(`已删除 ${name}`, 'info');
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : String(err), 'error');
+        }
+      },
+    });
   };
 
   const renderNodes = (
@@ -271,14 +334,14 @@ export function FileTree({
       rows.push(
         <form
           key="__create__"
-          style={{ padding: `2px 8px 2px ${depth * 14 + 12}px` }}
+          style={{ padding: `3px 8px 3px ${depth * 14 + 12}px` }}
           onSubmit={(e) => handleCreateSubmit(e, repoPath, repoColor)}
         >
           <input
             class="sc-input"
             autoFocus
             value={newName}
-            placeholder={creatingIn.isDir ? t(locale, 'newFolder') : t(locale, 'newFile')}
+            placeholder={creatingIn.isDir ? '输入新文件夹名回车...' : '输入新文件名回车...'}
             onInput={(e) => setNewName((e.target as HTMLInputElement).value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') setCreatingIn(null);
@@ -309,10 +372,21 @@ export function FileTree({
         <div
           key={node.absPath}
           class={`tree-row ${isSelected ? 'selected' : ''}`}
-          style={{ paddingLeft: `${depth * 14 + 8}px` }}
+          style={{ paddingLeft: `${depth * 14 + 6}px` }}
           draggable
           onDragStart={(e) => {
             e.dataTransfer?.setData('text/plain', node.absPath);
+            if (!node.isDir) {
+              e.dataTransfer?.setData(
+                AGY_DRAG_MIME,
+                JSON.stringify({
+                  source: 'tree',
+                  absPath: node.absPath,
+                  repoPath,
+                  repoColor,
+                }),
+              );
+            }
           }}
           onClick={() => {
             if (node.isDir) toggleDir(node.absPath, repoPath, repoColor);
@@ -336,7 +410,7 @@ export function FileTree({
           {node.isDir ? (
             <>
               <ChevronIcon open={isOpen} />
-              <FolderIcon open={isOpen} />
+              <FolderIcon open={isOpen} name={node.name} />
             </>
           ) : (
             <>
@@ -353,7 +427,7 @@ export function FileTree({
             >
               <input
                 class="sc-input"
-                style={{ height: '20px', padding: '1px 4px' }}
+                style={{ height: '20px', padding: '1px 5px' }}
                 autoFocus
                 value={renameValue}
                 onInput={(e) => setRenameValue((e.target as HTMLInputElement).value)}
@@ -364,7 +438,7 @@ export function FileTree({
               />
             </form>
           ) : (
-            <span class="tree-row-label" style={{ color: statusColor }} title={node.absPath}>
+            <span class="tree-row-label" style={{ color: statusColor }} data-tip={node.absPath}>
               {node.name}
             </span>
           )}
@@ -373,20 +447,36 @@ export function FileTree({
 
           <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
             {node.isDir ? (
-              <button
-                class="tab-icon-btn"
-                data-tip={t(locale, 'findInFolder')}
-                onClick={() => onFindInFolder(relFromProject)}
-              >
-                🔍
-              </button>
+              <>
+                <button
+                  class="tab-icon-btn"
+                  data-tip={t(locale, 'newFile')}
+                  onClick={() => startCreateIn(node.absPath, false, repoPath, repoColor)}
+                >
+                  <FilePlusIcon size={12} />
+                </button>
+                <button
+                  class="tab-icon-btn"
+                  data-tip={t(locale, 'newFolder')}
+                  onClick={() => startCreateIn(node.absPath, true, repoPath, repoColor)}
+                >
+                  <FolderPlusIcon size={12} />
+                </button>
+                <button
+                  class="tab-icon-btn"
+                  data-tip={t(locale, 'findInFolder')}
+                  onClick={() => onFindInFolder(relFromProject)}
+                >
+                  <SearchNavIcon size={12} />
+                </button>
+              </>
             ) : (
               <button
                 class="tab-icon-btn"
-                data-tip={t(locale, 'openToSide')}
-                onClick={() => onOpenFileToSide(node.absPath, repoPath, repoColor)}
+                data-tip={`${t(locale, 'openToSide')}（也可直接拖拽文件到编辑区自定义横/竖分屏）`}
+                onClick={() => onOpenFileSplit(node.absPath, 'horizontal', repoPath, repoColor)}
               >
-                ◫
+                <SplitHIcon size={12} />
               </button>
             )}
             <button
@@ -412,87 +502,98 @@ export function FileTree({
   return (
     <>
       <div class="sidebar-header">
-        <span>{snapshot?.project.name || t(locale, 'files')}</span>
-        <div style={{ display: 'flex', gap: '2px' }}>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {snapshot?.project.name || t(locale, 'files')}
+        </span>
+        <div style={{ display: 'flex', gap: '2px', flexShrink: 0 }}>
           <button
             class={`icon-btn ${showIgnored ? 'active' : ''}`}
-            title={t(locale, 'showIgnoredDirs')}
+            data-tip={t(locale, 'showIgnoredDirs')}
             onClick={() => setShowIgnored((v) => !v)}
           >
-            👁
+            <EyeIcon off={!showIgnored} size={13} />
           </button>
-          <button class="icon-btn" title={t(locale, 'addFolderToProject')} onClick={onAddFolderToProject}>
-            +📁
+          <button class="icon-btn" data-tip={t(locale, 'addFolderToProject')} onClick={onAddFolderToProject}>
+            <FolderPlusIcon size={13} />
           </button>
-          <button class="icon-btn" title={t(locale, 'refresh')} onClick={onRefresh}>
-            <RefreshIcon />
+          <button class="icon-btn" data-tip={t(locale, 'refresh')} onClick={onRefresh}>
+            <RefreshIcon size={13} />
           </button>
         </div>
       </div>
 
       <div class="sidebar-scroll">
-        {roots.map((root) => {
-          const isOpen = !!expanded[root.path];
-          const kids = childrenMap[root.path] || [];
-          const rootInclude = `./${root.name}`;
-          return (
-            <div key={root.path}>
-              <div
-                class="tree-row"
-                style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)' }}
-                onClick={() => toggleDir(root.path, root.repoPath, root.color)}
-                onContextMenu={(e) =>
-                  openMenu(e, {
-                    absPath: root.path,
-                    relFromProject: rootInclude,
-                    relFromRepo: '.',
-                    name: root.name,
-                    isDir: true,
-                    isRoot: true,
-                    parentDir: root.path,
-                    repoPath: root.repoPath,
-                    repoName: root.repoName,
-                    repoColor: root.color,
-                  })
-                }
-              >
-                <ChevronIcon open={isOpen} />
-                <span class="repo-dot" style={{ background: root.color }} />
-                <span class="tree-row-label" title={root.path}>
-                  {root.name}
-                </span>
-                <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    class="tab-icon-btn"
-                    title={t(locale, 'findInFolder')}
-                    onClick={() => onFindInFolder(rootInclude)}
-                  >
-                    🔍
-                  </button>
-                  <button
-                    class="tab-icon-btn at-btn"
-                    title={t(locale, 'attachFileContext')}
-                    onClick={() => onAttachPath(root.path, true, root.name)}
-                  >
-                    @
-                  </button>
-                  <button
-                    class="tab-icon-btn"
-                    title={t(locale, 'newFile')}
-                    onClick={() => {
-                      setExpanded((prev) => ({ ...prev, [root.path]: true }));
-                      setCreatingIn({ dir: root.path, isDir: false, repoPath: root.repoPath, repoColor: root.color });
-                      setNewName('');
-                    }}
-                  >
-                    +
-                  </button>
-                </span>
+        {!snapshot ? (
+          <div class="empty-editor" style={{ padding: '24px 12px', fontSize: '12px' }}>
+            正在扫描目录与仓库...
+          </div>
+        ) : (
+          roots.map((root) => {
+            const isOpen = !!expanded[root.path];
+            const kids = childrenMap[root.path] || [];
+            const rootInclude = `./${root.name}`;
+            return (
+              <div key={root.path}>
+                <div
+                  class="tree-row"
+                  style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)', marginBottom: '2px' }}
+                  onClick={() => toggleDir(root.path, root.repoPath, root.color)}
+                  onContextMenu={(e) =>
+                    openMenu(e, {
+                      absPath: root.path,
+                      relFromProject: rootInclude,
+                      relFromRepo: '.',
+                      name: root.name,
+                      isDir: true,
+                      isRoot: true,
+                      parentDir: root.path,
+                      repoPath: root.repoPath,
+                      repoName: root.repoName,
+                      repoColor: root.color,
+                    })
+                  }
+                >
+                  <ChevronIcon open={isOpen} />
+                  <span class="repo-dot" style={{ background: root.color }} />
+                  <span class="tree-row-label" data-tip={root.path}>
+                    {root.name}
+                  </span>
+                  <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      class="tab-icon-btn"
+                      data-tip={t(locale, 'newFile')}
+                      onClick={() => startCreateIn(root.path, false, root.repoPath, root.color)}
+                    >
+                      <FilePlusIcon size={12} />
+                    </button>
+                    <button
+                      class="tab-icon-btn"
+                      data-tip={t(locale, 'newFolder')}
+                      onClick={() => startCreateIn(root.path, true, root.repoPath, root.color)}
+                    >
+                      <FolderPlusIcon size={12} />
+                    </button>
+                    <button
+                      class="tab-icon-btn"
+                      data-tip={t(locale, 'findInFolder')}
+                      onClick={() => onFindInFolder(rootInclude)}
+                    >
+                      <SearchNavIcon size={12} />
+                    </button>
+                    <button
+                      class="tab-icon-btn at-btn"
+                      data-tip={t(locale, 'attachFileContext')}
+                      onClick={() => onAttachPath(root.path, true, root.name)}
+                    >
+                      @
+                    </button>
+                  </span>
+                </div>
+                {isOpen && renderNodes(kids, 1, root.path, root.path, root.name, root.repoPath, root.color)}
               </div>
-              {isOpen && renderNodes(kids, 1, root.path, root.path, root.name, root.repoPath, root.color)}
-            </div>
-          );
-        })}
+            );
+          })
+        )}
       </div>
 
       {/* Right-click Context Menu */}
@@ -511,40 +612,29 @@ export function FileTree({
                   setCtxMenu(null);
                 }}
               >
-                🔍 {t(locale, 'findInFolder')}
+                <SearchNavIcon size={13} />
+                <span>{t(locale, 'findInFolder')}</span>
               </button>
               <div class="context-menu-sep" />
               <button
                 class="context-menu-item"
                 onClick={() => {
-                  setExpanded((prev) => ({ ...prev, [ctxMenu.absPath]: true }));
-                  setCreatingIn({
-                    dir: ctxMenu.absPath,
-                    isDir: false,
-                    repoPath: ctxMenu.repoPath,
-                    repoColor: ctxMenu.repoColor,
-                  });
-                  setNewName('');
+                  startCreateIn(ctxMenu.absPath, false, ctxMenu.repoPath, ctxMenu.repoColor);
                   setCtxMenu(null);
                 }}
               >
-                📄 {t(locale, 'newFile')}
+                <FilePlusIcon size={13} />
+                <span>{t(locale, 'newFile')}</span>
               </button>
               <button
                 class="context-menu-item"
                 onClick={() => {
-                  setExpanded((prev) => ({ ...prev, [ctxMenu.absPath]: true }));
-                  setCreatingIn({
-                    dir: ctxMenu.absPath,
-                    isDir: true,
-                    repoPath: ctxMenu.repoPath,
-                    repoColor: ctxMenu.repoColor,
-                  });
-                  setNewName('');
+                  startCreateIn(ctxMenu.absPath, true, ctxMenu.repoPath, ctxMenu.repoColor);
                   setCtxMenu(null);
                 }}
               >
-                📁 {t(locale, 'newFolder')}
+                <FolderPlusIcon size={13} />
+                <span>{t(locale, 'newFolder')}</span>
               </button>
             </>
           ) : (
@@ -556,16 +646,28 @@ export function FileTree({
                   setCtxMenu(null);
                 }}
               >
-                📄 {t(locale, 'viewSource')}
+                <FileIcon name={ctxMenu.name} size={13} />
+                <span>{t(locale, 'viewSource')}</span>
               </button>
               <button
                 class="context-menu-item"
                 onClick={() => {
-                  onOpenFileToSide(ctxMenu.absPath, ctxMenu.repoPath, ctxMenu.repoColor);
+                  onOpenFileSplit(ctxMenu.absPath, 'horizontal', ctxMenu.repoPath, ctxMenu.repoColor);
                   setCtxMenu(null);
                 }}
               >
-                ◫ {t(locale, 'openToSide')}
+                <SplitHIcon size={13} />
+                <span>左右分屏打开</span>
+              </button>
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  onOpenFileSplit(ctxMenu.absPath, 'vertical', ctxMenu.repoPath, ctxMenu.repoColor);
+                  setCtxMenu(null);
+                }}
+              >
+                <SplitVIcon size={13} />
+                <span>上下分屏打开</span>
               </button>
               {ctxMenu.repoPath && (
                 <button
@@ -581,7 +683,8 @@ export function FileTree({
                     setCtxMenu(null);
                   }}
                 >
-                  🔀 {t(locale, 'viewDiff')}
+                  <DiffIcon size={13} />
+                  <span>{t(locale, 'viewDiff')}</span>
                 </button>
               )}
               <button
@@ -592,7 +695,8 @@ export function FileTree({
                   if (!ok) onToast('Native fileView unavailable in current surface', 'info');
                 }}
               >
-                ↗ {t(locale, 'openInNativeView')}
+                <ExternalIcon size={13} />
+                <span>{t(locale, 'openInNativeView')}</span>
               </button>
             </>
           )}
@@ -605,7 +709,8 @@ export function FileTree({
               setCtxMenu(null);
             }}
           >
-            @ {t(locale, 'attachFileContext')}
+            <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
+            <span>{t(locale, 'attachFileContext')}</span>
           </button>
           <button
             class="context-menu-item"
@@ -615,7 +720,8 @@ export function FileTree({
               setCtxMenu(null);
             }}
           >
-            📋 {t(locale, 'copyPath')}
+            <CopyIcon size={13} />
+            <span>{t(locale, 'copyPath')}</span>
           </button>
           <button
             class="context-menu-item"
@@ -625,7 +731,8 @@ export function FileTree({
               setCtxMenu(null);
             }}
           >
-            📋 {t(locale, 'copyRelPath')}
+            <CopyIcon size={13} />
+            <span>{t(locale, 'copyRelPath')}</span>
           </button>
 
           {!ctxMenu.isRoot && (
@@ -639,23 +746,26 @@ export function FileTree({
                   setCtxMenu(null);
                 }}
               >
-                ✎ {t(locale, 'rename')}
+                <PencilIcon size={13} />
+                <span>{t(locale, 'rename')}</span>
               </button>
               <button
                 class="context-menu-item danger"
                 onClick={() => {
                   const target = ctxMenu;
                   setCtxMenu(null);
-                  void handleDelete(
+                  requestDelete(
                     target.absPath,
                     target.parentDir,
                     target.name,
+                    target.isDir,
                     target.repoPath,
                     target.repoColor,
                   );
                 }}
               >
-                🗑 {t(locale, 'delete')}
+                <TrashIcon size={13} />
+                <span>{t(locale, 'delete')}</span>
               </button>
             </>
           )}
