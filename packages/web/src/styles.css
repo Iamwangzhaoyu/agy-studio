@@ -394,6 +394,12 @@ button:disabled {
   padding: 4px 0;
 }
 
+.activity-label {
+  display: none;
+  font-size: 12px;
+  font-weight: 500;
+}
+
 /* Narrow aux_pane responsive mode (< 720px) */
 @media (max-width: 720px) {
   .workspace-body {
@@ -402,31 +408,211 @@ button:disabled {
   .activity-bar {
     width: 100%;
     min-width: 0;
-    height: 34px;
+    height: 36px;
     flex-direction: row;
     border-right: none;
     border-bottom: 1px solid var(--border-primary);
     padding: 0 8px;
+    gap: 6px;
     justify-content: flex-start;
+  }
+  .activity-btn {
+    width: auto;
+    height: 26px;
+    padding: 0 10px;
+    gap: 5px;
+  }
+  .activity-label {
+    display: inline;
+  }
+  .activity-badge {
+    position: static;
+    margin-left: 2px;
   }
   .activity-btn.active::before {
     left: 6px;
     right: 6px;
     top: auto;
-    bottom: -2px;
+    bottom: -5px;
     width: auto;
     height: 2px;
   }
   .sidebar {
     width: 100% !important;
     max-width: 100%;
-    height: 42%;
+    height: 44%;
     border-right: none;
     border-bottom: 1px solid var(--border-primary);
   }
   .sidebar-resizer {
     display: none;
   }
+}
+
+/* ===== Context Menu ===== */
+.context-menu {
+  position: fixed;
+  min-width: 190px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-primary);
+  border-radius: 7px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  padding: 4px;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.context-menu-item {
+  width: 100%;
+  height: 26px;
+  padding: 0 10px;
+  justify-content: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+  border-radius: 5px;
+}
+
+.context-menu-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.context-menu-item.danger:hover {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.context-menu-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 3px 6px;
+}
+
+/* ===== VS Code-grade Search Panel ===== */
+.search-box-section {
+  padding: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.search-row-grid {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.search-collapse-btn {
+  width: 18px;
+  height: 28px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.search-collapse-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.search-inputs-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.search-input-wrap {
+  display: flex;
+  align-items: flex-start;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: 5px;
+  padding: 2px 3px 2px 7px;
+  gap: 2px;
+}
+
+.search-input-wrap:focus-within {
+  border-color: var(--accent);
+}
+
+.search-textarea {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  resize: none;
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 3px 0;
+  min-height: 24px;
+  max-height: 96px;
+}
+
+.search-inline-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-size: 12px;
+  height: 24px;
+}
+
+.search-inline-toggles {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-top: 1px;
+  flex-shrink: 0;
+}
+
+.search-opt-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+}
+
+.search-opt-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.search-opt-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.search-opt-btn.solid-active {
+  background: var(--accent-strong);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.search-field-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 2px;
+}
+
+.search-hit {
+  background: rgba(250, 204, 21, 0.3);
+  color: var(--text-primary);
+  border-radius: 2px;
+  padding: 0 1px;
 }
 
 /* ===== Tree & List Rows ===== */

@@ -1,39 +1,88 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale, SearchMatch, SearchResult } from '@shared/types';
 import { bridge } from '../api';
 import { t } from '../i18n';
-import { FileIcon } from './Icons';
+import { ChevronIcon, FileIcon, RefreshIcon } from './Icons';
 
 interface Props {
   locale: Locale;
   projectId: string | null;
+  openFilePaths: string[];
+  folderScopePreset?: { includePath: string; nonce: number } | null;
   onOpenMatch: (absPath: string, line: number, repoPath?: string, repoColor?: string) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
-export function SearchPanel({ locale, projectId, onOpenMatch, onToast }: Props): JSX.Element {
+export function SearchPanel({
+  locale,
+  projectId,
+  openFilePaths,
+  folderScopePreset,
+  onOpenMatch,
+  onToast,
+}: Props): JSX.Element {
+  const queryRef = useRef<HTMLTextAreaElement>(null);
+
   const [query, setQuery] = useState('');
   const [replaceText, setReplaceText] = useState('');
-  const [fileGlob, setFileGlob] = useState('');
-  const [regex, setRegex] = useState(false);
+  const [showReplace, setShowReplace] = useState(true);
+  const [showDetails, setShowDetails] = useState(true);
+
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [regex, setRegex] = useState(false);
+  const [preserveCase, setPreserveCase] = useState(false);
+
+  const [includePattern, setIncludePattern] = useState('');
+  const [excludePattern, setExcludePattern] = useState('');
+  const [onlyOpenFiles, setOnlyOpenFiles] = useState(false);
+  const [useIgnoreFiles, setUseIgnoreFiles] = useState(true);
+
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SearchResult | null>(null);
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
+  const [dismissedFiles, setDismissedFiles] = useState<Record<string, boolean>>({});
 
-  const runSearch = async (e?: Event) => {
-    e?.preventDefault();
-    if (!projectId || !query.trim()) return;
+  // Respond to "Find in Folder" from FileTree right-click menu
+  useEffect(() => {
+    if (!folderScopePreset) return;
+    setIncludePattern(folderScopePreset.includePath);
+    setShowDetails(true);
+    setOnlyOpenFiles(false);
+    window.setTimeout(() => {
+      queryRef.current?.focus();
+      queryRef.current?.select();
+    }, 30);
+  }, [folderScopePreset?.nonce]);
+
+  const runSearch = async (overrides?: {
+    includeOverride?: string;
+    excludeOverride?: string;
+    caseOverride?: boolean;
+    wholeWordOverride?: boolean;
+    regexOverride?: boolean;
+    onlyOpenOverride?: boolean;
+    useIgnoreOverride?: boolean;
+  }) => {
+    if (!projectId || !query) return;
     setLoading(true);
+    setDismissedFiles({});
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
-        query: query.trim(),
-        regex,
-        caseSensitive,
-        fileGlob: fileGlob.trim() || undefined,
+        query,
+        regex: overrides?.regexOverride ?? regex,
+        caseSensitive: overrides?.caseOverride ?? caseSensitive,
+        wholeWord: overrides?.wholeWordOverride ?? wholeWord,
+        includePattern: (overrides?.includeOverride ?? includePattern).trim() || undefined,
+        excludePattern: (overrides?.excludeOverride ?? excludePattern).trim() || undefined,
+        useIgnoreFiles: overrides?.useIgnoreOverride ?? useIgnoreFiles,
+        onlyOpenFiles: overrides?.onlyOpenOverride ?? onlyOpenFiles,
+        openFilePaths: (overrides?.onlyOpenOverride ?? onlyOpenFiles) ? openFilePaths : undefined,
       });
       setResult(res.result);
+      setCollapsedFiles({});
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -41,20 +90,23 @@ export function SearchPanel({ locale, projectId, onOpenMatch, onToast }: Props):
     }
   };
 
-  const handleReplaceAll = async () => {
-    if (!result || result.matches.length === 0 || !query.trim()) return;
-    const uniqueFiles = [...new Set(result.matches.map((m) => m.absPath))];
-    if (!confirm(`Replace "${query}" with "${replaceText}" across ${uniqueFiles.length} files?`)) return;
+  const handleReplaceFiles = async (targetPaths: string[]) => {
+    if (!query || targetPaths.length === 0) return;
+    if (!confirm(`${t(locale, 'replaceAllBtn')} "${query}" -> "${replaceText}" (${targetPaths.length} files)?`)) {
+      return;
+    }
     setLoading(true);
     try {
       const res = await bridge.callTool<{ updatedFiles: number; totalReplacements: number }>('agy_fs_replace', {
-        filePaths: uniqueFiles,
-        query: query.trim(),
+        filePaths: targetPaths,
+        query,
         replacement: replaceText,
         regex,
         caseSensitive,
+        wholeWord,
+        preserveCase,
       });
-      onToast(`Replaced ${res.totalReplacements} occurrences in ${res.updatedFiles} files`, 'success');
+      onToast(`已替换 ${res.totalReplacements} 处（${res.updatedFiles} 个文件）`, 'success');
       await runSearch();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -63,84 +115,272 @@ export function SearchPanel({ locale, projectId, onOpenMatch, onToast }: Props):
     }
   };
 
-  // Group matches by file
   const grouped = new Map<string, SearchMatch[]>();
   if (result) {
     for (const m of result.matches) {
+      if (dismissedFiles[m.absPath]) continue;
       if (!grouped.has(m.absPath)) grouped.set(m.absPath, []);
       grouped.get(m.absPath)!.push(m);
     }
   }
 
+  const allFileKeys = [...grouped.keys()];
+  const allCollapsed = allFileKeys.length > 0 && allFileKeys.every((k) => collapsedFiles[k]);
+  const visibleMatchCount = [...grouped.values()].reduce((acc, arr) => acc + arr.length, 0);
+
+  const toggleCollapseAll = () => {
+    const next: Record<string, boolean> = {};
+    for (const k of allFileKeys) next[k] = !allCollapsed;
+    setCollapsedFiles(next);
+  };
+
+  const renderHighlightedLine = (m: SearchMatch): JSX.Element => {
+    const raw = m.lineText;
+    const start = Math.max(0, m.column - 1);
+    const len = Math.max(1, m.matchLength || m.matchText.length);
+    const trimOffset = raw.length - raw.trimStart().length;
+    const trimmed = raw.trimStart();
+    const adjStart = Math.max(0, start - trimOffset);
+    const adjEnd = Math.min(trimmed.length, adjStart + len);
+    return (
+      <span class="tree-row-label">
+        {trimmed.slice(0, adjStart)}
+        <span class="search-hit">{trimmed.slice(adjStart, adjEnd)}</span>
+        {trimmed.slice(adjEnd)}
+      </span>
+    );
+  };
+
   return (
     <>
+      {/* Header matching VS Code / Cursor Search toolbar */}
       <div class="sidebar-header">
         <span>{t(locale, 'search')}</span>
-        {result && (
-          <span style={{ fontSize: '10.5px', color: 'var(--text-muted)' }}>
-            {result.matches.length} / {result.totalFiles} files ({result.engine})
+        <div style={{ display: 'flex', gap: '2px' }}>
+          <button
+            class="icon-btn"
+            title={t(locale, 'refresh')}
+            disabled={!query || loading}
+            onClick={() => void runSearch()}
+          >
+            <RefreshIcon />
+          </button>
+          <button
+            class="icon-btn"
+            title={t(locale, 'clearSearch')}
+            disabled={!result && !query}
+            onClick={() => {
+              setQuery('');
+              setResult(null);
+              setDismissedFiles({});
+            }}
+          >
+            ✕
+          </button>
+          <button
+            class="icon-btn"
+            title={allCollapsed ? t(locale, 'expandAll') : t(locale, 'collapseAll')}
+            disabled={allFileKeys.length === 0}
+            onClick={toggleCollapseAll}
+          >
+            {allCollapsed ? '⊞' : '⊟'}
+          </button>
+        </div>
+      </div>
+
+      {/* Search + Replace + Include/Exclude Controls */}
+      <div class="search-box-section">
+        <div class="search-row-grid">
+          <button
+            type="button"
+            class="search-collapse-btn"
+            title={t(locale, 'toggleReplace')}
+            onClick={() => setShowReplace((v) => !v)}
+          >
+            <ChevronIcon open={showReplace} size={11} />
+          </button>
+
+          <div class="search-inputs-col">
+            {/* Multiline Search Box with Aa / ab / .* */}
+            <div class="search-input-wrap">
+              <textarea
+                ref={queryRef}
+                class="search-textarea"
+                rows={Math.min(4, Math.max(1, query.split('\n').length))}
+                value={query}
+                onInput={(e) => setQuery((e.target as HTMLTextAreaElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void runSearch();
+                  }
+                }}
+                placeholder={t(locale, 'searchPlaceholder')}
+              />
+              <div class="search-inline-toggles">
+                <button
+                  type="button"
+                  class={`search-opt-btn ${caseSensitive ? 'active' : ''}`}
+                  title={t(locale, 'matchCase')}
+                  onClick={() => {
+                    const next = !caseSensitive;
+                    setCaseSensitive(next);
+                    if (query) void runSearch({ caseOverride: next });
+                  }}
+                >
+                  Aa
+                </button>
+                <button
+                  type="button"
+                  class={`search-opt-btn ${wholeWord ? 'active' : ''}`}
+                  title={t(locale, 'wholeWord')}
+                  style={{ textDecoration: 'underline' }}
+                  onClick={() => {
+                    const next = !wholeWord;
+                    setWholeWord(next);
+                    if (query) void runSearch({ wholeWordOverride: next });
+                  }}
+                >
+                  ab
+                </button>
+                <button
+                  type="button"
+                  class={`search-opt-btn ${regex ? 'active' : ''}`}
+                  title={t(locale, 'useRegex')}
+                  onClick={() => {
+                    const next = !regex;
+                    setRegex(next);
+                    if (query) void runSearch({ regexOverride: next });
+                  }}
+                >
+                  .*
+                </button>
+              </div>
+            </div>
+
+            {/* Replace Box with AB (Preserve Case) & Replace All */}
+            {showReplace && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                <div class="search-input-wrap" style={{ flex: 1 }}>
+                  <input
+                    class="search-inline-input"
+                    value={replaceText}
+                    onInput={(e) => setReplaceText((e.target as HTMLInputElement).value)}
+                    placeholder={t(locale, 'replacePlaceholder')}
+                  />
+                  <div class="search-inline-toggles">
+                    <button
+                      type="button"
+                      class={`search-opt-btn ${preserveCase ? 'active' : ''}`}
+                      title={t(locale, 'preserveCase')}
+                      onClick={() => setPreserveCase((v) => !v)}
+                    >
+                      AB
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  style={{ border: '1px solid var(--border-primary)', height: '28px', width: '28px' }}
+                  title={t(locale, 'replaceAllBtn')}
+                  disabled={loading || allFileKeys.length === 0}
+                  onClick={() => void handleReplaceFiles(allFileKeys)}
+                >
+                  ⇄
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Toggle Files to Include / Exclude */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingLeft: '22px' }}>
+          <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+            {loading
+              ? '...'
+              : result
+                ? `${visibleMatchCount} ${locale === 'zh-CN' ? '个结果，位于' : 'results in'} ${allFileKeys.length} ${locale === 'zh-CN' ? '个文件' : 'files'}${result.truncated ? '+' : ''}`
+                : ''}
           </span>
+          <button
+            type="button"
+            class={`icon-btn ${showDetails ? 'active' : ''}`}
+            title={t(locale, 'toggleSearchDetails')}
+            onClick={() => setShowDetails((v) => !v)}
+          >
+            ···
+          </button>
+        </div>
+
+        {showDetails && (
+          <div style={{ paddingLeft: '22px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            {/* Files to include + Only Open Editors toggle */}
+            <div>
+              <div class="search-field-label">
+                <span>{t(locale, 'includeFilesLabel')}</span>
+              </div>
+              <div class="search-input-wrap">
+                <input
+                  class="search-inline-input"
+                  value={includePattern}
+                  onInput={(e) => setIncludePattern((e.target as HTMLInputElement).value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void runSearch();
+                  }}
+                  placeholder={t(locale, 'includeFilesPlaceholder')}
+                />
+                <button
+                  type="button"
+                  class={`search-opt-btn ${onlyOpenFiles ? 'solid-active' : ''}`}
+                  title={t(locale, 'onlyOpenFiles')}
+                  onClick={() => {
+                    const next = !onlyOpenFiles;
+                    setOnlyOpenFiles(next);
+                    if (query) void runSearch({ onlyOpenOverride: next });
+                  }}
+                >
+                  📖
+                </button>
+              </div>
+            </div>
+
+            {/* Files to exclude + Use Ignore Files toggle */}
+            <div>
+              <div class="search-field-label">
+                <span>{t(locale, 'excludeFilesLabel')}</span>
+              </div>
+              <div class="search-input-wrap">
+                <input
+                  class="search-inline-input"
+                  value={excludePattern}
+                  onInput={(e) => setExcludePattern((e.target as HTMLInputElement).value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void runSearch();
+                  }}
+                  placeholder={t(locale, 'excludeFilesPlaceholder')}
+                />
+                <button
+                  type="button"
+                  class={`search-opt-btn ${useIgnoreFiles ? 'solid-active' : ''}`}
+                  title={t(locale, 'useIgnoreFiles')}
+                  onClick={() => {
+                    const next = !useIgnoreFiles;
+                    setUseIgnoreFiles(next);
+                    if (query) void runSearch({ useIgnoreOverride: next });
+                  }}
+                >
+                  ⚙
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </div>
 
-      <form class="sc-toolbar" onSubmit={runSearch}>
-        <div class="sc-toolbar-row">
-          <input
-            class="sc-input"
-            value={query}
-            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-            placeholder={t(locale, 'searchPlaceholder')}
-          />
-          <button
-            type="button"
-            class={`icon-btn ${caseSensitive ? 'active' : ''}`}
-            title="Case Sensitive"
-            onClick={() => setCaseSensitive(!caseSensitive)}
-          >
-            Aa
-          </button>
-          <button
-            type="button"
-            class={`icon-btn ${regex ? 'active' : ''}`}
-            title="Regular Expression"
-            onClick={() => setRegex(!regex)}
-          >
-            .*
-          </button>
-        </div>
-
-        <div class="sc-toolbar-row">
-          <input
-            class="sc-input"
-            value={replaceText}
-            onInput={(e) => setReplaceText((e.target as HTMLInputElement).value)}
-            placeholder={t(locale, 'replacePlaceholder')}
-          />
-          <button
-            type="button"
-            class="btn-secondary"
-            disabled={loading || !result || result.matches.length === 0}
-            onClick={() => void handleReplaceAll()}
-          >
-            {t(locale, 'replaceAllBtn')}
-          </button>
-        </div>
-
-        <div class="sc-toolbar-row">
-          <input
-            class="sc-input"
-            value={fileGlob}
-            onInput={(e) => setFileGlob((e.target as HTMLInputElement).value)}
-            placeholder={t(locale, 'fileGlobPlaceholder')}
-          />
-          <button type="submit" class="btn-primary" disabled={loading || !query.trim()}>
-            {t(locale, 'searchBtn')}
-          </button>
-        </div>
-      </form>
-
+      {/* Grouped Search Results */}
       <div class="sidebar-scroll">
-        {result && result.matches.length === 0 && (
+        {result && allFileKeys.length === 0 && (
           <div class="empty-editor" style={{ padding: '20px' }}>
             {t(locale, 'noMatches')}
           </div>
@@ -149,31 +389,58 @@ export function SearchPanel({ locale, projectId, onOpenMatch, onToast }: Props):
         {[...grouped.entries()].map(([absPath, matches]) => {
           const first = matches[0];
           const base = first.relPath.split('/').pop() || first.relPath;
+          const isCollapsed = !!collapsedFiles[absPath];
+
           return (
-            <div key={absPath} style={{ marginBottom: '4px' }}>
+            <div key={absPath} style={{ marginBottom: '2px' }}>
               <div
                 class="tree-row"
-                style={{ paddingLeft: '8px', fontWeight: 600, background: 'var(--bg-tertiary)' }}
-                onClick={() => onOpenMatch(absPath, first.line, first.repoPath, first.repoColor)}
+                style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)' }}
+                onClick={() =>
+                  setCollapsedFiles((prev) => ({ ...prev, [absPath]: !prev[absPath] }))
+                }
               >
+                <ChevronIcon open={!isCollapsed} />
                 <span class="repo-dot" style={{ background: first.repoColor }} />
                 <FileIcon name={base} />
-                <span class="tree-row-label" title={first.relPath}>
+                <span class="tree-row-label" title={`${first.repoName}/${first.relPath}`}>
                   {base} <span class="tree-row-sub">{first.repoName}/{first.relPath}</span>
+                </span>
+                <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                  {showReplace && (
+                    <button
+                      class="tab-icon-btn"
+                      title={t(locale, 'replaceFileBtn')}
+                      onClick={() => void handleReplaceFiles([absPath])}
+                    >
+                      ⇄
+                    </button>
+                  )}
+                  <button
+                    class="tab-icon-btn"
+                    title={t(locale, 'close')}
+                    onClick={() => setDismissedFiles((prev) => ({ ...prev, [absPath]: true }))}
+                  >
+                    ×
+                  </button>
                 </span>
                 <span class="project-tab-badge">{matches.length}</span>
               </div>
-              {matches.map((m, idx) => (
-                <div
-                  key={`${m.line}:${m.column}:${idx}`}
-                  class="tree-row"
-                  style={{ paddingLeft: '22px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
-                  onClick={() => onOpenMatch(absPath, m.line, m.repoPath, m.repoColor)}
-                >
-                  <span style={{ color: 'var(--text-muted)', minWidth: '28px' }}>{m.line}:</span>
-                  <span class="tree-row-label">{m.lineText.trim()}</span>
-                </div>
-              ))}
+
+              {!isCollapsed &&
+                matches.map((m, idx) => (
+                  <div
+                    key={`${m.line}:${m.column}:${idx}`}
+                    class="tree-row"
+                    style={{ paddingLeft: '24px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
+                    onClick={() => onOpenMatch(absPath, m.line, m.repoPath, m.repoColor)}
+                  >
+                    <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
+                      {m.line}:
+                    </span>
+                    {renderHighlightedLine(m)}
+                  </div>
+                ))}
             </div>
           );
         })}

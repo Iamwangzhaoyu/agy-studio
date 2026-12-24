@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "agy-git": {
+    "agy-studio": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/dist/server.mjs",

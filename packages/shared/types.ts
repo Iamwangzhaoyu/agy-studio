@@ -250,6 +250,7 @@ export interface SearchMatch {
   repoColor: string;
   line: number;
   column: number;
+  matchLength: number;
   lineText: string;
   matchText: string;
 }

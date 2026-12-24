@@ -18,7 +18,7 @@ export class StateStore {
   private state: PersistedState;
 
   constructor(dataDir?: string) {
-    this.dataDir = dataDir || path.join(os.homedir(), '.gemini', 'agy-git-data');
+    this.dataDir = dataDir || path.join(os.homedir(), '.gemini', 'agy-studio-data');
     this.statePath = path.join(this.dataDir, 'state.json');
     this.draftsDir = path.join(this.dataDir, 'drafts');
     fs.mkdirSync(this.draftsDir, { recursive: true });

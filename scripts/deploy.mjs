@@ -5,10 +5,11 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
-const targetDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-git');
+const targetDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agy-studio');
 
 fs.mkdirSync(path.join(targetDir, 'dist'), { recursive: true });
 fs.mkdirSync(path.join(targetDir, 'assets'), { recursive: true });
+fs.mkdirSync(path.join(targetDir, 'rules'), { recursive: true });
 
 const filesToCopy = [
   'plugin.json',
@@ -16,6 +17,7 @@ const filesToCopy = [
   'LICENSE',
   'README.md',
   'assets/logo.svg',
+  'rules/AGENTS.md',
   'dist/server.mjs',
   'dist/app.html',
 ];
@@ -28,4 +30,4 @@ for (const rel of filesToCopy) {
   }
 }
 
-console.log(`[agy-git] Deployed plugin bundle to ${targetDir}`);
+console.log(`[agy-studio] Deployed plugin bundle to ${targetDir}`);

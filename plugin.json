@@ -1,21 +1,21 @@
 {
-  "name": "agy-git",
-  "displayName": "AGY Git Studio",
-  "version": "1.0.0",
-  "description": "Multi-project lightweight IDE & multi-repo Git workbench for Antigravity: editable side-by-side diffs, file explorer, full-stack editing (Vue/React/TS/Node/Python), and native AI context integration.",
+  "name": "agy-studio",
+  "displayName": "AGY Studio",
+  "version": "1.1.0",
+  "description": "Lightweight multi-project IDE & multi-repo Git workbench for Antigravity: full-stack code editor (Vue/React/TS/Node/Python), VS Code-grade search & replace, editable side-by-side diffs, and native AI context integration.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Iamwangzhaoyu",
     "url": "https://github.com/Iamwangzhaoyu"
   },
-  "homepage": "https://github.com/Iamwangzhaoyu/agy-git",
+  "homepage": "https://github.com/Iamwangzhaoyu/agy-studio",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Iamwangzhaoyu/agy-git"
+    "url": "https://github.com/Iamwangzhaoyu/agy-studio"
   },
   "suggestedPrompts": [
-    "帮我打开当前项目的 agy-git 工作台",
-    "在 agy-git 中查看当前多仓库的 Git 变更与 Diff",
-    "打开 agy-git 文件树编辑当前项目代码"
+    "帮我打开当前项目的 AGY Studio 轻量 IDE",
+    "在 AGY Studio 中查看当前多仓库的 Git 变更与 Diff",
+    "在 AGY Studio 中全局搜索并编辑当前项目代码"
   ]
 }

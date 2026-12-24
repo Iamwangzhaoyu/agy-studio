@@ -11,7 +11,7 @@ import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots } from './security';
 import { StateStore } from './state';
 
-export const APP_RESOURCE_URI = 'ui://agy-git/app.html';
+export const APP_RESOURCE_URI = 'ui://agy-studio/app.html';
 export const APP_RESOURCE_MIME = 'text/html;profile=mcp-app';
 
 const APP_ONLY_META = {
@@ -26,8 +26,8 @@ const OPEN_TOOL_META = {
   },
   'com.google.antigravity/ui': {
     entrypoints: [
-      { type: 'aux_pane', title: 'AGY Git', hideFloatingComposer: true },
-      { type: 'global', title: 'AGY Git' },
+      { type: 'aux_pane', title: 'AGY Studio', hideFloatingComposer: true },
+      { type: 'global', title: 'AGY Studio' },
     ],
   },
 };
@@ -56,8 +56,9 @@ function errResult(err: unknown) {
 }
 
 function resolveDefaultHtmlPath(): string {
-  if (process.env.AGY_GIT_HTML_PATH && fs.existsSync(process.env.AGY_GIT_HTML_PATH)) {
-    return process.env.AGY_GIT_HTML_PATH;
+  const envPath = process.env.AGY_STUDIO_HTML_PATH || process.env.AGY_GIT_HTML_PATH;
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
   }
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -71,20 +72,41 @@ function resolveDefaultHtmlPath(): string {
   return candidates[0];
 }
 
-export function registerAgyGitCapabilities(
+async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 800): Promise<string | undefined> {
+  // CRITICAL: Only invoke listRoots() if the client actually advertised `roots` capability.
+  // Calling listRoots() on hosts without `roots` hangs until MCP request timeout (causing long blank screens).
+  const caps = mcp.server.getClientCapabilities();
+  if (!caps?.roots) return undefined;
+
+  try {
+    const rootsResult = await Promise.race([
+      mcp.server.listRoots(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    const firstRoot = rootsResult?.roots?.[0]?.uri;
+    if (firstRoot && firstRoot.startsWith('file://')) {
+      return fileURLToPath(firstRoot);
+    }
+  } catch {
+    // Gracefully fall back to persisted state
+  }
+  return undefined;
+}
+
+export function registerAgyStudioCapabilities(
   mcp: McpServer,
   services: ServerServices,
   htmlPathOverride?: string,
 ): void {
   const { state, git, fs: fsEngine } = services;
 
-  // 1. UI Resource (supports live reload via AGY_GIT_HTML_PATH)
+  // 1. UI Resource (supports live reload via AGY_STUDIO_HTML_PATH)
   mcp.registerResource(
-    'agy_git_app',
+    'agy_studio_app',
     APP_RESOURCE_URI,
     {
-      title: 'AGY Git Studio',
-      description: 'Multi-project lightweight IDE & multi-repo Git workbench UI',
+      title: 'AGY Studio',
+      description: 'Lightweight multi-project IDE, global search & multi-repo Git workbench UI',
       mimeType: APP_RESOURCE_MIME,
       _meta: {
         ui: {
@@ -99,7 +121,7 @@ export function registerAgyGitCapabilities(
         html = fs.readFileSync(targetPath, 'utf8');
       } else {
         html = `<!doctype html><html><body style="font-family:system-ui;padding:24px;background:#0d1117;color:#e6edf3">
-          <h3>AGY Git UI bundle not found</h3>
+          <h3>AGY Studio UI bundle not found</h3>
           <p>Expected <code>${targetPath}</code>. Run <code>npm run build</code> to generate the UI bundle.</p>
         </body></html>`;
       }
@@ -122,14 +144,14 @@ export function registerAgyGitCapabilities(
 
   // 2. Single public model-visible entrypoint tool (~40 tokens, zero cache bloat)
   mcp.registerTool(
-    'open_agy_git',
+    'open_agy_studio',
     {
-      title: 'AGY Git',
+      title: 'AGY Studio',
       description:
-        'Open the AGY Git multi-project IDE & multi-repo Git workbench. Pass workspacePath to auto-add/activate the current project.',
+        'Open AGY Studio (lightweight multi-project IDE, global search & multi-repo Git workbench). Pass workspacePath to auto-add and activate the current project.',
       inputSchema: {
         workspacePath: z.string().optional().describe('Absolute path of the workspace/project folder to open'),
-        tab: z.enum(['files', 'changes', 'search']).optional().describe('Initial view tab'),
+        tab: z.enum(['files', 'search', 'changes']).optional().describe('Initial view tab'),
         file: z.string().optional().describe('Optional file path to open directly'),
       },
       _meta: OPEN_TOOL_META,
@@ -138,18 +160,8 @@ export function registerAgyGitCapabilities(
       try {
         let resolvedWorkspace = args.workspacePath?.trim();
 
-        // When opened from the "+" menu or sidebar, host sends {}.
-        // Try probing client roots if available.
         if (!resolvedWorkspace) {
-          try {
-            const rootsResult = await mcp.server.listRoots();
-            const firstRoot = rootsResult?.roots?.[0]?.uri;
-            if (firstRoot && firstRoot.startsWith('file://')) {
-              resolvedWorkspace = fileURLToPath(firstRoot);
-            }
-          } catch {
-            // Host does not support roots/list (expected in Desktop 2.0 Hub) — gracefully restore saved state
-          }
+          resolvedWorkspace = await tryListClientRootsFast(mcp, 800);
         }
 
         if (resolvedWorkspace && fs.existsSync(resolvedWorkspace)) {
@@ -166,8 +178,8 @@ export function registerAgyGitCapabilities(
 
         const active = currentState.projects.find((p) => p.id === currentState.activeProjectId);
         const summaryText = active
-          ? `Opened AGY Git Studio on project "${active.name}" (${active.roots.join(', ')}).`
-          : 'Opened AGY Git Studio. No project is loaded yet — click "+ Add Project" in the panel.';
+          ? `Opened AGY Studio on project "${active.name}" (${active.roots.join(', ')}).`
+          : 'Opened AGY Studio. No project is loaded yet — click "+ Add Project" in the panel.';
 
         return {
           content: [{ type: 'text' as const, text: summaryText }],
@@ -181,6 +193,8 @@ export function registerAgyGitCapabilities(
 
   // =========================================================================
   // 3. APP_ONLY hidden tools (invisible to LLM; zero prompt-cache overhead)
+  // NOTE: Never use z.tuple() — Antigravity enforces JSON Schema 2020-12 where
+  // array-form `items` is rejected and disables the tool.
   // =========================================================================
 
   mcp.registerTool(
@@ -784,16 +798,32 @@ export function registerAgyGitCapabilities(
         dirPath: z.string().min(1),
         repoPath: z.string().optional(),
         repoColor: z.string().optional(),
-        statusEntries: z.array(z.tuple([z.string(), z.string()])).optional(),
+        showIgnored: z.boolean().optional(),
+        statusEntries: z
+          .array(
+            z.object({
+              path: z.string(),
+              status: z.string(),
+            }),
+          )
+          .optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         const map = args.statusEntries
-          ? new Map<string, GitFileStatusCode>(args.statusEntries as Array<[string, GitFileStatusCode]>)
+          ? new Map<string, GitFileStatusCode>(
+              args.statusEntries.map((item) => [item.path, item.status as GitFileStatusCode]),
+            )
           : undefined;
-        const nodes = fsEngine.listDirectory(args.dirPath, map, args.repoPath, args.repoColor);
+        const nodes = fsEngine.listDirectory(
+          args.dirPath,
+          map,
+          args.repoPath,
+          args.repoColor,
+          Boolean(args.showIgnored),
+        );
         return okResult({ nodes });
       } catch (err) {
         return errResult(err);
@@ -945,14 +975,19 @@ export function registerAgyGitCapabilities(
   mcp.registerTool(
     'agy_fs_search',
     {
-      description: 'Global cross-repo search (rg -> git grep -> Node)',
+      description: 'VS Code-grade cross-repo search with whole word, regex, multiline, include/exclude, and open-files scope',
       inputSchema: {
         projectId: z.string().min(1),
         query: z.string().min(1),
         regex: z.boolean().optional(),
         caseSensitive: z.boolean().optional(),
-        fileGlob: z.string().optional(),
-        maxMatches: z.number().int().min(1).max(1000).optional(),
+        wholeWord: z.boolean().optional(),
+        includePattern: z.string().optional(),
+        excludePattern: z.string().optional(),
+        useIgnoreFiles: z.boolean().optional(),
+        onlyOpenFiles: z.boolean().optional(),
+        openFilePaths: z.array(z.string()).optional(),
+        maxMatches: z.number().int().min(1).max(2000).optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -965,7 +1000,12 @@ export function registerAgyGitCapabilities(
           query: args.query,
           regex: args.regex,
           caseSensitive: args.caseSensitive,
-          fileGlob: args.fileGlob,
+          wholeWord: args.wholeWord,
+          includePattern: args.includePattern,
+          excludePattern: args.excludePattern,
+          useIgnoreFiles: args.useIgnoreFiles,
+          onlyOpenFiles: args.onlyOpenFiles,
+          openFilePaths: args.openFilePaths,
           maxMatches: args.maxMatches,
         });
         return okResult({ result });
@@ -978,13 +1018,15 @@ export function registerAgyGitCapabilities(
   mcp.registerTool(
     'agy_fs_replace',
     {
-      description: 'Safe batch replace across selected files',
+      description: 'Safe batch replace across selected files with wholeWord and preserveCase support',
       inputSchema: {
         filePaths: z.array(z.string().min(1)).min(1),
         query: z.string().min(1),
         replacement: z.string(),
         regex: z.boolean().optional(),
         caseSensitive: z.boolean().optional(),
+        wholeWord: z.boolean().optional(),
+        preserveCase: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },

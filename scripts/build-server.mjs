@@ -26,4 +26,4 @@ await build({
   },
 });
 
-console.log('[agy-git] Built dist/server.mjs');
+console.log('[agy-studio] Built dist/server.mjs');

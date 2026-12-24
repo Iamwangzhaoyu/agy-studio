@@ -3,7 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
 import { RepoWriteQueue } from './queue';
-import { registerAgyGitCapabilities, type ServerServices } from './register-tools';
+import { registerAgyStudioCapabilities, type ServerServices } from './register-tools';
 import { StateStore } from './state';
 
 export interface CreateServerOptions {
@@ -11,7 +11,7 @@ export interface CreateServerOptions {
   htmlPath?: string;
 }
 
-export function createAgyGitServer(options: CreateServerOptions = {}): {
+export function createAgyStudioServer(options: CreateServerOptions = {}): {
   mcp: McpServer;
   services: ServerServices;
 } {
@@ -22,8 +22,8 @@ export function createAgyGitServer(options: CreateServerOptions = {}): {
 
   const mcp = new McpServer(
     {
-      name: 'agy-git',
-      version: '1.0.0',
+      name: 'agy-studio',
+      version: '1.1.0',
     },
     {
       capabilities: {
@@ -34,7 +34,7 @@ export function createAgyGitServer(options: CreateServerOptions = {}): {
   );
 
   const services: ServerServices = { state, queue, git, fs };
-  registerAgyGitCapabilities(mcp, services, options.htmlPath);
+  registerAgyStudioCapabilities(mcp, services, options.htmlPath);
   return { mcp, services };
 }
 
@@ -45,7 +45,7 @@ function parseDataDirArg(argv: string[]): string | undefined {
     if (arg.startsWith('--data_dir=')) return arg.slice('--data_dir='.length);
     if ((arg === '--data-dir' || arg === '--data_dir') && argv[i + 1]) return argv[i + 1];
   }
-  return process.env.AGY_GIT_DATA_DIR || undefined;
+  return process.env.AGY_STUDIO_DATA_DIR || process.env.AGY_GIT_DATA_DIR || undefined;
 }
 
 const isDirectRun =
@@ -54,10 +54,10 @@ const isDirectRun =
 
 if (isDirectRun) {
   const dataDir = parseDataDirArg(process.argv.slice(2));
-  const { mcp } = createAgyGitServer({ dataDir });
+  const { mcp } = createAgyStudioServer({ dataDir });
   const transport = new StdioServerTransport();
   mcp.connect(transport).catch((err) => {
-    process.stderr.write(`[agy-git] Fatal startup error: ${err instanceof Error ? err.stack : String(err)}\n`);
+    process.stderr.write(`[agy-studio] Fatal startup error: ${err instanceof Error ? err.stack : String(err)}\n`);
     process.exit(1);
   });
 }

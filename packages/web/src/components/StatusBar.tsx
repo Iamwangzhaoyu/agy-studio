@@ -36,7 +36,7 @@ export function StatusBar({
             )}
           </span>
         ) : (
-          <span>{totalRepos > 0 ? `${totalRepos} repos` : 'AGY Git Studio'}</span>
+          <span>{totalRepos > 0 ? `${totalRepos} repos` : 'AGY Studio'}</span>
         )}
       </div>
 

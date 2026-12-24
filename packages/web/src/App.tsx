@@ -29,6 +29,7 @@ interface ProjectRuntimeCache {
   activeTabKey: string | null;
   activity: ActivityTab;
   snapshot: ProjectSnapshot | null;
+  folderScopePreset?: { includePath: string; nonce: number } | null;
 }
 
 export function App(): JSX.Element {
@@ -38,12 +39,13 @@ export function App(): JSX.Element {
     activeProjectId: null,
     settings: { ...DEFAULT_SETTINGS },
   });
+  const [booting, setBooting] = useState(true);
   const [hostTheme, setHostTheme] = useState<'dark' | 'light'>('dark');
   const [connected, setConnected] = useState(false);
 
-  // Per-project live workspace state (preserved when switching top project tabs!)
+  // Per-project live workspace state (preserved when switching top project tabs)
   const [runtimeByProject, setRuntimeByProject] = useState<Record<string, ProjectRuntimeCache>>({});
-  const [sidebarWidth, setSidebarWidth] = useState(275);
+  const [sidebarWidth, setSidebarWidth] = useState(280);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
 
   // Modals & drawers
@@ -81,10 +83,10 @@ export function App(): JSX.Element {
     ? (runtimeByProject[activeProject.id] ?? {
         tabs: [],
         activeTabKey: null,
-        activity: 'changes',
+        activity: 'files',
         snapshot: null,
       })
-    : { tabs: [], activeTabKey: null, activity: 'changes', snapshot: null };
+    : { tabs: [], activeTabKey: null, activity: 'files', snapshot: null };
 
   const updateProjectRuntime = (
     projectId: string,
@@ -94,7 +96,7 @@ export function App(): JSX.Element {
       const cur = prev[projectId] ?? {
         tabs: [],
         activeTabKey: null,
-        activity: 'changes' as ActivityTab,
+        activity: 'files' as ActivityTab,
         snapshot: null,
       };
       return { ...prev, [projectId]: updater(cur) };
@@ -115,10 +117,11 @@ export function App(): JSX.Element {
     }
   };
 
-  // Bootstrap MCP App connection
+  // Bootstrap MCP App connection cleanly with instant state hydration
   useEffect(() => {
     const offTheme = bridge.onThemeChange((th) => setHostTheme(th));
     const offTool = bridge.onToolResult((payload) => {
+      setBooting(false);
       if (payload.state) {
         setPersisted(payload.state);
         const activeId = payload.state.activeProjectId;
@@ -142,23 +145,28 @@ export function App(): JSX.Element {
       }
     });
 
-    bridge.init().then(async () => {
-      setHostTheme(bridge.capabilities.theme);
-      setConnected(bridge.capabilities.canCallServer);
-      if (bridge.capabilities.canCallServer) {
-        try {
-          const res = await bridge.callTool<{ state: PersistedState }>('agy_get_state');
-          if (res.state) {
-            setPersisted(res.state);
-            if (res.state.activeProjectId) {
-              void refreshProjectSnapshot(res.state.activeProjectId);
+    bridge
+      .init()
+      .then(async () => {
+        setHostTheme(bridge.capabilities.theme);
+        setConnected(bridge.capabilities.canCallServer);
+        if (bridge.capabilities.canCallServer) {
+          try {
+            const res = await bridge.callTool<{ state: PersistedState }>('agy_get_state');
+            if (res.state) {
+              setPersisted(res.state);
+              if (res.state.activeProjectId) {
+                void refreshProjectSnapshot(res.state.activeProjectId);
+              }
             }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
         }
-      }
-    });
+      })
+      .finally(() => {
+        setBooting(false);
+      });
 
     return () => {
       offTheme();
@@ -172,7 +180,7 @@ export function App(): JSX.Element {
     void refreshProjectSnapshot(activeProject.id);
   }, [activeProject?.id, connected]);
 
-  // Lightweight 2s polling ONLY for the active project while tab is visible (background projects sleep)
+  // Lightweight 2s polling ONLY for the active project while visible
   useEffect(() => {
     if (!activeProject || !connected) return;
     const projectId = activeProject.id;
@@ -349,7 +357,10 @@ export function App(): JSX.Element {
         }
       }
       const status = await bridge.attachContextPill(`📦 ${project.name}`, lines.join('\n'));
-      showToast(status === 'attached' ? `${t(locale, 'attachedPill')}: 📦 ${project.name}` : t(locale, 'copiedFallback'), 'success');
+      showToast(
+        status === 'attached' ? `${t(locale, 'attachedPill')}: 📦 ${project.name}` : t(locale, 'copiedFallback'),
+        'success',
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -363,7 +374,6 @@ export function App(): JSX.Element {
     showToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
   };
 
-  // Compute badges for all project tabs
   const projectBadges: Record<string, ProjectBadgeInfo> = {};
   for (const p of persisted.projects) {
     const rt = runtimeByProject[p.id];
@@ -398,9 +408,10 @@ export function App(): JSX.Element {
   const handleOpenFile = (absPath: string, repoPath?: string, repoColor?: string, jumpLine?: number) => {
     if (!activeProject) return;
     const repo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo;
-    const relPath = repoPath && absPath.startsWith(repoPath)
-      ? absPath.slice(repoPath.length).replace(/^[\\/]/, '')
-      : absPath.split(/[\\/]/).slice(-2).join('/');
+    const relPath =
+      repoPath && absPath.startsWith(repoPath)
+        ? absPath.slice(repoPath.length).replace(/^[\\/]/, '')
+        : absPath.split(/[\\/]/).slice(-2).join('/');
     const fileName = absPath.split(/[\\/]/).pop() || absPath;
     openEditorTab(activeProject.id, {
       key: `edit:${absPath}`,
@@ -436,7 +447,15 @@ export function App(): JSX.Element {
     });
   };
 
-  // Sidebar drag resize
+  const handleFindInFolder = (includePath: string) => {
+    if (!activeProject) return;
+    updateProjectRuntime(activeProject.id, (cur) => ({
+      ...cur,
+      activity: 'search',
+      folderScopePreset: { includePath, nonce: Date.now() },
+    }));
+  };
+
   const startResize = (e: MouseEvent) => {
     e.preventDefault();
     const startX = e.clientX;
@@ -451,6 +470,8 @@ export function App(): JSX.Element {
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
+
+  const openFilePaths = [...new Set(currentRuntime.tabs.map((tab) => tab.absPath))];
 
   return (
     <div class="agy-shell">
@@ -497,7 +518,9 @@ export function App(): JSX.Element {
       />
 
       {/* Main Body */}
-      {!activeProject ? (
+      {booting ? (
+        <div class="empty-editor">Loading AGY Studio...</div>
+      ) : !activeProject ? (
         <WelcomeView
           locale={locale}
           busy={busyAdd}
@@ -524,6 +547,20 @@ export function App(): JSX.Element {
                 activeFilePath={activeEditorTab?.absPath ?? null}
                 autoReveal={settings.autoRevealFile}
                 onOpenFile={(abs, rp, color) => handleOpenFile(abs, rp, color)}
+                onOpenDiff={(abs, rel, rp, rName, rColor) =>
+                  openEditorTab(activeProject.id, {
+                    key: `diff:working::${abs}`,
+                    kind: 'diff',
+                    absPath: abs,
+                    relPath: rel,
+                    fileName: rel.split('/').pop() || rel,
+                    repoPath: rp,
+                    repoName: rName,
+                    repoColor: rColor,
+                    diffMode: 'working',
+                  })
+                }
+                onFindInFolder={handleFindInFolder}
                 onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
                 onAddFolderToProject={() => {
                   setAddModalMode('append-root');
@@ -531,6 +568,17 @@ export function App(): JSX.Element {
                   setAddModalOpen(true);
                 }}
                 onRefresh={() => void refreshProjectSnapshot(activeProject.id)}
+                onToast={showToast}
+              />
+            )}
+
+            {currentRuntime.activity === 'search' && (
+              <SearchPanel
+                locale={locale}
+                projectId={activeProject.id}
+                openFilePaths={openFilePaths}
+                folderScopePreset={currentRuntime.folderScopePreset}
+                onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
                 onToast={showToast}
               />
             )}
@@ -545,15 +593,6 @@ export function App(): JSX.Element {
                 onOpenDiff={handleOpenDiff}
                 onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
                 onRefresh={() => refreshProjectSnapshot(activeProject.id)}
-                onToast={showToast}
-              />
-            )}
-
-            {currentRuntime.activity === 'search' && (
-              <SearchPanel
-                locale={locale}
-                projectId={activeProject.id}
-                onOpenMatch={(abs, line, rp, color) => handleOpenFile(abs, rp, color, line)}
                 onToast={showToast}
               />
             )}

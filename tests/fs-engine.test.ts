@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FsEngine } from '../packages/server/fs-engine';
 import { StateStore } from '../packages/server/state';
 
-describe('FsEngine & shadow drafts', () => {
+describe('FsEngine, shadow drafts & VS Code-grade search', () => {
   let tmpDir: string;
   let dataDir: string;
   let projectDir: string;
@@ -13,12 +13,20 @@ describe('FsEngine & shadow drafts', () => {
   let fsEngine: FsEngine;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-fs-'));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-studio-fs-'));
     dataDir = path.join(tmpDir, 'data');
     projectDir = path.join(tmpDir, 'demo-app');
     fs.mkdirSync(path.join(projectDir, 'src', 'components'), { recursive: true });
-    fs.writeFileSync(path.join(projectDir, 'src', 'index.ts'), 'export const greeting = "hello";\n');
-    fs.writeFileSync(path.join(projectDir, 'src', 'components', 'Button.vue'), '<template><button/></template>\n');
+    fs.mkdirSync(path.join(projectDir, 'docs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'src', 'index.ts'),
+      'export const greeting = "hello";\nexport const GreetingCard = "HelloWorld";\n',
+    );
+    fs.writeFileSync(
+      path.join(projectDir, 'src', 'components', 'Button.vue'),
+      '<template><button>清楚你想找什么样的伙伴\n只撮合不强绑</button></template>\n',
+    );
+    fs.writeFileSync(path.join(projectDir, 'docs', 'readme.md'), 'greeting inside docs\n');
     fs.writeFileSync(
       path.join(projectDir, 'tsconfig.json'),
       JSON.stringify({ compilerOptions: { paths: { '@/*': ['src/*'] } } }),
@@ -38,7 +46,6 @@ describe('FsEngine & shadow drafts', () => {
     const initial = fsEngine.readFile(filePath, projectDir);
     expect(initial.sha256).toBeTruthy();
 
-    // Simulate Antigravity Agent modifying the file externally
     fs.writeFileSync(filePath, 'export const greeting = "modified by agent";\n');
 
     const conflictAttempt = fsEngine.writeFile({
@@ -50,7 +57,6 @@ describe('FsEngine & shadow drafts', () => {
     expect(conflictAttempt.conflict).toBe(true);
     expect(conflictAttempt.diskContent).toContain('modified by agent');
 
-    // Force overwrite succeeds when explicitly confirmed
     const forced = fsEngine.writeFile({
       absPath: filePath,
       content: 'export const greeting = "my edit";\n',
@@ -85,22 +91,48 @@ describe('FsEngine & shadow drafts', () => {
     expect(items.some((i) => i.label === 'Button.vue')).toBe(true);
   });
 
-  it('searches and batch-replaces across project files', async () => {
+  it('supports wholeWord, include folder scope, exclude filter, multiline search & preserveCase replace', async () => {
     const proj = state.getState().projects[0];
-    const search = await fsEngine.searchInProject({
+
+    // 1. Include folder filter (simulating right-click "Find in Folder")
+    const scoped = await fsEngine.searchInProject({
       project: proj,
       query: 'greeting',
+      includePattern: './demo-app/src',
+      wholeWord: true,
     });
-    expect(search.matches.length).toBeGreaterThanOrEqual(1);
-    expect(search.matches[0].relPath).toBe('src/index.ts');
+    expect(scoped.matches.length).toBe(1);
+    expect(scoped.matches[0].relPath).toBe('src/index.ts');
 
-    const replaced = fsEngine.replaceInFiles({
-      filePaths: [search.matches[0].absPath],
+    // 2. Exclude filter
+    const excluded = await fsEngine.searchInProject({
+      project: proj,
       query: 'greeting',
-      replacement: 'welcomeMsg',
+      excludePattern: '*.md',
+      wholeWord: true,
     });
-    expect(replaced.updatedFiles).toBe(1);
-    expect(replaced.totalReplacements).toBe(1);
-    expect(fs.readFileSync(path.join(projectDir, 'src', 'index.ts'), 'utf8')).toContain('welcomeMsg');
+    expect(excluded.matches.every((m) => !m.relPath.endsWith('.md'))).toBe(true);
+
+    // 3. Multiline Chinese search
+    const multiline = await fsEngine.searchInProject({
+      project: proj,
+      query: '清楚你想找什么样的伙伴\n只撮合不强绑',
+    });
+    expect(multiline.matches.length).toBe(1);
+    expect(multiline.matches[0].relPath).toBe('src/components/Button.vue');
+
+    // 4. Preserve Case (AB) replace
+    const idxFile = path.join(projectDir, 'src', 'index.ts');
+    const replaced = fsEngine.replaceInFiles({
+      filePaths: [idxFile],
+      query: 'hello',
+      replacement: 'welcome',
+      preserveCase: true,
+      caseSensitive: false,
+    });
+    expect(replaced.totalReplacements).toBe(2);
+    const updated = fs.readFileSync(idxFile, 'utf8');
+    expect(updated).toContain('"welcome"');
+    expect(updated).toContain('"WelcomeWorld"');
   });
 });

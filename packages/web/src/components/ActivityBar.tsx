@@ -26,19 +26,7 @@ export function ActivityBar({
         onClick={() => onSelect('files')}
       >
         <FilesNavIcon size={16} />
-      </button>
-
-      <button
-        class={`activity-btn ${activeTab === 'changes' ? 'active' : ''}`}
-        title={t(locale, 'changes')}
-        onClick={() => onSelect('changes')}
-      >
-        <GitBranchIcon size={16} />
-        {totalConflicts > 0 ? (
-          <span class="activity-badge conflict">!{totalConflicts}</span>
-        ) : totalChanges > 0 ? (
-          <span class="activity-badge">{totalChanges > 99 ? '99+' : totalChanges}</span>
-        ) : null}
+        <span class="activity-label">{t(locale, 'files')}</span>
       </button>
 
       <button
@@ -47,6 +35,21 @@ export function ActivityBar({
         onClick={() => onSelect('search')}
       >
         <SearchNavIcon size={16} />
+        <span class="activity-label">{t(locale, 'search')}</span>
+      </button>
+
+      <button
+        class={`activity-btn ${activeTab === 'changes' ? 'active' : ''}`}
+        title={t(locale, 'changes')}
+        onClick={() => onSelect('changes')}
+      >
+        <GitBranchIcon size={16} />
+        <span class="activity-label">{t(locale, 'changes')}</span>
+        {totalConflicts > 0 ? (
+          <span class="activity-badge conflict">!{totalConflicts}</span>
+        ) : totalChanges > 0 ? (
+          <span class="activity-badge">{totalChanges > 99 ? '99+' : totalChanges}</span>
+        ) : null}
       </button>
     </nav>
   );

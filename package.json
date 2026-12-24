@@ -1,13 +1,13 @@
 {
-  "name": "agy-git",
-  "version": "1.0.0",
-  "description": "Multi-project lightweight IDE & multi-repo Git workbench MCP App plugin for Google Antigravity",
+  "name": "agy-studio",
+  "version": "1.1.0",
+  "description": "Lightweight multi-project IDE & multi-repo Git workbench MCP App plugin for Google Antigravity",
   "type": "module",
   "license": "MIT",
   "author": "Iamwangzhaoyu",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Iamwangzhaoyu/agy-git.git"
+    "url": "https://github.com/Iamwangzhaoyu/agy-studio.git"
   },
   "scripts": {
     "build:web": "vite build",

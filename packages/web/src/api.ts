@@ -31,7 +31,7 @@ class AgyBridge {
 
   async init(): Promise<void> {
     if (this.connected) return;
-    const app = new App({ name: 'AGY Git Studio', version: '1.0.0' }, {});
+    const app = new App({ name: 'AGY Studio', version: '1.1.0' }, {});
     this.app = app;
 
     // Register handlers BEFORE connect() per MCP Apps spec

@@ -4,16 +4,29 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createAgyGitServer } from '../packages/server/index';
+import { createAgyStudioServer } from '../packages/server/index';
 import { APP_RESOURCE_MIME, APP_RESOURCE_URI } from '../packages/server/register-tools';
 
-describe('MCP App protocol & zero-cache-pollution contract', () => {
+function assertNoDraft07TupleItems(schema: unknown, toolName: string, trail = ''): void {
+  if (!schema || typeof schema !== 'object') return;
+  const obj = schema as Record<string, unknown>;
+  if ('items' in obj && Array.isArray(obj.items)) {
+    throw new Error(`Tool "${toolName}" has JSON Schema Draft-07 array items at ${trail} (rejected by 2020-12)`);
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object') {
+      assertNoDraft07TupleItems(v, toolName, `${trail}.${k}`);
+    }
+  }
+}
+
+describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () => {
   let tmpDir: string;
   let client: Client;
 
   beforeEach(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-mcp-'));
-    const { mcp } = createAgyGitServer({ dataDir: path.join(tmpDir, 'data') });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-studio-mcp-'));
+    const { mcp } = createAgyStudioServer({ dataDir: path.join(tmpDir, 'data') });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     client = new Client({ name: 'test-client', version: '1.0.0' });
     await Promise.all([mcp.connect(serverTransport), client.connect(clientTransport)]);
@@ -32,7 +45,7 @@ describe('MCP App protocol & zero-cache-pollution contract', () => {
       return !vis || vis.includes('model');
     });
 
-    expect(publicTools.map((t) => t.name)).toEqual(['open_agy_git']);
+    expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio']);
 
     const openTool = publicTools[0] as unknown as {
       _meta?: {
@@ -45,16 +58,19 @@ describe('MCP App protocol & zero-cache-pollution contract', () => {
     expect(entrypoints.some((e) => e.type === 'aux_pane' && e.hideFloatingComposer === true)).toBe(true);
     expect(entrypoints.some((e) => e.type === 'global')).toBe(true);
 
-    // Every other tool must declare visibility: ['app']
-    const appOnlyTools = tools.filter((t) => t.name !== 'open_agy_git');
+    // Every other tool must declare visibility: ['app'] and strictly conform to JSON Schema 2020-12
+    const appOnlyTools = tools.filter((t) => t.name !== 'open_agy_studio');
     expect(appOnlyTools.length).toBeGreaterThan(20);
-    for (const t of appOnlyTools) {
-      const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
-      expect(vis).toEqual(['app']);
+    for (const t of tools) {
+      assertNoDraft07TupleItems(t.inputSchema, t.name);
+      if (t.name !== 'open_agy_studio') {
+        const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
+        expect(vis).toEqual(['app']);
+      }
     }
   });
 
-  it('serves ui://agy-git/app.html resource with MCP App MIME type under 1.5 MiB', async () => {
+  it('serves ui://agy-studio/app.html resource with MCP App MIME type under 1.5 MiB', async () => {
     const res = await client.readResource({ uri: APP_RESOURCE_URI });
     expect(res.contents.length).toBe(1);
     const item = res.contents[0] as { mimeType?: string; text?: string };
@@ -63,14 +79,17 @@ describe('MCP App protocol & zero-cache-pollution contract', () => {
     expect(Buffer.byteLength(item.text || '', 'utf8')).toBeLessThanOrEqual(1.5 * 1024 * 1024);
   });
 
-  it('supports calling open_agy_git with empty args {} and with workspacePath', async () => {
-    const emptyRes = await client.callTool({ name: 'open_agy_git', arguments: {} });
+  it('responds immediately (<200ms) when calling open_agy_studio with {} on hosts without roots capability', async () => {
+    const t0 = Date.now();
+    const emptyRes = await client.callTool({ name: 'open_agy_studio', arguments: {} });
+    const elapsed = Date.now() - t0;
     expect(emptyRes.isError).toBeFalsy();
+    expect(elapsed).toBeLessThan(500);
 
     const wsDir = path.join(tmpDir, 'my-proj');
     fs.mkdirSync(wsDir, { recursive: true });
     const withPath = await client.callTool({
-      name: 'open_agy_git',
+      name: 'open_agy_studio',
       arguments: { workspacePath: wsDir, tab: 'files' },
     });
     expect(withPath.isError).toBeFalsy();

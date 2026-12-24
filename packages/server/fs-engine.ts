@@ -12,13 +12,13 @@ import type {
   SearchResult,
 } from '@shared/types';
 import { discoverReposInProject, pickRepoColor } from './discovery';
-import { assertWithinAllowedRoots, execGit, execSafeBinary } from './security';
+import { assertWithinAllowedRoots, execGit } from './security';
 import type { StateStore } from './state';
 
 export const MAX_EDITABLE_BYTES = 512 * 1024; // 512 KB editor guard
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB image preview guard
 
-const TREE_SKIP_DIRS = new Set([
+const HEAVY_IGNORE_DIRS = new Set([
   'node_modules',
   '.git',
   '.next',
@@ -107,6 +107,108 @@ export function detectLanguage(filePath: string): string {
   }
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildSearchRegExp(params: {
+  query: string;
+  regex?: boolean;
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+}): RegExp {
+  let source = params.regex ? params.query : escapeRegExp(params.query);
+  if (params.wholeWord) {
+    source = `\\b(?:${source})\\b`;
+  }
+  const flags = params.caseSensitive ? 'gm' : 'gim';
+  return new RegExp(source, flags);
+}
+
+function applyPreserveCase(matched: string, replacement: string): string {
+  if (!matched || !replacement) return replacement;
+  if (matched === matched.toUpperCase() && matched !== matched.toLowerCase()) {
+    return replacement.toUpperCase();
+  }
+  if (matched === matched.toLowerCase()) {
+    return replacement.toLowerCase();
+  }
+  if (
+    matched[0] === matched[0].toUpperCase() &&
+    matched.slice(1) === matched.slice(1).toLowerCase()
+  ) {
+    return replacement[0].toUpperCase() + replacement.slice(1).toLowerCase();
+  }
+  return replacement;
+}
+
+interface PathMatcher {
+  raw: string;
+  normalized: string;
+  isGlob: boolean;
+  regex?: RegExp;
+}
+
+function parseFilterList(pattern?: string): PathMatcher[] {
+  if (!pattern || !pattern.trim()) return [];
+  return pattern
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((raw) => {
+      const normalized = raw
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '')
+        .replace(/^\/+/, '')
+        .replace(/\/+$/, '');
+      const isGlob = /[*?[\]{}]/.test(normalized);
+      let regex: RegExp | undefined;
+      if (isGlob) {
+        const reSrc = normalized
+          .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+          .replace(/\\\{([^}]+)\\\}/g, (_m, inner: string) => `(?:${inner.split(',').join('|')})`)
+          .replace(/\*\*\//g, '(?:.*/)?')
+          .replace(/\*\*/g, '.*')
+          .replace(/\*/g, '[^/]*')
+          .replace(/\?/g, '[^/]');
+        const anchored = normalized.includes('/') ? `^${reSrc}(?:/.*)?$` : `(?:^|/)${reSrc}$`;
+        regex = new RegExp(anchored, 'i');
+      }
+      return { raw, normalized: normalized.toLowerCase(), isGlob, regex };
+    });
+}
+
+function matchesPathRule(
+  relFromProject: string,
+  relFromTarget: string,
+  matchers: PathMatcher[],
+): boolean {
+  const normProj = relFromProject.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  const normTarget = relFromTarget.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  const fileName = path.basename(normTarget);
+
+  for (const m of matchers) {
+    if (m.isGlob && m.regex) {
+      if (m.regex.test(normProj) || m.regex.test(normTarget) || m.regex.test(fileName)) {
+        return true;
+      }
+    } else {
+      const p = m.normalized;
+      if (
+        normProj === p ||
+        normProj.startsWith(`${p}/`) ||
+        normTarget === p ||
+        normTarget.startsWith(`${p}/`) ||
+        normProj.includes(`/${p}/`) ||
+        fileName === p
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export class FsEngine {
   constructor(private readonly state: StateStore) {}
 
@@ -115,13 +217,15 @@ export class FsEngine {
   }
 
   /**
-   * List directory entries (lazy tree loading or shallow subtree) with Git status annotations.
+   * List directory entries (lazy tree loading) with Git status annotations.
+   * Keeps dotfiles like .env / .gitignore / .github visible; skips only heavy generated dirs unless showIgnored=true.
    */
   listDirectory(
     dirPath: string,
     statusMap?: Map<string, GitFileStatusCode>,
     repoPath?: string,
     repoColor?: string,
+    showIgnored = false,
   ): FileTreeNode[] {
     const realDir = assertWithinAllowedRoots(dirPath, this.getAllowedRoots());
     const entries = fs.readdirSync(realDir, { withFileTypes: true });
@@ -129,7 +233,7 @@ export class FsEngine {
 
     for (const entry of entries) {
       if (entry.name === '.git') continue;
-      if (entry.isDirectory() && TREE_SKIP_DIRS.has(entry.name)) continue;
+      if (!showIgnored && entry.isDirectory() && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
 
       const absPath = path.join(realDir, entry.name);
       const isDir = entry.isDirectory();
@@ -140,7 +244,6 @@ export class FsEngine {
         if (!isDir) {
           gitStatus = statusMap.get(absPath);
         } else {
-          // Mark dir if any changed file lives under it
           const prefix = absPath + path.sep;
           for (const [k, v] of statusMap.entries()) {
             if (k.startsWith(prefix)) {
@@ -209,7 +312,7 @@ export class FsEngine {
       for (const entry of entries) {
         if (out.length >= limit) break;
         if (entry.isDirectory()) {
-          if (TREE_SKIP_DIRS.has(entry.name)) continue;
+          if (HEAVY_IGNORE_DIRS.has(entry.name)) continue;
           walk(baseDir, path.join(curDir, entry.name), repoPath, repoName, repoColor);
         } else {
           const absPath = path.join(curDir, entry.name);
@@ -237,7 +340,6 @@ export class FsEngine {
     const relPath = repoPath ? path.relative(repoPath, realPath).replace(/\\/g, '/') : path.basename(realPath);
     const language = detectLanguage(realPath);
 
-    // Image preview support (SVG can be edited AND previewed; raster images are preview-only)
     const imageMime = IMAGE_MIME[ext];
     if (imageMime && ext !== '.svg') {
       if (stat.size > MAX_IMAGE_BYTES) {
@@ -327,9 +429,6 @@ export class FsEngine {
     };
   }
 
-  /**
-   * Write file with optimistic concurrency protection against Antigravity Agent edits.
-   */
   writeFile(params: {
     absPath: string;
     content: string;
@@ -406,7 +505,6 @@ export class FsEngine {
 
   deleteEntry(absPath: string): { ok: boolean } {
     const realTarget = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
-    // Prevent deleting a registered project root itself
     for (const r of this.getAllowedRoots()) {
       try {
         if (fs.realpathSync(r) === realTarget) {
@@ -421,9 +519,6 @@ export class FsEngine {
     return { ok: true };
   }
 
-  /**
-   * Resolve relative & `@/` / `~/` alias path completions (Path Intellisense).
-   */
   completePaths(params: {
     currentFile: string;
     prefix: string;
@@ -437,8 +532,7 @@ export class FsEngine {
     let remainder = rawPrefix;
 
     if (rawPrefix.startsWith('@/') || rawPrefix.startsWith('~/')) {
-      const aliasBase = this.resolveAliasRoot(params.repoRoot || currentDir);
-      baseDir = aliasBase;
+      baseDir = this.resolveAliasRoot(params.repoRoot || currentDir);
       remainder = rawPrefix.slice(2);
     } else if (rawPrefix.startsWith('./') || rawPrefix.startsWith('../')) {
       baseDir = currentDir;
@@ -462,7 +556,7 @@ export class FsEngine {
 
     const items: PathCompletionItem[] = [];
     for (const entry of fs.readdirSync(searchDir, { withFileTypes: true })) {
-      if (TREE_SKIP_DIRS.has(entry.name)) continue;
+      if (HEAVY_IGNORE_DIRS.has(entry.name)) continue;
       if (filter && !entry.name.toLowerCase().includes(filter)) continue;
       const isDir = entry.isDirectory();
       const baseInsert = rawPrefix.slice(0, rawPrefix.length - filter.length);
@@ -480,7 +574,6 @@ export class FsEngine {
   }
 
   private resolveAliasRoot(startDir: string): string {
-    // Walk up looking for tsconfig.json / jsconfig.json or `src` directory
     let cur = path.resolve(startDir);
     for (let i = 0; i < 6; i++) {
       for (const cfg of ['tsconfig.json', 'jsconfig.json']) {
@@ -511,31 +604,166 @@ export class FsEngine {
   }
 
   /**
-   * Cross-repo global search with 3-tier fallback: ripgrep (`rg`) -> `git grep` -> Node streaming scan.
+   * VS Code-grade cross-repo search:
+   * - Match Case (Aa), Match Whole Word (ab), Regex (.*)
+   * - Multiline search support
+   * - Files to include (folder paths like `./qa-platform-frontend` or globs like `*.vue, *.ts`)
+   * - Files to exclude + toggleable `.gitignore` / default ignore rules
+   * - Only search in open editors
    */
   async searchInProject(params: {
     project: ProjectTabConfig;
     query: string;
     regex?: boolean;
     caseSensitive?: boolean;
-    fileGlob?: string;
+    wholeWord?: boolean;
+    includePattern?: string;
+    excludePattern?: string;
+    useIgnoreFiles?: boolean;
+    onlyOpenFiles?: boolean;
+    openFilePaths?: string[];
     maxMatches?: number;
   }): Promise<SearchResult> {
     const query = params.query;
-    const maxMatches = Math.min(params.maxMatches ?? 300, 1000);
+    const maxMatches = Math.min(params.maxMatches ?? 500, 2000);
     if (!query) return { matches: [], truncated: false, totalFiles: 0, engine: 'node' };
 
+    const re = buildSearchRegExp({
+      query,
+      regex: params.regex,
+      caseSensitive: params.caseSensitive,
+      wholeWord: params.wholeWord,
+    });
+
+    const includeMatchers = parseFilterList(params.includePattern);
+    const excludeMatchers = parseFilterList(params.excludePattern);
+    const useIgnoreFiles = params.useIgnoreFiles !== false;
+
     const { repos, nonGitRoots } = discoverReposInProject(params.project);
-    const targets: Array<{ dir: string; repoPath?: string; name: string; color: string; isGit: boolean }> = [
-      ...repos.map((r) => ({ dir: r.path, repoPath: r.path, name: r.name, color: r.color, isGit: true })),
-      ...nonGitRoots.map((d) => ({ dir: d, name: path.basename(d), color: pickRepoColor(d), isGit: false })),
+    const targets: Array<{
+      dir: string;
+      rootPath: string;
+      repoPath?: string;
+      name: string;
+      color: string;
+      isGit: boolean;
+    }> = [
+      ...repos.map((r) => ({
+        dir: r.path,
+        rootPath: r.rootPath,
+        repoPath: r.path,
+        name: r.name,
+        color: r.color,
+        isGit: true,
+      })),
+      ...nonGitRoots.map((d) => ({
+        dir: d,
+        rootPath: d,
+        name: path.basename(d),
+        color: pickRepoColor(d),
+        isGit: false,
+      })),
     ];
 
-    const hasRg = await this.checkHasRg();
     const matches: SearchMatch[] = [];
     const fileSet = new Set<string>();
     let truncated = false;
-    let engine: SearchResult['engine'] = hasRg ? 'rg' : 'node';
+    let engine: SearchResult['engine'] = 'node';
+
+    const openSet = params.onlyOpenFiles && params.openFilePaths
+      ? new Set(
+          params.openFilePaths.map((p) => {
+            try {
+              return fs.realpathSync(p);
+            } catch {
+              return path.resolve(p);
+            }
+          }),
+        )
+      : null;
+
+    const scanFile = (
+      absPath: string,
+      relFromTarget: string,
+      relFromProject: string,
+      repoPath: string | undefined,
+      repoName: string,
+      repoColor: string,
+    ) => {
+      if (matches.length >= maxMatches) {
+        truncated = true;
+        return;
+      }
+      if (openSet && !openSet.has(absPath)) return;
+      if (includeMatchers.length > 0 && !matchesPathRule(relFromProject, relFromTarget, includeMatchers)) {
+        return;
+      }
+      if (excludeMatchers.length > 0 && matchesPathRule(relFromProject, relFromTarget, excludeMatchers)) {
+        return;
+      }
+
+      try {
+        const st = fs.statSync(absPath);
+        if (!st.isFile() || st.size > MAX_EDITABLE_BYTES) return;
+        const buf = fs.readFileSync(absPath);
+        if (isBinaryBuffer(buf)) return;
+        const content = buf.toString('utf8');
+
+        // Build line start index array for fast offset -> (line, col) conversion (supports multiline matches!)
+        const lineStarts: number[] = [0];
+        for (let i = 0; i < content.length; i++) {
+          if (content.charCodeAt(i) === 10) lineStarts.push(i + 1);
+        }
+
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        let perFileCount = 0;
+        while ((m = re.exec(content)) !== null) {
+          if (m[0].length === 0) {
+            re.lastIndex++;
+            continue;
+          }
+          const offset = m.index;
+          // Binary search line number
+          let lo = 0;
+          let hi = lineStarts.length - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (lineStarts[mid] <= offset) lo = mid + 1;
+            else hi = mid - 1;
+          }
+          const lineIdx = Math.max(0, hi);
+          const lineStart = lineStarts[lineIdx];
+          const lineEnd = lineIdx + 1 < lineStarts.length ? lineStarts[lineIdx + 1] - 1 : content.length;
+          const lineText = content.slice(lineStart, lineEnd).replace(/\r$/, '');
+          const column = offset - lineStart + 1;
+          const firstLineMatchLen = m[0].includes('\n') ? m[0].split('\n')[0].length : m[0].length;
+
+          fileSet.add(absPath);
+          matches.push({
+            absPath,
+            relPath: relFromTarget,
+            repoPath,
+            repoName,
+            repoColor,
+            line: lineIdx + 1,
+            column,
+            matchLength: firstLineMatchLen,
+            lineText: lineText.slice(0, 320),
+            matchText: m[0],
+          });
+
+          perFileCount++;
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            break;
+          }
+          if (perFileCount >= 100) break;
+        }
+      } catch {
+        // ignore unreadable file
+      }
+    };
 
     for (const target of targets) {
       if (matches.length >= maxMatches) {
@@ -543,169 +771,84 @@ export class FsEngine {
         break;
       }
 
-      if (hasRg) {
-        const rgArgs = ['--vimgrep', '--no-heading', '--max-filesize', '512K', '--max-count', '50'];
-        if (!params.regex) rgArgs.push('--fixed-strings');
-        if (!params.caseSensitive) rgArgs.push('--ignore-case');
-        if (params.fileGlob?.trim()) {
-          for (const g of params.fileGlob.split(',').map((s) => s.trim()).filter(Boolean)) {
-            rgArgs.push('--glob', g);
-          }
+      if (openSet) {
+        for (const fp of openSet) {
+          if (!fp.startsWith(target.dir + path.sep) && fp !== target.dir) continue;
+          const relFromTarget = path.relative(target.dir, fp).replace(/\\/g, '/');
+          const relFromProject =
+            target.rootPath !== target.dir
+              ? path.relative(target.rootPath, fp).replace(/\\/g, '/')
+              : `${target.name}/${relFromTarget}`;
+          scanFile(fp, relFromTarget, relFromProject, target.repoPath, target.name, target.color);
         }
-        rgArgs.push('--', query, '.');
-
-        const res = await execSafeBinary('rg', rgArgs, target.dir, 15000);
-        if (res.stdout) {
-          for (const line of res.stdout.split('\n')) {
-            if (!line) continue;
-            const m = line.match(/^(.+?):(\d+):(\d+):(.*)$/);
-            if (!m) continue;
-            const relPath = m[1].replace(/^\.\//, '');
-            const absPath = path.join(target.dir, relPath);
-            fileSet.add(absPath);
-            matches.push({
-              absPath,
-              relPath,
-              repoPath: target.repoPath,
-              repoName: target.name,
-              repoColor: target.color,
-              line: Number(m[2]),
-              column: Number(m[3]),
-              lineText: m[4].slice(0, 300),
-              matchText: query,
-            });
-            if (matches.length >= maxMatches) {
-              truncated = true;
-              break;
-            }
-          }
-        }
-      } else if (target.isGit) {
-        engine = 'git-grep';
-        const args = ['grep', '-n', '--column', '-I'];
-        if (!params.regex) args.push('-F');
-        else args.push('-E');
-        if (!params.caseSensitive) args.push('-i');
-        args.push('-e', query);
-        if (params.fileGlob?.trim()) {
-          args.push('--', ...params.fileGlob.split(',').map((s) => s.trim()).filter(Boolean));
-        }
-
-        const res = await execGit({ cwd: target.dir, args, timeoutMs: 15000 });
-        if (res.stdout) {
-          for (const line of res.stdout.split('\n')) {
-            if (!line) continue;
-            const m = line.match(/^(.+?):(\d+):(\d+):(.*)$/);
-            if (!m) continue;
-            const relPath = m[1];
-            const absPath = path.join(target.dir, relPath);
-            fileSet.add(absPath);
-            matches.push({
-              absPath,
-              relPath,
-              repoPath: target.repoPath,
-              repoName: target.name,
-              repoColor: target.color,
-              line: Number(m[2]),
-              column: Number(m[3]),
-              lineText: m[4].slice(0, 300),
-              matchText: query,
-            });
-            if (matches.length >= maxMatches) {
-              truncated = true;
-              break;
-            }
-          }
-        }
-      } else {
-        this.searchDirInNode(target, query, params, matches, fileSet, maxMatches);
-        if (matches.length >= maxMatches) truncated = true;
+        continue;
       }
+
+      if (target.isGit && useIgnoreFiles) {
+        engine = 'git-grep';
+        const ls = await execGit({
+          cwd: target.dir,
+          args: ['ls-files', '-co', '--exclude-standard', '-z'],
+        });
+        if (ls.code === 0 && ls.stdout) {
+          const files = ls.stdout.split('\0').filter(Boolean);
+          for (const rel of files) {
+            if (matches.length >= maxMatches) {
+              truncated = true;
+              break;
+            }
+            const absPath = path.join(target.dir, rel);
+            const relFromProject =
+              target.rootPath !== target.dir
+                ? path.relative(target.rootPath, absPath).replace(/\\/g, '/')
+                : `${target.name}/${rel}`;
+            scanFile(absPath, rel, relFromProject, target.repoPath, target.name, target.color);
+          }
+          continue;
+        }
+      }
+
+      // Fallback recursive walk (also used when useIgnoreFiles === false)
+      const walk = (curDir: string) => {
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          return;
+        }
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(curDir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            break;
+          }
+          if (entry.name === '.git') continue;
+          const full = path.join(curDir, entry.name);
+          if (entry.isDirectory()) {
+            if (useIgnoreFiles && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
+            walk(full);
+          } else {
+            const relFromTarget = path.relative(target.dir, full).replace(/\\/g, '/');
+            const relFromProject =
+              target.rootPath !== target.dir
+                ? path.relative(target.rootPath, full).replace(/\\/g, '/')
+                : `${target.name}/${relFromTarget}`;
+            scanFile(full, relFromTarget, relFromProject, target.repoPath, target.name, target.color);
+          }
+        }
+      };
+      walk(target.dir);
     }
 
     return { matches, truncated, totalFiles: fileSet.size, engine };
   }
 
-  private rgChecked: boolean | null = null;
-  private async checkHasRg(): Promise<boolean> {
-    if (this.rgChecked !== null) return this.rgChecked;
-    const res = await execSafeBinary('rg', ['--version'], process.cwd(), 3000);
-    this.rgChecked = res.code === 0;
-    return this.rgChecked;
-  }
-
-  private searchDirInNode(
-    target: { dir: string; repoPath?: string; name: string; color: string },
-    query: string,
-    params: { regex?: boolean; caseSensitive?: boolean; fileGlob?: string },
-    out: SearchMatch[],
-    fileSet: Set<string>,
-    maxMatches: number,
-  ): void {
-    const flags = params.caseSensitive ? 'g' : 'gi';
-    const re = params.regex
-      ? new RegExp(query, flags)
-      : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
-
-    const globExts = params.fileGlob
-      ? params.fileGlob
-          .split(',')
-          .map((s) => s.trim().replace(/^\*/, ''))
-          .filter(Boolean)
-      : [];
-
-    const walk = (dir: string) => {
-      if (out.length >= maxMatches) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (out.length >= maxMatches) break;
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (TREE_SKIP_DIRS.has(entry.name)) continue;
-          walk(full);
-        } else {
-          if (globExts.length > 0 && !globExts.some((ext) => entry.name.endsWith(ext))) continue;
-          try {
-            const st = fs.statSync(full);
-            if (st.size > MAX_EDITABLE_BYTES) continue;
-            const buf = fs.readFileSync(full);
-            if (isBinaryBuffer(buf)) continue;
-            const lines = buf.toString('utf8').split('\n');
-            for (let i = 0; i < lines.length; i++) {
-              re.lastIndex = 0;
-              const m = re.exec(lines[i]);
-              if (m) {
-                fileSet.add(full);
-                out.push({
-                  absPath: full,
-                  relPath: path.relative(target.dir, full).replace(/\\/g, '/'),
-                  repoPath: target.repoPath,
-                  repoName: target.name,
-                  repoColor: target.color,
-                  line: i + 1,
-                  column: m.index + 1,
-                  lineText: lines[i].slice(0, 300),
-                  matchText: m[0],
-                });
-                if (out.length >= maxMatches) break;
-              }
-            }
-          } catch {
-            // ignore unreadable file
-          }
-        }
-      }
-    };
-    walk(target.dir);
-  }
-
   /**
    * Safe batch search-and-replace across specified files within allowed project roots.
+   * Supports wholeWord & preserveCase (AB).
    */
   replaceInFiles(params: {
     filePaths: string[];
@@ -713,12 +856,16 @@ export class FsEngine {
     replacement: string;
     regex?: boolean;
     caseSensitive?: boolean;
+    wholeWord?: boolean;
+    preserveCase?: boolean;
   }): { updatedFiles: number; totalReplacements: number } {
     if (!params.query) return { updatedFiles: 0, totalReplacements: 0 };
-    const flags = params.caseSensitive ? 'g' : 'gi';
-    const re = params.regex
-      ? new RegExp(params.query, flags)
-      : new RegExp(params.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags);
+    const re = buildSearchRegExp({
+      query: params.query,
+      regex: params.regex,
+      caseSensitive: params.caseSensitive,
+      wholeWord: params.wholeWord,
+    });
 
     let updatedFiles = 0;
     let totalReplacements = 0;
@@ -729,9 +876,9 @@ export class FsEngine {
       if (isBinaryBuffer(buf) || buf.length > MAX_EDITABLE_BYTES) continue;
       const src = buf.toString('utf8');
       let count = 0;
-      const next = src.replace(re, () => {
+      const next = src.replace(re, (matched) => {
         count++;
-        return params.replacement;
+        return params.preserveCase ? applyPreserveCase(matched, params.replacement) : params.replacement;
       });
       if (count > 0 && next !== src) {
         fs.writeFileSync(real, next, 'utf8');
