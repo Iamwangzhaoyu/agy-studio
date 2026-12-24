@@ -7,11 +7,17 @@ function escapeHtml(raw: string): string {
 }
 
 function renderInline(line: string): string {
+  const codeSlots: string[] = [];
   let out = escapeHtml(line);
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/`([^`]+)`/g, (_, code: string) => {
+    const idx = codeSlots.length;
+    codeSlots.push(`<code>${code}</code>`);
+    return `\x00AGYCODE${idx}\x00`;
+  });
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  out = out.replace(/\x00AGYCODE(\d+)\x00/g, (_, idx: string) => codeSlots[Number(idx)] ?? '');
   return out;
 }
 

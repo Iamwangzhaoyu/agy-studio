@@ -204,4 +204,51 @@ describe('FsEngine, shadow drafts & VS Code-grade search', () => {
     expect(minHit).toBeTruthy();
     expect(minHit!.lineText).toContain('企业微信配置');
   });
+
+  it('refuses to delete an allowed project root directory (#1)', () => {
+    expect(() => fsEngine.deleteEntry(projectDir)).toThrow(/root|根目录/i);
+    expect(fs.existsSync(projectDir)).toBe(true);
+  });
+
+  it('supports regex capture groups ($1, $2) in replaceInFiles (#11)', () => {
+    const filePath = path.join(projectDir, 'src', 'capture.ts');
+    fs.writeFileSync(filePath, 'const fn1 = foo(alpha, beta);\nconst fn2 = foo(one, two);\n');
+    const res = fsEngine.replaceInFiles({
+      filePaths: [filePath],
+      query: 'foo\\((\\w+),\\s*(\\w+)\\)',
+      replacement: 'bar($2, $1)',
+      regex: true,
+    });
+    expect(res.totalReplacements).toBe(2);
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(
+      'const fn1 = bar(beta, alpha);\nconst fn2 = bar(two, one);\n',
+    );
+  });
+
+  it('supports wholeWord matching for Chinese text and traverses symlinked directories (#12)', async () => {
+    const externalDir = path.join(tmpDir, 'linked-lib');
+    fs.mkdirSync(externalDir, { recursive: true });
+    fs.writeFileSync(path.join(externalDir, 'helper.ts'), 'export const note = "测试关键字";\n');
+    const linkPath = path.join(projectDir, 'src', 'linked');
+    fs.symlinkSync(externalDir, linkPath, 'dir');
+
+    const proj = state.getState().projects[0];
+    const zhRes = await fsEngine.searchInProject({
+      project: proj,
+      query: '清楚你想找什么样的伙伴',
+      wholeWord: true,
+    });
+    expect(zhRes.matches.some((m) => m.relPath.endsWith('Button.vue'))).toBe(true);
+
+    // Also verify listDirectory recognizes symlinked directory as isDir=true
+    const srcNodes = fsEngine.listDirectory(path.join(projectDir, 'src'));
+    expect(srcNodes.some((n) => n.name === 'linked' && n.isDir)).toBe(true);
+
+    const linkRes = await fsEngine.searchInProject({
+      project: proj,
+      query: '测试关键字',
+      wholeWord: true,
+    });
+    expect(linkRes.matches.some((m) => m.relPath.includes('helper.ts'))).toBe(true);
+  });
 });

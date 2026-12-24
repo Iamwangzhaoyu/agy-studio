@@ -60,6 +60,16 @@ function emptyRuntime(): ProjectRuntimeCache {
   };
 }
 
+function isPathInside(childPath: string, parentPath: string): boolean {
+  const normParent = parentPath.replace(/[\\/]+$/, '');
+  if (!normParent) return false;
+  return (
+    childPath === normParent ||
+    childPath.startsWith(`${normParent}/`) ||
+    childPath.startsWith(`${normParent}\\`)
+  );
+}
+
 export function App(): JSX.Element {
   const [persisted, setPersisted] = useState<PersistedState>({
     version: 1,
@@ -85,6 +95,7 @@ export function App(): JSX.Element {
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [dropZone, setDropZone] = useState<DropZone>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [revealSignal, setRevealSignal] = useState(0);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
 
   // Bottom Integrated Multi-Terminal Dock (supports create / split / close / resize)
@@ -96,6 +107,14 @@ export function App(): JSX.Element {
   const terminalGroupsRef = useRef<TerminalGroup[]>([]);
   terminalGroupsRef.current = terminalGroups;
   const settingsSeqRef = useRef(0);
+  const cleanupResizeRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupResizeRef.current?.();
+      cleanupResizeRef.current = null;
+    };
+  }, []);
 
   // Modals, confirm dialog & drawers
   const [confirmRequest, setConfirmRequest] = useState<ConfirmDialogRequest | null>(null);
@@ -106,6 +125,15 @@ export function App(): JSX.Element {
   const [quickOpenVisible, setQuickOpenVisible] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'info' | 'success' | 'error' } | null>(null);
+
+  useEffect(() => {
+    if (!addModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAddModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [addModalOpen]);
 
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const toastTimer = useRef<number | null>(null);
@@ -397,9 +425,8 @@ export function App(): JSX.Element {
     };
 
     const onPanelInteraction = () => {
-      // In embedded WebView/iframe panels, clicking back from another terminal or host chat may fire
-      // pointerdown/focusin even when window.focus is suppressed. Always re-check after blur or >= 2s idle.
-      if (wasBlurred || Date.now() - lastFocusCheckRef.current >= 2000) {
+      // Only re-check once when returning after an actual blur (#23: avoid firing full snapshot every 2s during normal editing)
+      if (wasBlurred) {
         triggerFocusBranchCheck();
       }
     };
@@ -410,7 +437,6 @@ export function App(): JSX.Element {
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pointerdown', onPanelInteraction, true);
-    document.addEventListener('focusin', onPanelInteraction, true);
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
@@ -419,7 +445,6 @@ export function App(): JSX.Element {
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pointerdown', onPanelInteraction, true);
-      document.removeEventListener('focusin', onPanelInteraction, true);
     };
   }, [activeProject?.id, connected]);
 
@@ -429,15 +454,20 @@ export function App(): JSX.Element {
       const mod = e.metaKey || e.ctrlKey;
       const keyLower = e.key.toLowerCase();
       const isW = keyLower === 'w' || e.code === 'KeyW';
+      const isModW = mod && !e.shiftKey && !e.altKey && isW;
+      const isAltW = e.altKey && !mod && isW;
 
-      if ((mod && !e.shiftKey && !e.altKey && isW) || (e.altKey && !mod && isW)) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        if (!activeProject) return;
+      if (isModW || isAltW) {
         const pane = currentRuntime.focusedPane;
-        const key = pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey;
-        if (key) {
+        const key = activeProject
+          ? (pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey)
+          : null;
+        if (isModW || key) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+        }
+        if (activeProject && key) {
           closeEditorTab(activeProject.id, pane, key);
         }
         return;
@@ -470,6 +500,7 @@ export function App(): JSX.Element {
     targetPane?: PaneId,
     direction?: SplitDirection,
   ) => {
+    setRevealSignal((n) => n + 1);
     updateProjectRuntime(projectId, (cur) => {
       const pane: PaneId =
         targetPane ?? (cur.splitTabs.length > 0 ? cur.focusedPane : 'primary');
@@ -588,10 +619,11 @@ export function App(): JSX.Element {
   // Safe macOS-style Circular Reveal Theme Switch (synchronous DOM theme sync + try/catch guard)
   const handleToggleThemeReveal = (e: MouseEvent) => {
     const nextTheme: 'dark' | 'light' = isDark ? 'light' : 'dark';
+    const isLightSyntax = settings.syntaxTheme.toLowerCase().includes('light');
     const nextSyntax =
-      nextTheme === 'light' && settings.syntaxTheme.includes('dark')
+      nextTheme === 'light' && !isLightSyntax
         ? 'github-light-default'
-        : nextTheme === 'dark' && settings.syntaxTheme.includes('light')
+        : nextTheme === 'dark' && isLightSyntax
           ? 'github-dark-default'
           : settings.syntaxTheme;
 
@@ -754,7 +786,7 @@ export function App(): JSX.Element {
   const makeFileTab = (absPath: string, repoPath?: string, repoColor?: string, jumpLine?: number): OpenEditorTab => {
     const repo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo;
     const relPath =
-      repoPath && absPath.startsWith(repoPath)
+      repoPath && isPathInside(absPath, repoPath)
         ? absPath.slice(repoPath.length).replace(/^[\\/]/, '')
         : absPath.split(/[\\/]/).slice(-2).join('/');
     const fileName = absPath.split(/[\\/]/).pop() || absPath;
@@ -885,28 +917,34 @@ export function App(): JSX.Element {
 
   const handleCloseTerminalPane = (groupId: string, sessionId: string) => {
     void bridge.callTool('agy_term_close', { sessionId }).catch(() => {});
-    const next: TerminalGroup[] = [];
-    for (const g of terminalGroupsRef.current) {
-      if (g.id !== groupId) {
-        next.push(g);
-        continue;
+    // Compute from functional state & update ref synchronously so multi-pane close loops never drop deletions (#6)
+    let nextGroups: TerminalGroup[] = [];
+    setTerminalGroups((prev) => {
+      const next: TerminalGroup[] = [];
+      for (const g of prev) {
+        if (g.id !== groupId) {
+          next.push(g);
+          continue;
+        }
+        const rem = g.panes.filter((p) => p.sessionId !== sessionId);
+        if (rem.length > 0) {
+          next.push({
+            ...g,
+            panes: rem,
+            focusedSessionId:
+              g.focusedSessionId === sessionId ? rem[rem.length - 1].sessionId : g.focusedSessionId,
+          });
+        }
       }
-      const rem = g.panes.filter((p) => p.sessionId !== sessionId);
-      if (rem.length > 0) {
-        next.push({
-          ...g,
-          panes: rem,
-          focusedSessionId:
-            g.focusedSessionId === sessionId ? rem[rem.length - 1].sessionId : g.focusedSessionId,
-        });
-      }
-    }
-    setTerminalGroups(next);
-    if (next.length === 0) {
+      terminalGroupsRef.current = next;
+      nextGroups = next;
+      return next;
+    });
+    if (nextGroups.length === 0) {
       setTerminalOpen(false);
       setActiveTermGroupId(null);
-    } else if (!next.some((g) => g.id === activeTermGroupId)) {
-      setActiveTermGroupId(next[next.length - 1].id);
+    } else if (!nextGroups.some((g) => g.id === activeTermGroupId)) {
+      setActiveTermGroupId(nextGroups[nextGroups.length - 1].id);
     }
   };
 
@@ -950,18 +988,21 @@ export function App(): JSX.Element {
 
   const startTerminalResize = (e: MouseEvent) => {
     e.preventDefault();
+    cleanupResizeRef.current?.();
     const startY = e.clientY;
     const startH = terminalHeight;
     const onMove = (ev: MouseEvent) => {
       const maxH = Math.max(220, Math.floor(window.innerHeight * 0.65));
       setTerminalHeight(Math.max(120, Math.min(maxH, startH - (ev.clientY - startY))));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (cleanupResizeRef.current === cleanup) cleanupResizeRef.current = null;
     };
+    cleanupResizeRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   const handleEntryDeleted = (deletedPath: string, isDir: boolean) => {
@@ -1005,17 +1046,21 @@ export function App(): JSX.Element {
 
   const handleEntryRenamed = (oldPath: string, newPath: string, isDir: boolean) => {
     if (!activeProject) return;
+    if (!isDir) {
+      void bridge.callTool('agy_draft_clear', { absPath: oldPath }).catch(() => {});
+    }
     const rewriteTab = (tab: OpenEditorTab): OpenEditorTab => {
       let nextAbs: string | null = null;
       if (tab.absPath === oldPath) {
         nextAbs = newPath;
       } else if (isDir && (tab.absPath.startsWith(`${oldPath}/`) || tab.absPath.startsWith(`${oldPath}\\`))) {
         nextAbs = newPath + tab.absPath.slice(oldPath.length);
+        void bridge.callTool('agy_draft_clear', { absPath: tab.absPath }).catch(() => {});
       }
       if (!nextAbs) return tab;
       const nextFileName = nextAbs.split(/[\\/]/).pop() || nextAbs;
       const nextRelPath =
-        tab.repoPath && nextAbs.startsWith(tab.repoPath)
+        tab.repoPath && isPathInside(nextAbs, tab.repoPath)
           ? nextAbs.slice(tab.repoPath.length).replace(/^[\\/]/, '')
           : nextAbs.split(/[\\/]/).slice(-2).join('/');
       const nextKey =
@@ -1107,22 +1152,29 @@ export function App(): JSX.Element {
         openEditorTab(activeProject.id, tab, 'secondary', 'vertical');
       } else if (zone === 'left' || zone === 'top') {
         const nextDir: SplitDirection = zone === 'left' ? 'horizontal' : 'vertical';
+        setRevealSignal((n) => n + 1);
         updateProjectRuntime(activeProject.id, (cur) => {
-          const existingPrimary = cur.tabs;
-          const rawSecondary = cur.splitTabs.length > 0 ? cur.splitTabs : existingPrimary;
-          const filteredSecondary = rawSecondary.filter((x) => x.key !== tab.key);
+          // Preserve all existing primary & secondary tabs without dropping any (#5)
+          const mergedSecondary: OpenEditorTab[] = [];
+          const seen = new Set<string>([tab.key]);
+          for (const item of [...cur.splitTabs, ...cur.tabs]) {
+            if (!seen.has(item.key)) {
+              seen.add(item.key);
+              mergedSecondary.push(item);
+            }
+          }
           const candidateSecActive =
             cur.splitTabs.length > 0 ? cur.splitActiveTabKey : cur.activeTabKey;
           const nextSecActive =
-            candidateSecActive && filteredSecondary.some((x) => x.key === candidateSecActive)
+            candidateSecActive && mergedSecondary.some((x) => x.key === candidateSecActive)
               ? candidateSecActive
-              : (filteredSecondary[0]?.key ?? null);
+              : (mergedSecondary[0]?.key ?? null);
           return {
             ...cur,
             splitDirection: nextDir,
             tabs: [tab],
             activeTabKey: tab.key,
-            splitTabs: filteredSecondary,
+            splitTabs: mergedSecondary,
             splitActiveTabKey: nextSecActive,
             focusedPane: 'primary',
           };
@@ -1138,6 +1190,7 @@ export function App(): JSX.Element {
   // Drag sidebar right border
   const startSidebarResize = (e: MouseEvent) => {
     e.preventDefault();
+    cleanupResizeRef.current?.();
     setDraggingSidebar(true);
     const startX = e.clientX;
     const startW = sidebarWidth;
@@ -1145,13 +1198,15 @@ export function App(): JSX.Element {
       const maxW = Math.max(260, Math.floor(window.innerWidth * 0.65));
       setSidebarWidth(Math.max(170, Math.min(maxW, startW + (ev.clientX - startX))));
     };
-    const onUp = () => {
+    const cleanup = () => {
       setDraggingSidebar(false);
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (cleanupResizeRef.current === cleanup) cleanupResizeRef.current = null;
     };
+    cleanupResizeRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   // Drag split-editor pane divider (supports both horizontal & vertical!)
@@ -1159,6 +1214,7 @@ export function App(): JSX.Element {
     e.preventDefault();
     const container = splitContainerRef.current;
     if (!container) return;
+    cleanupResizeRef.current?.();
     setDraggingSplit(true);
     const rect = container.getBoundingClientRect();
     const isVertical = currentRuntime.splitDirection === 'vertical';
@@ -1168,13 +1224,15 @@ export function App(): JSX.Element {
         : (ev.clientX - rect.left) / Math.max(1, rect.width);
       setSplitRatio(Math.max(0.2, Math.min(0.8, ratio)));
     };
-    const onUp = () => {
+    const cleanup = () => {
       setDraggingSplit(false);
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      if (cleanupResizeRef.current === cleanup) cleanupResizeRef.current = null;
     };
+    cleanupResizeRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   const openFilePaths = [
@@ -1216,6 +1274,7 @@ export function App(): JSX.Element {
         style={flexStyle}
         onMouseDown={() => {
           if (currentRuntime.focusedPane !== pane) {
+            setRevealSignal((n) => n + 1);
             updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, focusedPane: pane }));
           }
         }}
@@ -1226,13 +1285,14 @@ export function App(): JSX.Element {
             pane={pane}
             tabs={tabs}
             activeKey={activeTab?.key ?? null}
-            onSelect={(key) =>
+            onSelect={(key) => {
+              setRevealSignal((n) => n + 1);
               updateProjectRuntime(activeProject.id, (cur) =>
                 pane === 'secondary'
                   ? { ...cur, splitActiveTabKey: key, focusedPane: 'secondary' }
                   : { ...cur, activeTabKey: key, focusedPane: 'primary' },
-              )
-            }
+              );
+            }}
             onClose={(key) => closeEditorTab(activeProject.id, pane, key)}
             onSplitActive={(dir) => splitActiveTab(activeProject.id, pane, dir)}
             onClosePane={
@@ -1336,6 +1396,25 @@ export function App(): JSX.Element {
     );
   };
 
+  const performCloseProject = async (id: string) => {
+    try {
+      const res = await bridge.callTool<{ state: PersistedState }>('agy_remove_project', {
+        projectId: id,
+      });
+      if (res.state) setPersisted(res.state);
+      delete revByProjectRef.current[id];
+      delete repoBranchesByProjectRef.current[id];
+      setRuntimeByProject((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
   return (
     <div class="agy-shell">
       <ProjectTabs
@@ -1360,15 +1439,19 @@ export function App(): JSX.Element {
             // ignore
           }
         }}
-        onCloseProject={async (id) => {
-          try {
-            const res = await bridge.callTool<{ state: PersistedState }>('agy_remove_project', {
-              projectId: id,
+        onCloseProject={(id) => {
+          if (projectBadges[id]?.unsaved) {
+            const proj = persisted.projects.find((p) => p.id === id);
+            setConfirmRequest({
+              title: '存在未保存的编辑',
+              message: `项目 "${proj?.name || id}" 中有未保存的文件标签，确定关闭该项目吗？（草稿已自动暂存）`,
+              confirmLabel: '确认关闭',
+              danger: true,
+              onConfirm: () => performCloseProject(id),
             });
-            if (res.state) setPersisted(res.state);
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : String(err), 'error');
+            return;
           }
+          void performCloseProject(id);
         }}
         onAttachProject={(p) => void handleAttachProjectContext(p)}
         onOpenAddModal={() => {
@@ -1444,9 +1527,10 @@ export function App(): JSX.Element {
                   <button
                     class={`sidebar-tab-btn ${currentRuntime.activity === 'files' ? 'active' : ''}`}
                     data-tip="文件资源管理器（浏览多仓文件树、新建与编辑）"
-                    onClick={() =>
-                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }))
-                    }
+                    onClick={() => {
+                      setRevealSignal((n) => n + 1);
+                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }));
+                    }}
                   >
                     <FilesNavIcon size={13} />
                     <span>{t(locale, 'files')}</span>
@@ -1491,6 +1575,7 @@ export function App(): JSX.Element {
                     initialRootDirs={currentRuntime.initialRootDirs}
                     activeFilePath={focusedTab?.absPath ?? null}
                     autoReveal={settings.autoRevealFile}
+                    revealSignal={revealSignal}
                     onOpenFile={(abs, rp, color) => handleOpenFile(abs, rp, color)}
                     onOpenFileSplit={(abs, dir, rp, color) =>
                       handleOpenFile(abs, rp, color, undefined, 'secondary', dir)

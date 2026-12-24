@@ -242,10 +242,10 @@ interface TagToken {
 }
 
 function findTagAround(text: string, pos: number): TagToken | null {
-  const windowStart = Math.max(0, pos - 200);
-  const windowEnd = Math.min(text.length, pos + 200);
+  const windowStart = Math.max(0, pos - 240);
+  const windowEnd = Math.min(text.length, pos + 240);
   const slice = text.slice(windowStart, windowEnd);
-  const re = /<(\/?)([A-Za-z][A-Za-z0-9._:-]*)([^<>]*?)(\/?)>/g;
+  const re = /<(\/?)([A-Za-z][A-Za-z0-9._:-]*)((?:[^<>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(slice))) {
     const start = windowStart + m.index;
@@ -264,7 +264,7 @@ function findTagAround(text: string, pos: number): TagToken | null {
 
 function findMatchingTagPair(text: string, token: TagToken): TagToken | null {
   const escaped = token.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`<(\\/?)(${escaped})(?=[\\s/>])([^<>]*?)(\\/?)>`, 'g');
+  const re = new RegExp(`<(\\/?)(${escaped})(?=[\\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*?)(\\/?)>`, 'g');
   const all: TagToken[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
@@ -415,7 +415,7 @@ function buildAutoRenameTag(): Extension {
 
     const oldDoc = update.startState.doc.toString();
     const oldToken = findTagAround(oldDoc, editedPos);
-    if (!oldToken || oldToken.isClosing) return;
+    if (!oldToken) return;
     if (editedPos < oldToken.nameFrom || editedPos > oldToken.nameTo) return;
 
     const oldPair = findMatchingTagPair(oldDoc, oldToken);
@@ -424,7 +424,7 @@ function buildAutoRenameTag(): Extension {
     const newPos = update.changes.mapPos(editedPos);
     const newDoc = update.state.doc.toString();
     const newToken = findTagAround(newDoc, newPos);
-    if (!newToken || newToken.isClosing || newToken.name === oldToken.name) return;
+    if (!newToken || newToken.isClosing !== oldToken.isClosing || newToken.name === oldToken.name) return;
 
     const mappedFrom = update.changes.mapPos(oldPair.nameFrom);
     const mappedTo = update.changes.mapPos(oldPair.nameTo);
@@ -493,13 +493,27 @@ function buildTemplateStringConverter(): Extension {
 // 6. Turbo Console Log (chakrounanas.turbo-console-log) — Insert & Clean All
 // =========================================================================
 
+const TURBO_LOG_RESERVED_KEYWORDS = new Set([
+  'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue',
+  'const', 'let', 'var', 'function', 'class', 'import', 'export', 'default', 'from', 'as',
+  'new', 'try', 'catch', 'finally', 'throw', 'typeof', 'instanceof', 'void', 'delete',
+  'in', 'of', 'await', 'async', 'yield', 'this', 'super', 'null', 'undefined', 'true', 'false',
+  'interface', 'type', 'enum', 'extends', 'implements', 'public', 'private', 'protected', 'readonly', 'static', 'abstract',
+  'def', 'lambda', 'pass', 'raise', 'with', 'elif', 'None', 'True', 'False', 'and', 'or', 'not', 'is', 'global', 'nonlocal', 'assert', 'del', 'print',
+]);
+
 export function insertTurboConsoleLog(view: EditorView, language: string, fileName: string): void {
   const sel = view.state.selection.main;
   const line = view.state.doc.lineAt(sel.head);
   let varName = view.state.sliceDoc(sel.from, sel.to).trim();
   if (!varName) {
     const word = view.state.wordAt(sel.head);
-    varName = word ? view.state.sliceDoc(word.from, word.to) : 'value';
+    const candidate = word ? view.state.sliceDoc(word.from, word.to).trim() : '';
+    varName = candidate && !TURBO_LOG_RESERVED_KEYWORDS.has(candidate) && /^[A-Za-z_$][\w$]*$/.test(candidate)
+      ? candidate
+      : 'value';
+  } else if (TURBO_LOG_RESERVED_KEYWORDS.has(varName)) {
+    varName = 'value';
   }
   const indent = (line.text.match(/^[ \t]*/) || [''])[0];
   const stmt =
@@ -569,6 +583,23 @@ export function buildGitBlameExtension(): Extension {
     update(value, tr) {
       for (const e of tr.effects) {
         if (e.is(setBlameMapEffect)) return e.value;
+      }
+      if (tr.docChanged && value.size > 0) {
+        const remapped = new Map<number, GitBlameLineInfo>();
+        const oldDoc = tr.startState.doc;
+        const newDoc = tr.state.doc;
+        for (const [oldLineNum, info] of value.entries()) {
+          if (oldLineNum < 1 || oldLineNum > oldDoc.lines) continue;
+          const oldFrom = oldDoc.line(oldLineNum).from;
+          const mappedPos = tr.changes.mapPos(oldFrom, 1);
+          if (mappedPos >= 0 && mappedPos <= newDoc.length) {
+            const newLineNum = newDoc.lineAt(mappedPos).number;
+            if (!remapped.has(newLineNum)) {
+              remapped.set(newLineNum, { ...info, line: newLineNum });
+            }
+          }
+        }
+        return remapped;
       }
       return value;
     },
@@ -866,7 +897,12 @@ const PYTHON_SNIPPETS: Completion[] = [
 // 10. Path Intellisense + npm Intellisense + Snippets Autocompletion
 // =========================================================================
 
-const npmCacheByRoot = new Map<string, NpmDepItem[]>();
+const NPM_CACHE_TTL_MS = 30_000;
+const npmCacheByRoot = new Map<string, { items: NpmDepItem[]; fetchedAt: number }>();
+
+export function clearNpmDepCache(): void {
+  npmCacheByRoot.clear();
+}
 
 function buildCompletions(
   settings: EditorFeatureSettings,
@@ -913,7 +949,8 @@ function buildCompletions(
       if (typed.startsWith('.') || typed.startsWith('@/') || typed.startsWith('~/')) return null;
 
       const cacheKey = repoRoot || absPath.slice(0, absPath.lastIndexOf('/'));
-      let deps = npmCacheByRoot.get(cacheKey);
+      const cached = npmCacheByRoot.get(cacheKey);
+      let deps = cached && Date.now() - cached.fetchedAt < NPM_CACHE_TTL_MS ? cached.items : undefined;
       if (!deps) {
         try {
           const res = await bridge.callTool<{ items: NpmDepItem[] }>('agy_fs_npm_deps', {
@@ -921,7 +958,7 @@ function buildCompletions(
             repoRoot,
           });
           deps = res.items || [];
-          npmCacheByRoot.set(cacheKey, deps);
+          npmCacheByRoot.set(cacheKey, { items: deps, fetchedAt: Date.now() });
         } catch {
           return null;
         }

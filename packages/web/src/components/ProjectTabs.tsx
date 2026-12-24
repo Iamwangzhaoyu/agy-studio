@@ -139,14 +139,6 @@ export function ProjectTabs({
         >
           {isDark ? <SunIcon size={14} /> : <MoonIcon size={14} />}
         </button>
-        <button
-          class="icon-btn"
-          onClick={onToggleLocale}
-          data-tip={t(locale, 'switchLocaleTip')}
-          style={{ fontSize: '11px', fontWeight: 600 }}
-        >
-          {locale === 'zh-CN' ? '中' : 'EN'}
-        </button>
         <button class="icon-btn" onClick={onOpenSettings} data-tip={t(locale, 'openSettingsTip')}>
           <SettingsIcon size={14} />
         </button>

@@ -24,12 +24,20 @@ const filesToCopy = [
   'dist/app.html',
 ];
 
+const requiredFiles = new Set(['plugin.json', 'mcp_config.json', 'dist/server.mjs', 'dist/app.html']);
+
 for (const rel of filesToCopy) {
   const src = path.join(rootDir, rel);
   const dst = path.join(targetDir, rel);
-  if (fs.existsSync(src)) {
-    fs.copyFileSync(src, dst);
+  if (!fs.existsSync(src)) {
+    if (requiredFiles.has(rel)) {
+      console.error(`[agy-studio] ERROR: Missing required build/config file: ${rel}. Run "npm run build" first.`);
+      process.exit(1);
+    }
+    console.warn(`[agy-studio] WARN: Skipping optional file (not found): ${rel}`);
+    continue;
   }
+  fs.copyFileSync(src, dst);
 }
 
 console.log(`[agy-studio] Deployed plugin bundle to ${targetDir}`);

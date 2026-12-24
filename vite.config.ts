@@ -16,8 +16,9 @@ function moveInlineScriptToBodyEnd(): Plugin {
         if (item.type === 'asset' && item.fileName.endsWith('.html') && typeof item.source === 'string') {
           const match = item.source.match(/<script type="module"[^>]*>[\s\S]*?<\/script>/);
           if (match) {
-            const withoutScript = item.source.replace(match[0], '');
-            item.source = withoutScript.replace('</body>', `${match[0]}\n  </body>`);
+            const scriptTag = match[0];
+            const withoutScript = item.source.replace(scriptTag, () => '');
+            item.source = withoutScript.replace('</body>', () => `${scriptTag}\n  </body>`);
           }
         }
       }

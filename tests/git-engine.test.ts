@@ -239,4 +239,62 @@ describe('GitEngine multi-repo integration', () => {
     expect(res.ok).toBe(true);
     expect(fs.existsSync(nestedFile)).toBe(false);
   });
+
+  it('hygiene scan detects secrets in untracked files, renamed files, and CRLF conflict markers (#8)', async () => {
+    // 1. Untracked new file with secret (when includeWorkingTree=true)
+    fs.writeFileSync(
+      path.join(frontendDir, 'untracked-secret.ts'),
+      'const key = "ghp_9999999999abcdefghijklmnopqrstuv";\n',
+    );
+    const untrackedIssues = await engine.scanCommitHygiene(frontendDir, true);
+    expect(
+      untrackedIssues.some((i) => i.file === 'untracked-secret.ts' && i.kind === 'secret'),
+    ).toBe(true);
+    fs.unlinkSync(path.join(frontendDir, 'untracked-secret.ts'));
+
+    // 2. Renamed file with CRLF conflict marker
+    const oldFile = path.join(frontendDir, 'App.vue');
+    const renamedFile = path.join(frontendDir, 'AppRenamed.vue');
+    fs.renameSync(oldFile, renamedFile);
+    fs.writeFileSync(
+      renamedFile,
+      '<<<<<<< HEAD\r\n<div>a</div>\r\n=======\r\n<div>b</div>\r\n>>>>>>> feat\r\n',
+    );
+    await engine.stageFiles(frontendDir, []);
+
+    const stagedIssues = await engine.scanCommitHygiene(frontendDir);
+    expect(
+      stagedIssues.some((i) => i.file === 'AppRenamed.vue' && i.kind === 'conflict-marker'),
+    ).toBe(true);
+  });
+
+  it('preserves CRLF line endings when resolving conflict blocks (#15)', async () => {
+    const conflictFile = path.join(backendDir, 'crlf-conflict.py');
+    const raw = [
+      'header = True',
+      '<<<<<<< HEAD',
+      'val = "ours"',
+      '=======',
+      'val = "theirs"',
+      '>>>>>>> feat/incoming',
+      'footer = True',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(conflictFile, raw);
+
+    const blocks = parseConflictBlocks(raw);
+    expect(blocks.length).toBe(1);
+
+    const resolved = await engine.resolveConflictBlock({
+      repoPath: backendDir,
+      relPath: 'crlf-conflict.py',
+      blockIndex: 0,
+      choice: 'both',
+    });
+    expect(resolved.ok).toBe(true);
+    expect(resolved.remainingConflicts).toBe(0);
+    expect(fs.readFileSync(conflictFile, 'utf8')).toBe(
+      ['header = True', 'val = "ours"', 'val = "theirs"', 'footer = True', ''].join('\r\n'),
+    );
+  });
 });

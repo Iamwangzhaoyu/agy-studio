@@ -127,7 +127,15 @@ export class StateStore {
   removeRootFromProject(projectId: string, dirPath: string): PersistedState {
     const project = this.state.projects.find((p) => p.id === projectId);
     if (!project) throw new Error(`Project not found: ${projectId}`);
-    project.roots = project.roots.filter((r) => r !== dirPath);
+    const norm = (p: string) => {
+      try {
+        return fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
+    const target = norm(dirPath);
+    project.roots = project.roots.filter((r) => r !== dirPath && norm(r) !== target);
     if (project.roots.length === 0) {
       return this.removeProject(projectId);
     }

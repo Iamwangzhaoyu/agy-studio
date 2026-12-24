@@ -120,12 +120,17 @@ function buildSearchRegExp(params: {
   caseSensitive?: boolean;
   wholeWord?: boolean;
 }): RegExp {
-  let source = params.regex ? params.query : escapeRegExp(params.query);
-  if (params.wholeWord) {
-    source = `\\b(?:${source})\\b`;
+  const source = params.regex ? params.query : escapeRegExp(params.query);
+  const baseFlags = params.caseSensitive ? 'gm' : 'gim';
+  if (!params.wholeWord) {
+    return new RegExp(source, baseFlags);
   }
-  const flags = params.caseSensitive ? 'gm' : 'gim';
-  return new RegExp(source, flags);
+  const unicodeWrapped = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
+  try {
+    return new RegExp(unicodeWrapped, `${baseFlags}u`);
+  } catch {
+    return new RegExp(`(?<![A-Za-z0-9_])(?:${source})(?![A-Za-z0-9_])`, baseFlags);
+  }
 }
 
 function applyPreserveCase(matched: string, replacement: string): string {
@@ -236,10 +241,16 @@ export class FsEngine {
 
     for (const entry of entries) {
       if (entry.name === '.git') continue;
-      if (!showIgnored && entry.isDirectory() && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
-
       const absPath = path.join(realDir, entry.name);
-      const isDir = entry.isDirectory();
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(absPath).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      if (!showIgnored && isDir && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
       const relPath = repoPath ? path.relative(repoPath, absPath).replace(/\\/g, '/') : entry.name;
 
       let gitStatus: GitFileStatusCode | undefined;
@@ -515,12 +526,14 @@ export class FsEngine {
   deleteEntry(absPath: string): { ok: boolean } {
     const realTarget = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
     for (const r of this.getAllowedRoots()) {
+      let realRoot: string;
       try {
-        if (fs.realpathSync(r) === realTarget) {
-          throw new Error('Cannot delete a project root directory.');
-        }
+        realRoot = fs.realpathSync(r);
       } catch {
-        // ignore
+        continue;
+      }
+      if (realRoot === realTarget) {
+        throw new Error('Cannot delete a project root directory.');
       }
     }
     fs.rmSync(realTarget, { recursive: true, force: true });
@@ -1055,10 +1068,18 @@ export class FsEngine {
         }
       }
 
-      // Fallback recursive walk (also used when useIgnoreFiles === false)
+      // Fallback recursive walk (also used when useIgnoreFiles === false; follows symlinked dirs with cycle guard)
+      const visitedRealDirs = new Set<string>();
       const walk = (curDir: string) => {
         if (matches.length >= maxMatches) {
           truncated = true;
+          return;
+        }
+        try {
+          const realCur = fs.realpathSync(curDir);
+          if (visitedRealDirs.has(realCur)) return;
+          visitedRealDirs.add(realCur);
+        } catch {
           return;
         }
         let entries: fs.Dirent[];
@@ -1074,7 +1095,15 @@ export class FsEngine {
           }
           if (entry.name === '.git') continue;
           const full = path.join(curDir, entry.name);
-          if (entry.isDirectory()) {
+          let isDir = entry.isDirectory();
+          if (!isDir && entry.isSymbolicLink()) {
+            try {
+              isDir = fs.statSync(full).isDirectory();
+            } catch {
+              isDir = false;
+            }
+          }
+          if (isDir) {
             if (useIgnoreFiles && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
             walk(full);
           } else {
@@ -1097,12 +1126,20 @@ export class FsEngine {
         if (repoDirSet.has(rootDir) || nonGitRoots.includes(rootDir)) continue;
         const rootName = path.basename(rootDir);
         const rootColor = pickRepoColor(rootDir);
+        const visitedExtra = new Set<string>();
         const walkExtra = (curDir: string) => {
           if (matches.length >= maxMatches) {
             truncated = true;
             return;
           }
           if (repoDirSet.has(curDir)) return;
+          try {
+            const realCur = fs.realpathSync(curDir);
+            if (visitedExtra.has(realCur)) return;
+            visitedExtra.add(realCur);
+          } catch {
+            return;
+          }
           let entries: fs.Dirent[];
           try {
             entries = fs.readdirSync(curDir, { withFileTypes: true });
@@ -1116,7 +1153,15 @@ export class FsEngine {
             }
             if (entry.name === '.git') continue;
             const full = path.join(curDir, entry.name);
-            if (entry.isDirectory()) {
+            let isDir = entry.isDirectory();
+            if (!isDir && entry.isSymbolicLink()) {
+              try {
+                isDir = fs.statSync(full).isDirectory();
+              } catch {
+                isDir = false;
+              }
+            }
+            if (isDir) {
               if (repoDirSet.has(full)) continue;
               if (useIgnoreFiles && HEAVY_IGNORE_DIRS.has(entry.name)) continue;
               walkExtra(full);
@@ -1145,8 +1190,8 @@ export class FsEngine {
     caseSensitive?: boolean;
     wholeWord?: boolean;
     preserveCase?: boolean;
-  }): { updatedFiles: number; totalReplacements: number } {
-    if (!params.query) return { updatedFiles: 0, totalReplacements: 0 };
+  }): { updatedFiles: number; totalReplacements: number; skippedFiles: number } {
+    if (!params.query) return { updatedFiles: 0, totalReplacements: 0, skippedFiles: 0 };
     const re = buildSearchRegExp({
       query: params.query,
       regex: params.regex,
@@ -1154,27 +1199,61 @@ export class FsEngine {
       wholeWord: params.wholeWord,
     });
 
+    const MAX_REPLACE_FILE_BYTES = 10 * 1024 * 1024;
     let updatedFiles = 0;
     let totalReplacements = 0;
+    let skippedFiles = 0;
 
     for (const fp of params.filePaths) {
-      const real = assertWithinAllowedRoots(fp, this.getAllowedRoots());
-      const buf = fs.readFileSync(real);
-      if (isBinaryBuffer(buf) || buf.length > MAX_EDITABLE_BYTES) continue;
-      const src = buf.toString('utf8');
-      let count = 0;
-      const next = src.replace(re, (matched) => {
-        count++;
-        return params.preserveCase ? applyPreserveCase(matched, params.replacement) : params.replacement;
-      });
-      if (count > 0 && next !== src) {
-        fs.writeFileSync(real, next, 'utf8');
-        this.state.clearDraft(real);
-        updatedFiles++;
-        totalReplacements += count;
+      let real: string;
+      try {
+        real = assertWithinAllowedRoots(fp, this.getAllowedRoots());
+      } catch {
+        skippedFiles++;
+        continue;
+      }
+      try {
+        const buf = fs.readFileSync(real);
+        if (isBinaryBuffer(buf) || buf.length > MAX_REPLACE_FILE_BYTES) {
+          skippedFiles++;
+          continue;
+        }
+        const src = buf.toString('utf8');
+        let count = 0;
+        re.lastIndex = 0;
+        const next = src.replace(re, (...args: unknown[]) => {
+          count++;
+          const matched = String(args[0] ?? '');
+          let rep = params.replacement;
+          if (params.regex) {
+            const lastArg = args[args.length - 1];
+            const hasGroupsObj = typeof lastArg === 'object' && lastArg !== null;
+            const groupsObj = hasGroupsObj ? (lastArg as Record<string, string>) : undefined;
+            const captures = args.slice(1, hasGroupsObj ? -3 : -2);
+            rep = rep.replace(/\$(\$|&|\d+|<([^>]+)>)/g, (_m, token: string, groupName?: string) => {
+              if (token === '$') return '$';
+              if (token === '&') return matched;
+              if (groupName && groupsObj) return groupsObj[groupName] ?? '';
+              const idx = Number(token);
+              if (Number.isInteger(idx) && idx >= 1 && idx <= captures.length) {
+                return String(captures[idx - 1] ?? '');
+              }
+              return _m;
+            });
+          }
+          return params.preserveCase ? applyPreserveCase(matched, rep) : rep;
+        });
+        if (count > 0 && next !== src) {
+          fs.writeFileSync(real, next, 'utf8');
+          this.state.clearDraft(real);
+          updatedFiles++;
+          totalReplacements += count;
+        }
+      } catch {
+        skippedFiles++;
       }
     }
 
-    return { updatedFiles, totalReplacements };
+    return { updatedFiles, totalReplacements, skippedFiles };
   }
 }

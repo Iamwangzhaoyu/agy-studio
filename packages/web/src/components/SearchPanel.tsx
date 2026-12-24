@@ -76,12 +76,13 @@ export function SearchPanel({
 
   useEffect(() => {
     if (!folderScopePreset) return;
+    if (debounceTimerRef.current) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     setIncludePattern(folderScopePreset.includePath);
     setShowDetails(true);
     setOnlyOpenFiles(false);
-    if (query) {
-      void runSearch({ includeOverride: folderScopePreset.includePath, onlyOpenOverride: false });
-    }
     window.setTimeout(() => {
       queryRef.current?.focus();
       queryRef.current?.select();
@@ -162,16 +163,19 @@ export function SearchPanel({
 
   const requestReplaceFiles = (targetPaths: string[]) => {
     if (!query || targetPaths.length === 0) return;
+    const truncatedWarn = result?.truncated && targetPaths.length > 1
+      ? '\n⚠️ 注意：当前搜索结果已达到上限被截断，本次仅替换当前列出的文件，建议缩小搜索范围。'
+      : '';
     onRequestConfirm({
       title: '确认批量替换',
-      message: `确定将 ${targetPaths.length} 个文件中的匹配内容替换为新文本吗？`,
+      message: `确定将 ${targetPaths.length} 个文件中的匹配内容替换为新文本吗？${truncatedWarn}`,
       detail: `查找: "${query}"\n替换为: "${replaceText}"`,
       confirmLabel: '确认替换',
       danger: true,
       onConfirm: async () => {
         setLoading(true);
         try {
-          const res = await bridge.callTool<{ updatedFiles: number; totalReplacements: number }>('agy_fs_replace', {
+          const res = await bridge.callTool<{ updatedFiles: number; totalReplacements: number; skippedFiles?: number }>('agy_fs_replace', {
             filePaths: targetPaths,
             query,
             replacement: replaceText,
@@ -180,7 +184,11 @@ export function SearchPanel({
             wholeWord,
             preserveCase,
           });
-          onToast(`已替换 ${res.totalReplacements} 处（${res.updatedFiles} 个文件）`, 'success');
+          const skippedCount = typeof res.skippedFiles === 'number' ? res.skippedFiles : 0;
+          const skippedHint = skippedCount > 0
+            ? `（跳过 ${skippedCount} 个受限/过大文件）`
+            : '';
+          onToast(`已替换 ${res.totalReplacements} 处（${res.updatedFiles} 个文件）${skippedHint}`, 'success');
           onReplaced();
           await runSearch();
         } catch (err) {

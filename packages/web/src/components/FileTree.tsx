@@ -40,6 +40,7 @@ interface Props {
   snapshot: ProjectSnapshot | null;
   initialRootDirs?: Record<string, FileTreeNode[]>;
   activeFilePath: string | null;
+  revealSignal?: number;
   autoReveal: boolean;
   onOpenFile: (absPath: string, repoPath?: string, repoColor?: string) => void;
   onOpenFileSplit: (
@@ -59,6 +60,16 @@ interface Props {
   onEntryRenamed: (oldPath: string, newPath: string, isDir: boolean) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+}
+
+function isPathInside(targetPath: string, rootPath: string): boolean {
+  if (!targetPath || !rootPath) return false;
+  const normRoot = rootPath.replace(/[\\/]+$/, '');
+  return (
+    targetPath === normRoot ||
+    targetPath.startsWith(`${normRoot}/`) ||
+    targetPath.startsWith(`${normRoot}\\`)
+  );
 }
 
 interface ContextMenuState {
@@ -81,6 +92,7 @@ export function FileTree({
   snapshot,
   initialRootDirs,
   activeFilePath,
+  revealSignal = 0,
   autoReveal,
   onOpenFile,
   onOpenFileSplit,
@@ -103,6 +115,9 @@ export function FileTree({
   const [childrenMap, setChildrenMap] = useState<Record<string, FileTreeNode[]>>(
     () => initialRootDirs ?? {},
   );
+  const childrenMapRef = useRef<Record<string, FileTreeNode[]>>(childrenMap);
+  childrenMapRef.current = childrenMap;
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [showIgnored, setShowIgnored] = useState(false);
   const [creatingIn, setCreatingIn] = useState<{
     dir: string;
@@ -244,29 +259,57 @@ export function FileTree({
     };
   }, [snapshot?.project.id, snapshot?.rev, showIgnored]);
 
-  // Auto-reveal active file ancestors
+  // Auto-reveal active file ancestors, load missing levels sequentially, and scroll target into view
   useEffect(() => {
     if (!autoReveal || !activeFilePath || !snapshot) return;
-    const matchedRoot = roots.find((r) => activeFilePath.startsWith(r.path));
+    const sortedRoots = [...roots].sort((a, b) => b.path.length - a.path.length);
+    const matchedRoot = sortedRoots.find((r) => isPathInside(activeFilePath, r.path));
     if (!matchedRoot) return;
-    const rel = activeFilePath.slice(matchedRoot.path.length).replace(/^[\\/]/, '');
-    const parts = rel.split(/[\\/]/);
-    if (parts.length <= 1) return;
-    let cur = matchedRoot.path;
-    const toExpand: string[] = [cur];
+
+    const normRoot = matchedRoot.path.replace(/[\\/]+$/, '');
+    const sep = matchedRoot.path.includes('\\') && !matchedRoot.path.includes('/') ? '\\' : '/';
+    const rel = activeFilePath.slice(normRoot.length).replace(/^[\\/]/, '');
+    const parts = rel ? rel.split(/[\\/]/).filter(Boolean) : [];
+
+    const toExpand: string[] = [matchedRoot.path];
+    let cur = normRoot;
     for (let i = 0; i < parts.length - 1; i++) {
-      cur = `${cur}/${parts[i]}`;
+      cur = `${cur}${sep}${parts[i]}`;
       toExpand.push(cur);
     }
+
     setExpanded((prev) => {
+      let changed = false;
       const next = { ...prev };
-      for (const p of toExpand) next[p] = true;
-      return next;
+      for (const p of toExpand) {
+        if (!next[p]) {
+          next[p] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
-    for (const p of toExpand) {
-      if (!childrenMap[p]) void loadDir(p, matchedRoot.repoPath, matchedRoot.color, showIgnored);
-    }
-  }, [activeFilePath, autoReveal]);
+
+    let cancelled = false;
+    void (async () => {
+      for (const p of toExpand) {
+        if (cancelled) return;
+        if (!childrenMapRef.current[p]) {
+          await loadDir(p, matchedRoot.repoPath, matchedRoot.color, showIgnored);
+        }
+      }
+      if (cancelled) return;
+      requestAnimationFrame(() => {
+        if (cancelled) return;
+        const el = rowRefs.current.get(activeFilePath);
+        el?.scrollIntoView({ block: 'nearest' });
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFilePath, autoReveal, revealSignal, snapshot?.project.id]);
 
   const toggleDir = (dirPath: string, repoPath?: string, repoColor?: string) => {
     const nextOpen = !expanded[dirPath];
@@ -451,6 +494,10 @@ export function FileTree({
       rows.push(
         <div
           key={node.absPath}
+          ref={(el) => {
+            if (el) rowRefs.current.set(node.absPath, el);
+            else rowRefs.current.delete(node.absPath);
+          }}
           class={`tree-row ${isSelected ? 'selected' : ''}`}
           style={{ paddingLeft: `${depth * 14 + 6}px` }}
           draggable

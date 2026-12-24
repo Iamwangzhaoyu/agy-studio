@@ -10,6 +10,7 @@ import {
   keymap,
   lineNumbers,
 } from '@codemirror/view';
+import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { DiffResult, EditorFeatureSettings, FileWriteResult, GitActionResult, Locale } from '@shared/types';
@@ -23,7 +24,7 @@ import {
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { CheckIcon, MinusIcon, PlusIcon, SparklesIcon, UndoIcon } from './Icons';
+import { CheckIcon, MinusIcon, PlusIcon, SparklesIcon, SplitHIcon, UndoIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -81,6 +82,10 @@ export function DiffEditor({
   dirtyRef.current = dirty;
   const [saving, setSaving] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string } | null>(null);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const liveEditedDocRef = useRef<string | null>(null);
+  const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
+  const handleQuoteRightRef = useRef<() => Promise<void>>(async () => {});
 
   const fileName = relPath.split('/').pop() || relPath;
 
@@ -109,7 +114,7 @@ export function DiffEditor({
     }
   };
 
-  const loadDiff = async (preserveDirtyOnReload = false) => {
+  const loadDiff = async (preserveDirtyOnReload = false, silent = false) => {
     const seq = ++loadSeqRef.current;
 
     if (preserveDirtyOnReload && dirtyRef.current && getRightView()) {
@@ -131,7 +136,7 @@ export function DiffEditor({
       return;
     }
 
-    setLoading(true);
+    if (!silent) setLoading(true);
     setDiskConflict(null);
     try {
       const res = await bridge.callTool<{ diff: DiffResult }>('agy_git_diff', {
@@ -146,6 +151,7 @@ export function DiffEditor({
       shaRef.current = res.diff.sha256;
       origModifiedRef.current = res.diff.modifiedContent;
       const hasDraft = Boolean(res.diff.draft && res.diff.draft.content !== res.diff.modifiedContent);
+      liveEditedDocRef.current = hasDraft && res.diff.draft ? res.diff.draft.content : null;
       setDirty(hasDraft);
       dirtyRef.current = hasDraft;
       onDirtyChange(hasDraft);
@@ -153,7 +159,7 @@ export function DiffEditor({
       if (seq !== loadSeqRef.current) return;
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (!silent && seq === loadSeqRef.current) setLoading(false);
     }
   };
 
@@ -188,12 +194,14 @@ export function DiffEditor({
       if (!res.ok) throw new Error(res.error || 'Save failed');
       shaRef.current = res.sha256 || shaRef.current;
       origModifiedRef.current = content;
+      liveEditedDocRef.current = null;
       setDiskConflict(null);
       setDirty(false);
+      dirtyRef.current = false;
       onDirtyChange(false);
       onMutated();
       onToast(`${t(locale, 'saved')}: ${fileName}`, 'success');
-      await loadDiff();
+      await loadDiff(false, true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -212,10 +220,11 @@ export function DiffEditor({
         relPath,
         hunkIndex,
         action,
+        ignoreWhitespace: settings.diffIgnoreWhitespace,
       });
       if (!res.ok) throw new Error(res.message || res.stderr || 'Hunk action failed');
       onMutated();
-      await loadDiff();
+      await loadDiff(false, true);
       onToast(`Hunk #${hunkIndex + 1} ${action}d`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -273,15 +282,36 @@ export function DiffEditor({
     onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
   };
 
+  handleSaveRef.current = handleSave;
+  handleQuoteRightRef.current = handleQuoteRightSelection;
+
+  // Close more menu on outside click / Escape
+  useEffect(() => {
+    if (!moreMenuPos) return;
+    const close = () => setMoreMenuPos(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [moreMenuPos]);
+
   // Mount Split MergeView or Unified MergeView
   useEffect(() => {
     if (loading || !diff || !hostRef.current) return;
     if (diff.isBinary || diff.tooLarge) return;
 
+    // Preserve in-memory unsaved edits across layout/theme/setting rebuilds (#4)
     const initialModified =
-      diff.editable && diff.draft && diff.draft.content !== diff.modifiedContent
-        ? diff.draft.content
-        : diff.modifiedContent;
+      diff.editable && liveEditedDocRef.current !== null
+        ? liveEditedDocRef.current
+        : diff.editable && diff.draft && diff.draft.content !== diff.modifiedContent
+          ? diff.draft.content
+          : diff.modifiedContent;
 
     const sharedExtensions = [
       lineNumbers(),
@@ -319,14 +349,14 @@ export function DiffEditor({
           {
             key: 'Mod-s',
             run: () => {
-              void handleSave(false);
+              void handleSaveRef.current(false);
               return true;
             },
           },
           {
             key: 'Mod-l',
             run: () => {
-              void handleQuoteRightSelection();
+              void handleQuoteRightRef.current();
               return true;
             },
           },
@@ -344,7 +374,9 @@ export function DiffEditor({
         if (!update.docChanged || !diff.editable) return;
         const text = update.state.doc.toString();
         const isDirty = text !== origModifiedRef.current;
+        liveEditedDocRef.current = isDirty ? text : null;
         setDirty(isDirty);
+        dirtyRef.current = isDirty;
         onDirtyChange(isDirty);
 
         if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
@@ -386,6 +418,9 @@ export function DiffEditor({
       mergeRef.current = mv;
       unifiedRef.current = null;
       return () => {
+        if (dirtyRef.current) {
+          liveEditedDocRef.current = mv.b.state.doc.toString();
+        }
         mv.destroy();
         mergeRef.current = null;
       };
@@ -409,6 +444,9 @@ export function DiffEditor({
       unifiedRef.current = view;
       mergeRef.current = null;
       return () => {
+        if (dirtyRef.current) {
+          liveEditedDocRef.current = view.state.doc.toString();
+        }
         view.destroy();
         unifiedRef.current = null;
       };
@@ -438,79 +476,58 @@ export function DiffEditor({
     return <div class="empty-editor">Failed to load diff</div>;
   }
 
+  const openMoreMenu = (e: MouseEvent) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const menuW = 210;
+    const x = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+    const y = Math.min(rect.bottom + 4, window.innerHeight - 190);
+    setMoreMenuPos((prev) => (prev ? null : { x, y }));
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      {/* Top Diff Toolbar */}
+      {/* Minimal Cursor-style Diff Breadcrumb Bar */}
       <div class="editor-toolbar">
-        <div class="breadcrumb" title={absPath}>
+        <div class="breadcrumb" data-tip={absPath}>
           <span>{relPath}</span>
-          <span class="kbd">{diff.baseRef} ↔ {diff.editable ? 'Working Tree (Editable)' : diff.mode}</span>
-          {dirty && <span style={{ color: 'var(--warning)' }}>● {t(locale, 'unsaved')}</span>}
+          <span class="kbd">{diff.baseRef} ↔ {diff.editable ? '工作区' : diff.mode}</span>
+          {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-          {diff.editable && (
+        <div class="editor-toolbar-actions">
+          {diff.editable && dirty && (
             <button
-              class="btn-primary"
-              style={{ height: '22px', fontSize: '11px' }}
+              class="btn-primary editor-save-pill"
               data-tip={t(locale, 'saveTip')}
-              disabled={!dirty || saving}
+              disabled={saving}
               onClick={() => void handleSave(false)}
             >
-              {saving ? t(locale, 'saving') : `${t(locale, 'save')} (⌘S)`}
+              {saving ? t(locale, 'saving') : t(locale, 'save')}
             </button>
           )}
           <button
-            class="btn-secondary"
-            style={{ height: '22px', fontSize: '11px' }}
+            class={`icon-btn ${settings.diffLayout === 'split' ? 'active' : ''}`}
             data-tip={t(locale, 'diffLayoutTip')}
             onClick={() =>
               onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' })
             }
           >
-            {settings.diffLayout === 'split' ? t(locale, 'unifiedDiff') : t(locale, 'splitDiff')}
+            <SplitHIcon size={13} />
           </button>
           <button
-            class={`btn-secondary ${settings.diffIgnoreWhitespace ? 'active' : ''}`}
-            style={{ height: '22px', fontSize: '11px' }}
-            data-tip={t(locale, 'ignoreWsTip')}
-            onClick={() => onUpdateSettings({ diffIgnoreWhitespace: !settings.diffIgnoreWhitespace })}
-          >
-            {t(locale, 'ignoreWhitespace')}
-          </button>
-          <button
-            class={`btn-secondary ${settings.diffCollapseUnchanged ? 'active' : ''}`}
-            style={{ height: '22px', fontSize: '11px' }}
-            data-tip={t(locale, 'collapseUnchangedTip')}
-            onClick={() => onUpdateSettings({ diffCollapseUnchanged: !settings.diffCollapseUnchanged })}
-          >
-            {t(locale, 'collapseUnchanged')}
-          </button>
-          <button
-            class="btn-secondary"
-            style={{ height: '22px', fontSize: '11px' }}
+            class="icon-btn"
             data-tip={t(locale, 'aiReviewDiff')}
             onClick={() => void handleAIReview(false)}
           >
-            <SparklesIcon size={12} />
-            <span>AI</span>
+            <SparklesIcon size={13} />
           </button>
           <button
-            class="btn-secondary"
-            style={{ height: '22px', fontSize: '11px' }}
-            data-tip={t(locale, 'aiReviewNewChat')}
-            onClick={() => void handleAIReview(true)}
+            class={`icon-btn ${moreMenuPos ? 'active' : ''}`}
+            data-tip="更多 Diff 选项（折叠未改行 / 忽略空白 / 新对话 Review / 打开源文件）"
+            onClick={openMoreMenu}
           >
-            <SparklesIcon size={12} />
-            <span>New Chat</span>
-          </button>
-          <button
-            class="btn-secondary"
-            style={{ height: '22px', fontSize: '11px' }}
-            data-tip={t(locale, 'viewSourceTip')}
-            onClick={onOpenSource}
-          >
-            {t(locale, 'viewSource')}
+            ···
           </button>
         </div>
       </div>
@@ -520,7 +537,14 @@ export function DiffEditor({
         <div class="inline-banner danger">
           <span>{t(locale, 'diskConflictTitle')}</span>
           <div style={{ display: 'flex', gap: '6px' }}>
-            <button class="btn-primary" onClick={() => void loadDiff()}>
+            <button
+              class="btn-primary"
+              onClick={async () => {
+                await bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
+                liveEditedDocRef.current = null;
+                await loadDiff(false);
+              }}
+            >
               {t(locale, 'reloadDisk')}
             </button>
             <button
@@ -577,10 +601,15 @@ export function DiffEditor({
             class="btn-success"
             style={{ height: '22px', fontSize: '11px', marginLeft: 'auto' }}
             onClick={async () => {
-              await bridge.callTool('agy_git_stage', { repoPath, relPaths: [relPath] });
-              onMutated();
-              await loadDiff();
-              onToast('已标记冲突解决并暂存', 'success');
+              try {
+                const res = await bridge.callTool<GitActionResult>('agy_git_stage', { repoPath, relPaths: [relPath] });
+                if (res && res.ok === false) throw new Error(res.message || res.stderr || '暂存失败');
+                onMutated();
+                await loadDiff(false, true);
+                onToast('已标记冲突解决并暂存', 'success');
+              } catch (err) {
+                onToast(err instanceof Error ? err.message : String(err), 'error');
+              }
             }}
           >
             <CheckIcon size={12} />
@@ -666,6 +695,67 @@ export function DiffEditor({
       ) : (
         <div ref={hostRef} class="editor-stage" />
       )}
+
+      {/* Portaled Diff More Menu */}
+      {moreMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${moreMenuPos.x}px`, top: `${moreMenuPos.y}px`, minWidth: '200px' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setMoreMenuPos(null);
+                onUpdateSettings({ diffCollapseUnchanged: !settings.diffCollapseUnchanged });
+              }}
+            >
+              <span>{settings.diffCollapseUnchanged ? '✓ ' : ''}{t(locale, 'collapseUnchanged')}</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setMoreMenuPos(null);
+                onUpdateSettings({ diffIgnoreWhitespace: !settings.diffIgnoreWhitespace });
+              }}
+            >
+              <span>{settings.diffIgnoreWhitespace ? '✓ ' : ''}{t(locale, 'ignoreWhitespace')}</span>
+            </button>
+            <div class="context-menu-sep" />
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setMoreMenuPos(null);
+                void handleAIReview(true);
+              }}
+            >
+              <SparklesIcon size={12} />
+              <span>{t(locale, 'aiReviewNewChat')}</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setMoreMenuPos(null);
+                void handleQuoteRightSelection();
+              }}
+            >
+              <span>@ 引用右侧选区 (⌘L)</span>
+            </button>
+            <div class="context-menu-sep" />
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setMoreMenuPos(null);
+                onOpenSource();
+              }}
+            >
+              <span>打开源文件</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

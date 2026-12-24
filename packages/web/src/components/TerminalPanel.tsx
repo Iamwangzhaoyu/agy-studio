@@ -5,7 +5,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { Locale, TerminalPollResult } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
-import { ExternalIcon, PlusIcon, SplitHIcon, StopIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
+import { ExternalIcon, PlusIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
 
 export interface TerminalPaneState {
   sessionId: string;
@@ -99,26 +99,24 @@ const LIGHT_XTERM_THEME: ITheme = {
 
 function XtermPane({
   pane,
+  flexWeight,
   isDark,
   visible,
   focused,
+  registerClear,
   onFocus,
-  onSplit,
-  onClose,
-  onOpenExternal,
   onUpdatePane,
   onAttachText,
   onCommandFinished,
   onToast,
 }: {
   pane: TerminalPaneState;
+  flexWeight: number;
   isDark: boolean;
   visible: boolean;
   focused: boolean;
+  registerClear: (sessionId: string, fn: (() => void) | null) => void;
   onFocus: () => void;
-  onSplit: () => void;
-  onClose: () => void;
-  onOpenExternal: () => void;
   onUpdatePane: (updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
   onCommandFinished: () => void;
@@ -130,29 +128,41 @@ function XtermPane({
   const seqRef = useRef(0);
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const writeBufRef = useRef('');
+  const writingRef = useRef(false);
   const pipeLineRef = useRef('');
   const writeFlushTimerRef = useRef<number | null>(null);
   const gitRefreshTimerRef = useRef<number | null>(null);
   const modeRef = useRef<'pty' | 'pipe'>(pane.mode === 'pty' ? 'pty' : 'pipe');
   modeRef.current = pane.mode === 'pty' ? 'pty' : 'pipe';
+  const paneTitleRef = useRef(pane.title);
+  paneTitleRef.current = pane.title;
+  const paneCwdRef = useRef(pane.cwd);
+  paneCwdRef.current = pane.cwd;
+  const onAttachTextRef = useRef(onAttachText);
+  onAttachTextRef.current = onAttachText;
   const [selectedText, setSelectedText] = useState('');
 
-  // Flush queued keystrokes to PTY session
+  // Serialized flush so rapid keystrokes never arrive out-of-order (#18)
   const flushInput = async () => {
-    const chunk = writeBufRef.current;
-    writeBufRef.current = '';
-    if (!chunk) return;
+    if (writingRef.current) return;
+    writingRef.current = true;
     try {
-      await bridge.callTool('agy_term_write', {
-        sessionId: pane.sessionId,
-        data: chunk,
-      });
+      while (writeBufRef.current) {
+        const chunk = writeBufRef.current;
+        writeBufRef.current = '';
+        await bridge.callTool('agy_term_write', {
+          sessionId: pane.sessionId,
+          data: chunk,
+        });
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      writingRef.current = false;
     }
   };
 
-  // Fallback line-buffered command execution when running in legacy pipe mode (e.g. old server before restart)
+  // Fallback line-buffered command execution when running in legacy pipe mode
   const handlePipeData = (data: string) => {
     const term = termRef.current;
     for (let i = 0; i < data.length; i++) {
@@ -249,7 +259,7 @@ function XtermPane({
     }
   };
 
-  // Mount xterm.js once per sessionId so screen buffer & Powerlevel10k state persist across tab/panel switches
+  // Mount xterm.js once per sessionId so screen buffer & Powerlevel10k state persist across switches
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
@@ -273,6 +283,10 @@ function XtermPane({
     term.open(el);
     termRef.current = term;
     fitRef.current = fit;
+    registerClear(pane.sessionId, () => {
+      term.clear();
+      term.focus();
+    });
 
     const onDataDisp = term.onData((data) => {
       enqueueInput(data);
@@ -287,12 +301,10 @@ function XtermPane({
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
-      // Let IDE global shortcuts pass through to App.tsx
       if (e.metaKey && (key === 'j' || key === 'b' || key === 'p' || key === 'w')) {
         return false;
       }
 
-      // Cmd+C copies selection when text is selected; otherwise allow normal signal
       if (e.metaKey && key === 'c' && term.hasSelection()) {
         if (e.type === 'keydown') {
           void copyToClipboard(term.getSelection());
@@ -300,23 +312,23 @@ function XtermPane({
         return false;
       }
 
-      // Cmd+V: let native browser paste event flow straight into xterm.js (works reliably in sandboxed iframes)
       if (e.metaKey && key === 'v') {
         return true;
       }
 
-      // Cmd+K clears xterm scrollback immediately
       if (e.metaKey && key === 'k') {
         if (e.type === 'keydown') term.clear();
         return false;
       }
 
-      // Cmd+L attaches selected terminal snippet to Antigravity chat!
       if (mod && key === 'l' && term.hasSelection()) {
         if (e.type === 'keydown') {
           const sel = term.getSelection().trim();
           if (sel) {
-            onAttachText(`Terminal: ${pane.title}`, `\`\`\`bash\n# ${pane.cwd}\n${sel}\n\`\`\``);
+            onAttachTextRef.current(
+              `Terminal: ${paneTitleRef.current}`,
+              `\`\`\`bash\n# ${paneCwdRef.current}\n${sel}\n\`\`\``,
+            );
           }
         }
         return false;
@@ -336,6 +348,7 @@ function XtermPane({
     }, 60);
 
     return () => {
+      registerClear(pane.sessionId, null);
       window.clearTimeout(initFitTimer);
       if (writeFlushTimerRef.current) window.clearTimeout(writeFlushTimerRef.current);
       if (gitRefreshTimerRef.current) window.clearTimeout(gitRefreshTimerRef.current);
@@ -348,14 +361,12 @@ function XtermPane({
     };
   }, [pane.sessionId]);
 
-  // Live theme sync
   useEffect(() => {
     if (termRef.current) {
       termRef.current.options.theme = isDark ? DARK_XTERM_THEME : LIGHT_XTERM_THEME;
     }
   }, [isDark]);
 
-  // Refit & focus when becoming visible or focused
   useEffect(() => {
     if (!visible) return;
     const timer = window.setTimeout(() => {
@@ -365,7 +376,7 @@ function XtermPane({
     return () => window.clearTimeout(timer);
   }, [visible, focused]);
 
-  // Low-latency long-poll stream ONLY while this terminal pane is visible & session is alive (0 CPU when hidden!)
+  // Low-latency long-poll stream ONLY while this terminal pane is visible (no pane.running dep so pipe mode stays alive!)
   useEffect(() => {
     if (!visible) return;
     let cancelled = false;
@@ -387,6 +398,9 @@ function XtermPane({
           if (cancelled || !res.poll) break;
           const p = res.poll;
           seqRef.current = typeof p.seq === 'number' ? p.seq : seqRef.current;
+          if (p.cleared) {
+            termRef.current?.clear();
+          }
           if (p.chunk) {
             idleTicks = 0;
             const out = modeRef.current === 'pty' ? p.chunk : p.chunk.replace(/\r?\n/g, '\r\n');
@@ -435,83 +449,16 @@ function XtermPane({
     return () => {
       cancelled = true;
     };
-  }, [pane.sessionId, visible, pane.running]);
-
-  const handleInterrupt = async () => {
-    try {
-      await bridge.callTool('agy_term_interrupt', { sessionId: pane.sessionId });
-      termRef.current?.focus();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'error');
-    }
-  };
-
-  const safeCwd = pane.cwd || '';
-  const safeShell = pane.shellName || 'zsh';
-  const shortCwd = safeCwd.split(/[\\/]/).slice(-2).join('/') || safeCwd || 'Terminal';
+  }, [pane.sessionId, visible]);
 
   return (
     <div
       class={`term-pane ${focused ? 'focused' : ''}`}
+      style={{ flex: `${flexWeight} 1 0%` }}
       onMouseDown={() => {
         onFocus();
       }}
     >
-      <div class="term-pane-bar">
-        <span
-          class="term-cwd"
-          data-tip={`${safeCwd} (${pane.mode === 'pty' ? '交互式 PTY · 已加载本机 Shell / Powerlevel10k 配置' : '兼容管道模式 · 重启插件后自动升级为真 PTY iTerm 终端'})`}
-        >
-          {pane.running && <span class="term-run-dot" />}
-          <span class="term-shell-pill">{safeShell}</span>
-          <span>{shortCwd}</span>
-          {!pane.running && pane.exitCode !== null && (
-            <span style={{ color: pane.exitCode === 0 ? 'var(--text-muted)' : 'var(--danger)', marginLeft: '4px' }}>
-              exit {pane.exitCode}
-            </span>
-          )}
-        </span>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '2px' }} onClick={(e) => e.stopPropagation()}>
-          {pane.running && (
-            <button
-              class="tab-icon-btn danger"
-              data-tip="发送中断信号 (Ctrl+C)"
-              onClick={() => void handleInterrupt()}
-            >
-              <StopIcon size={10} />
-            </button>
-          )}
-          <button
-            class="tab-icon-btn"
-            data-tip="在此目录拆分并排终端"
-            onClick={onSplit}
-          >
-            <SplitHIcon size={12} />
-          </button>
-          <button
-            class="tab-icon-btn"
-            data-tip="清空此终端屏幕 (⌘K)"
-            onClick={() => termRef.current?.clear()}
-          >
-            <span style={{ fontSize: '10px', fontWeight: 600 }}>清</span>
-          </button>
-          <button
-            class="tab-icon-btn"
-            data-tip="在 iTerm2 / 系统外部终端中打开此目录"
-            onClick={onOpenExternal}
-          >
-            <ExternalIcon size={11} />
-          </button>
-          <button
-            class="tab-icon-btn danger"
-            data-tip="删除并关闭此终端"
-            onClick={onClose}
-          >
-            <TrashIcon size={11} />
-          </button>
-        </div>
-      </div>
-
       <div class="term-xterm-wrap" onClick={() => termRef.current?.focus()}>
         <div ref={hostRef} class="term-xterm-host" />
         {selectedText && (
@@ -557,11 +504,97 @@ export function TerminalPanel({
   onToast,
 }: Props): JSX.Element {
   const [showSideList, setShowSideList] = useState(true);
+  const [sideWidth, setSideWidth] = useState(172);
+  const [draggingSide, setDraggingSide] = useState(false);
+  const [paneWeights, setPaneWeights] = useState<Record<string, Record<string, number>>>({});
+  const [draggingPaneKey, setDraggingPaneKey] = useState<string | null>(null);
+  const clearHandlersRef = useRef<Map<string, () => void>>(new Map());
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const groupBodyRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const registerClear = (sessionId: string, fn: (() => void) | null) => {
+    if (fn) clearHandlersRef.current.set(sessionId, fn);
+    else clearHandlersRef.current.delete(sessionId);
+  };
+
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
   const focusedPane =
     activeGroup?.panes.find((p) => p.sessionId === activeGroup.focusedSessionId) ??
     activeGroup?.panes[0] ??
     null;
+
+  const startSideResize = (e: MouseEvent) => {
+    e.preventDefault();
+    dragCleanupRef.current?.();
+    setDraggingSide(true);
+    const startX = e.clientX;
+    const startW = sideWidth;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(110, Math.min(340, startW - (ev.clientX - startX)));
+      setSideWidth(next);
+    };
+    const cleanup = () => {
+      setDraggingSide(false);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      dragCleanupRef.current = null;
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+  };
+
+  const startPaneSplitResize = (e: MouseEvent, group: TerminalGroup, leftIdx: number) => {
+    e.preventDefault();
+    dragCleanupRef.current?.();
+    const container = groupBodyRefs.current.get(group.id);
+    if (!container) return;
+    const leftPane = group.panes[leftIdx];
+    const rightPane = group.panes[leftIdx + 1];
+    if (!leftPane || !rightPane) return;
+
+    const key = `${group.id}:${leftIdx}`;
+    setDraggingPaneKey(key);
+    const totalW = Math.max(120, container.getBoundingClientRect().width);
+    const existing = paneWeights[group.id] || {};
+    const weights = group.panes.map((p) => existing[p.sessionId] ?? 1);
+    const sumW = weights.reduce((a, b) => a + b, 0) || group.panes.length;
+    const initLeft = weights[leftIdx];
+    const initRight = weights[leftIdx + 1];
+    const pairSum = initLeft + initRight;
+    const minWeight = Math.max(0.15 * sumW, pairSum * 0.18);
+    const startX = e.clientX;
+
+    const onMove = (ev: MouseEvent) => {
+      const deltaWeight = ((ev.clientX - startX) / totalW) * sumW;
+      const nextLeft = Math.max(minWeight, Math.min(pairSum - minWeight, initLeft + deltaWeight));
+      const nextRight = pairSum - nextLeft;
+      setPaneWeights((prev) => ({
+        ...prev,
+        [group.id]: {
+          ...prev[group.id],
+          [leftPane.sessionId]: nextLeft,
+          [rightPane.sessionId]: nextRight,
+        },
+      }));
+    };
+    const cleanup = () => {
+      setDraggingPaneKey(null);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      dragCleanupRef.current = null;
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+  };
 
   return (
     <section
@@ -589,41 +622,43 @@ export function TerminalPanel({
             ) : focusedPane ? (
               <span
                 class="term-pty-tag compat"
-                data-tip="检测到后台 MCP 进程仍为旧版（未重启）。请在 Antigravity 插件管理中重新启用 AGY Studio 或重启应用，即可立即启用真 PTY / iTerm2 Powerlevel10k 终端"
+                data-tip="检测到后台 MCP 进程仍为旧版（未重启）。重启后自动启用真 PTY 终端"
               >
-                兼容模式 · 重启生效 PTY
+                兼容模式
               </span>
             ) : null}
           </span>
-          {groups.map((g, idx) => {
-            const isActive = activeGroup?.id === g.id;
-            const first = g.panes[0];
-            const label =
-              g.panes.length > 1
-                ? `${first?.title || `终端 ${idx + 1}`} (${g.panes.length})`
-                : (first?.title || `终端 ${idx + 1}`);
-            return (
-              <div
-                key={g.id}
-                class={`term-group-tab ${isActive ? 'active' : ''}`}
-                data-tip={`切换到终端组 "${label}" (${first?.cwd || ''})`}
-                onClick={() => onSelectGroup(g.id)}
-              >
-                <span>{label}</span>
-                {g.panes.some((p) => p.running) && <span class="term-run-dot" />}
-                <button
-                  class="tab-icon-btn danger"
-                  data-tip="关闭并删除此终端组"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    for (const p of g.panes) onClosePane(g.id, p.sessionId);
-                  }}
+          {/* Show group pills ONLY when right side-list is collapsed (eliminates duplicate tab row!) */}
+          {!showSideList &&
+            groups.map((g, idx) => {
+              const isActive = activeGroup?.id === g.id;
+              const first = g.panes[0];
+              const label =
+                g.panes.length > 1
+                  ? `${first?.title || `终端 ${idx + 1}`} (${g.panes.length})`
+                  : (first?.title || `终端 ${idx + 1}`);
+              return (
+                <div
+                  key={g.id}
+                  class={`term-group-tab ${isActive ? 'active' : ''}`}
+                  data-tip={`切换到终端组 "${label}" (${first?.cwd || ''})`}
+                  onClick={() => onSelectGroup(g.id)}
                 >
-                  <XIcon size={10} />
-                </button>
-              </div>
-            );
-          })}
+                  <span>{label}</span>
+                  {g.panes.some((p) => p.running) && <span class="term-run-dot" />}
+                  <button
+                    class="tab-icon-btn danger"
+                    data-tip="关闭并删除此终端组"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      for (const p of g.panes) onClosePane(g.id, p.sessionId);
+                    }}
+                  >
+                    <XIcon size={10} />
+                  </button>
+                </div>
+              );
+            })}
         </div>
 
         <div class="terminal-actions">
@@ -634,13 +669,13 @@ export function TerminalPanel({
           >
             <PlusIcon size={13} />
           </button>
-          {activeGroup && (
+          {focusedPane && (
             <button
               class="icon-btn"
-              data-tip="拆分终端（右侧并排新增一个终端）"
-              onClick={() => onSplitTerminal(activeGroup.id, focusedPane?.cwd)}
+              data-tip="清空当前终端屏幕 (⌘K)"
+              onClick={() => clearHandlersRef.current.get(focusedPane.sessionId)?.()}
             >
-              <SplitHIcon size={13} />
+              <span style={{ fontSize: '11px', fontWeight: 600 }}>清</span>
             </button>
           )}
           <button
@@ -655,17 +690,8 @@ export function TerminalPanel({
             data-tip="显示 / 隐藏右侧终端会话树"
             onClick={() => setShowSideList((v) => !v)}
           >
-            <TerminalIcon size={12} />
+            <SidebarToggleIcon size={13} />
           </button>
-          {activeGroup && focusedPane && (
-            <button
-              class="icon-btn"
-              data-tip="删除当前焦点终端"
-              onClick={() => onClosePane(activeGroup.id, focusedPane.sessionId)}
-            >
-              <TrashIcon size={12} />
-            </button>
-          )}
           <button
             class="icon-btn"
             data-tip="隐藏底部终端面板（保留运行进程，⌘J 可随时唤出）"
@@ -695,28 +721,42 @@ export function TerminalPanel({
           ) : (
             groups.map((group) => {
               const isGroupActive = activeGroup?.id === group.id;
+              const groupWeights = paneWeights[group.id] || {};
               return (
                 <div
                   key={group.id}
+                  ref={(el) => {
+                    if (el) groupBodyRefs.current.set(group.id, el);
+                    else groupBodyRefs.current.delete(group.id);
+                  }}
                   class="terminal-body"
                   style={{ display: isGroupActive ? 'flex' : 'none' }}
                 >
-                  {group.panes.map((pane) => (
-                    <XtermPane
-                      key={pane.sessionId}
-                      pane={pane}
-                      isDark={isDark}
-                      visible={visible && isGroupActive}
-                      focused={isGroupActive && group.focusedSessionId === pane.sessionId}
-                      onFocus={() => onFocusPane(group.id, pane.sessionId)}
-                      onSplit={() => onSplitTerminal(group.id, pane.cwd)}
-                      onClose={() => onClosePane(group.id, pane.sessionId)}
-                      onOpenExternal={() => onOpenExternal(pane.cwd)}
-                      onUpdatePane={(updater) => onUpdatePane(pane.sessionId, updater)}
-                      onAttachText={onAttachText}
-                      onCommandFinished={onCommandFinished}
-                      onToast={onToast}
-                    />
+                  {group.panes.map((pane, idx) => (
+                    <>
+                      {idx > 0 && (
+                        <div
+                          key={`resizer:${group.id}:${idx}`}
+                          class={`term-split-resizer ${draggingPaneKey === `${group.id}:${idx - 1}` ? 'dragging' : ''}`}
+                          data-tip="左右拖拽调整拆分终端宽度比例"
+                          onMouseDown={(e) => startPaneSplitResize(e, group, idx - 1)}
+                        />
+                      )}
+                      <XtermPane
+                        key={pane.sessionId}
+                        pane={pane}
+                        flexWeight={groupWeights[pane.sessionId] ?? 1}
+                        isDark={isDark}
+                        visible={visible && isGroupActive}
+                        focused={isGroupActive && group.focusedSessionId === pane.sessionId}
+                        registerClear={registerClear}
+                        onFocus={() => onFocusPane(group.id, pane.sessionId)}
+                        onUpdatePane={(updater) => onUpdatePane(pane.sessionId, updater)}
+                        onAttachText={onAttachText}
+                        onCommandFinished={onCommandFinished}
+                        onToast={onToast}
+                      />
+                    </>
                   ))}
                 </div>
               );
@@ -724,59 +764,66 @@ export function TerminalPanel({
           )}
         </div>
 
-        {/* Cursor-style Right Terminal Session Tree */}
+        {/* Resizable Cursor-style Right Terminal Session Tree */}
         {showSideList && groups.length > 0 && (
-          <aside class="terminal-side-list">
-            {groups.map((g) =>
-              g.panes.map((p, idx) => {
-                const isSelected = activeGroup?.id === g.id && g.focusedSessionId === p.sessionId;
-                const isSplit = g.panes.length > 1;
-                const safeShell = p.shellName || 'zsh';
-                const safeCwd = p.cwd || '';
-                const safeTitle = p.title || safeCwd.split(/[\\/]/).pop() || 'Terminal';
-                const procHint = p.processTitle
-                  ? p.processTitle.split(/\s+/)[0]?.replace(/^.*\//, '') || safeShell
-                  : safeShell;
-                const shortProc = procHint.length > 10 ? safeShell : procHint;
-                return (
-                  <div
-                    key={p.sessionId}
-                    class={`term-side-item ${isSelected ? 'active' : ''}`}
-                    data-tip={`${safeCwd} (${safeShell})`}
-                    onClick={() => {
-                      onSelectGroup(g.id);
-                      onFocusPane(g.id, p.sessionId);
-                    }}
-                  >
-                    {isSplit && (
-                      <span class="term-side-branch">
-                        {idx === 0 ? '┌' : idx === g.panes.length - 1 ? '└' : '├'}
+          <>
+            <div
+              class={`term-side-resizer ${draggingSide ? 'dragging' : ''}`}
+              data-tip="左右拖拽调整右侧终端会话树宽度"
+              onMouseDown={startSideResize}
+            />
+            <aside class="terminal-side-list" style={{ width: `${sideWidth}px` }}>
+              {groups.map((g) =>
+                g.panes.map((p, idx) => {
+                  const isSelected = activeGroup?.id === g.id && g.focusedSessionId === p.sessionId;
+                  const isSplit = g.panes.length > 1;
+                  const safeShell = p.shellName || 'zsh';
+                  const safeCwd = p.cwd || '';
+                  const safeTitle = p.title || safeCwd.split(/[\\/]/).pop() || 'Terminal';
+                  const procHint = p.processTitle
+                    ? p.processTitle.split(/\s+/)[0]?.replace(/^.*\//, '') || safeShell
+                    : safeShell;
+                  const shortProc = procHint.length > 10 ? safeShell : procHint;
+                  return (
+                    <div
+                      key={p.sessionId}
+                      class={`term-side-item ${isSelected ? 'active' : ''}`}
+                      data-tip={`${safeCwd} (${safeShell})`}
+                      onClick={() => {
+                        onSelectGroup(g.id);
+                        onFocusPane(g.id, p.sessionId);
+                      }}
+                    >
+                      {isSplit && (
+                        <span class="term-side-branch">
+                          {idx === 0 ? '┌' : idx === g.panes.length - 1 ? '└' : '├'}
+                        </span>
+                      )}
+                      {p.running ? <span class="term-run-dot" /> : <TerminalIcon size={11} />}
+                      <span class="term-side-proc">{shortProc}</span>
+                      <span class="term-side-dir">{safeTitle}</span>
+                      <span class="term-side-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          class="tab-icon-btn"
+                          data-tip="拆分终端"
+                          onClick={() => onSplitTerminal(g.id, p.cwd)}
+                        >
+                          <SplitHIcon size={10} />
+                        </button>
+                        <button
+                          class="tab-icon-btn danger"
+                          data-tip="删除终端"
+                          onClick={() => onClosePane(g.id, p.sessionId)}
+                        >
+                          <TrashIcon size={10} />
+                        </button>
                       </span>
-                    )}
-                    <TerminalIcon size={11} />
-                    <span class="term-side-proc">{shortProc}</span>
-                    <span class="term-side-dir">{safeTitle}</span>
-                    <span class="term-side-actions" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        class="tab-icon-btn"
-                        data-tip="拆分终端"
-                        onClick={() => onSplitTerminal(g.id, p.cwd)}
-                      >
-                        <SplitHIcon size={10} />
-                      </button>
-                      <button
-                        class="tab-icon-btn danger"
-                        data-tip="删除终端"
-                        onClick={() => onClosePane(g.id, p.sessionId)}
-                      >
-                        <TrashIcon size={10} />
-                      </button>
-                    </span>
-                  </div>
-                );
-              }),
-            )}
-          </aside>
+                    </div>
+                  );
+                }),
+              )}
+            </aside>
+          </>
         )}
       </div>
     </section>

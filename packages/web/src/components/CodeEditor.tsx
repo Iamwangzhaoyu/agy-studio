@@ -120,7 +120,7 @@ export function CodeEditor({
   const [imgLightBg, setImgLightBg] = useState(false);
   const imgDragStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
 
-  // Floating selection action bar (Cursor-style "Add to Chat ⌘L") & editor context menu
+  // Floating selection action bar (Cursor-style "Add to Chat ⌘L") & editor menus
   const [selectionBubble, setSelectionBubble] = useState<{
     x: number;
     y: number;
@@ -129,8 +129,12 @@ export function CodeEditor({
     text: string;
   } | null>(null);
   const [editorCtxMenu, setEditorCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
   const quoteSelectionRef = useRef<() => Promise<void>>(async () => {});
   const sendSelectionRef = useRef<() => Promise<void>>(async () => {});
+  const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
+  const handleFormatRef = useRef<(silent?: boolean) => Promise<string | null>>(async () => null);
+  const imgDragCleanupRef = useRef<(() => void) | null>(null);
 
   const fileName = relPath.split('/').pop() || absPath.split('/').pop() || '';
   const isMarkdown = fileInfo?.language === 'markdown';
@@ -403,11 +407,16 @@ export function CodeEditor({
 
   quoteSelectionRef.current = handleQuoteSelection;
   sendSelectionRef.current = handleSendSelectionToAI;
+  handleSaveRef.current = handleSave;
+  handleFormatRef.current = handleFormat;
 
-  // Close editor context menu on outside click / Escape
+  // Close editor context menu & more menu on outside click / Escape
   useEffect(() => {
-    if (!editorCtxMenu) return;
-    const close = () => setEditorCtxMenu(null);
+    if (!editorCtxMenu && !moreMenuPos) return;
+    const close = () => {
+      setEditorCtxMenu(null);
+      setMoreMenuPos(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
     };
@@ -417,12 +426,21 @@ export function CodeEditor({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [editorCtxMenu]);
+  }, [editorCtxMenu, moreMenuPos]);
+
+  // Cleanup any in-flight image drag window listeners on unmount
+  useEffect(() => {
+    return () => {
+      imgDragCleanupRef.current?.();
+      imgDragCleanupRef.current = null;
+    };
+  }, []);
 
   // Reset floating overlays when switching file
   useEffect(() => {
     setSelectionBubble(null);
     setEditorCtxMenu(null);
+    setMoreMenuPos(null);
   }, [absPath]);
 
   // Mount CodeMirror instance ONCE per file load (settings updates reconfigure compartments without rebuilding!)
@@ -449,7 +467,7 @@ export function CodeEditor({
         {
           key: 'Mod-s',
           run: () => {
-            void handleSave(false);
+            void handleSaveRef.current(false);
             return true;
           },
         },
@@ -463,7 +481,7 @@ export function CodeEditor({
         {
           key: 'Shift-Alt-f',
           run: () => {
-            void handleFormat(false);
+            void handleFormatRef.current(false);
             return true;
           },
         },
@@ -592,6 +610,11 @@ export function CodeEditor({
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
 
+    const onEditorScroll = () => {
+      setSelectionBubble(null);
+    };
+    view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true });
+
     if (jumpLine && jumpLine > 0 && jumpLine <= view.state.doc.lines) {
       const lineObj = view.state.doc.line(jumpLine);
       view.dispatch({
@@ -608,6 +631,7 @@ export function CodeEditor({
     }
 
     return () => {
+      view.scrollDOM.removeEventListener('scroll', onEditorScroll);
       if (lintTimerRef.current) {
         window.clearTimeout(lintTimerRef.current);
         lintTimerRef.current = null;
@@ -666,9 +690,11 @@ export function CodeEditor({
       return;
     }
     let cancelled = false;
-    const rel = absPath.startsWith(repoPath)
-      ? absPath.slice(repoPath.length).replace(/^[\\/]/, '')
-      : relPath;
+    const normRepo = repoPath.replace(/[\\/]+$/, '');
+    const rel =
+      absPath.startsWith(`${normRepo}/`) || absPath.startsWith(`${normRepo}\\`)
+        ? absPath.slice(normRepo.length).replace(/^[\\/]/, '')
+        : relPath;
     void bridge
       .callTool<{ lines: GitBlameLineInfo[] }>('agy_git_blame', { repoPath, relPath: rel })
       .then((res) => {
@@ -756,6 +782,7 @@ export function CodeEditor({
   const handleImageMouseDown = (e: MouseEvent) => {
     if (e.button !== 0 || imgFit) return;
     e.preventDefault();
+    imgDragCleanupRef.current?.();
     setImgDragging(true);
     imgDragStartRef.current = { mx: e.clientX, my: e.clientY, px: imgPan.x, py: imgPan.y };
     const onMove = (ev: MouseEvent) => {
@@ -763,23 +790,34 @@ export function CodeEditor({
       if (!s) return;
       setImgPan({ x: s.px + (ev.clientX - s.mx), y: s.py + (ev.clientY - s.my) });
     };
-    const onUp = () => {
+    const cleanup = () => {
       setImgDragging(false);
       imgDragStartRef.current = null;
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      imgDragCleanupRef.current = null;
     };
+    imgDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
+  };
+
+  const openMoreMenu = (e: MouseEvent) => {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const menuW = 220;
+    const x = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+    const y = Math.min(rect.bottom + 4, window.innerHeight - 210);
+    setMoreMenuPos((prev) => (prev ? null : { x, y }));
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      {/* Breadcrumb & Quick Actions */}
+      {/* Minimal 24-26px Cursor-style Breadcrumb Bar */}
       <div class="editor-toolbar">
         <div class="breadcrumb" data-tip={absPath}>
           <span>{relPath}</span>
-          {dirty && <span style={{ color: 'var(--warning)' }}>● {t(locale, 'unsaved')}</span>}
+          {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
           {settings.errorLens && (diagCount.errors > 0 || diagCount.warnings > 0) && (
             <span
               style={{
@@ -795,99 +833,41 @@ export function CodeEditor({
             </span>
           )}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
-          {!fileInfo?.isBinary && !fileInfo?.tooLarge && (
-            <>
-              <button
-                class="btn-primary"
-                style={{ height: '22px', fontSize: '11px' }}
-                data-tip={t(locale, 'saveTip')}
-                disabled={!dirty || saving}
-                onClick={() => void handleSave(false)}
-              >
-                <span>{saving ? t(locale, 'saving') : t(locale, 'save')}</span>
-                <span class="ed-btn-kbd">(⌘S)</span>
-              </button>
-              <button
-                class="btn-secondary"
-                style={{ height: '22px', fontSize: '11px' }}
-                data-tip={t(locale, 'formatCode')}
-                disabled={formatting}
-                onClick={() => void handleFormat(false)}
-              >
-                <FormatIcon size={12} />
-              </button>
-              <button
-                class="btn-secondary ed-quote-btn"
-                style={{ height: '22px', fontSize: '11px' }}
-                data-tip={t(locale, 'quoteSelection')}
-                onClick={() => void handleQuoteSelection()}
-              >
-                <span>@</span>
-                <span class="ed-btn-label">引用</span>
-                <span class="ed-btn-kbd">⌘L</span>
-              </button>
-              {settings.turboConsoleLog && (
-                <>
-                  <button
-                    class="btn-secondary ed-extra-btn"
-                    style={{ height: '22px', fontSize: '11px' }}
-                    data-tip={t(locale, 'turboLog')}
-                    onClick={() => {
-                      if (viewRef.current && fileInfo) {
-                        insertTurboConsoleLog(viewRef.current, fileInfo.language, fileName);
-                      }
-                    }}
-                  >
-                    Log
-                  </button>
-                  <button
-                    class="btn-secondary ed-extra-btn"
-                    style={{ height: '22px', fontSize: '11px' }}
-                    data-tip={t(locale, 'cleanTurboLogs')}
-                    onClick={() => {
-                      if (viewRef.current) {
-                        const n = removeAllTurboLogs(viewRef.current);
-                        onToast(n > 0 ? `已清理 ${n} 条 Turbo Log` : '当前文件未发现 Turbo Log', 'info');
-                      }
-                    }}
-                  >
-                    清Log
-                  </button>
-                </>
-              )}
-            </>
+        <div class="editor-toolbar-actions">
+          {!fileInfo?.isBinary && !fileInfo?.tooLarge && dirty && (
+            <button
+              class="btn-primary editor-save-pill"
+              data-tip={t(locale, 'saveTip')}
+              disabled={saving}
+              onClick={() => void handleSave(false)}
+            >
+              {saving ? t(locale, 'saving') : t(locale, 'save')}
+            </button>
           )}
           {(isMarkdown || fileInfo?.isImage) && !fileInfo?.isBinary && (
             <button
-              class={`btn-secondary ${previewMode ? 'active' : ''}`}
-              style={{ height: '22px', fontSize: '11px' }}
-              data-tip={t(locale, 'viewPreviewTip')}
+              class={`icon-btn ${previewMode ? 'active' : ''}`}
+              data-tip={previewMode ? t(locale, 'viewSource') : t(locale, 'viewPreviewTip')}
               onClick={() => setPreviewMode(!previewMode)}
             >
-              {previewMode ? t(locale, 'viewSource') : t(locale, 'viewPreview')}
+              <span style={{ fontSize: '11px', fontWeight: 600 }}>{previewMode ? '</>' : '预'}</span>
             </button>
           )}
           {onOpenDiff && repoPath && (
             <button
-              class="btn-secondary"
-              style={{ height: '22px', fontSize: '11px' }}
+              class="icon-btn"
               data-tip={t(locale, 'viewDiffTip')}
               onClick={onOpenDiff}
             >
-              <DiffIcon size={12} />
-              <span class="ed-btn-label">{t(locale, 'viewDiff')}</span>
+              <DiffIcon size={13} />
             </button>
           )}
           <button
-            class="icon-btn"
-            data-tip={t(locale, 'openInNativeView')}
-            onClick={async () => {
-              const ok = await bridge.openInNativeFileView(absPath);
-              if (!ok) onToast('Native fileView unavailable in current surface', 'info');
-            }}
+            class={`icon-btn ${moreMenuPos ? 'active' : ''}`}
+            data-tip="更多操作（格式化 / @引用 / Turbo Log / 原生视图）"
+            onClick={openMoreMenu}
           >
-            <ExternalIcon size={13} />
+            ···
           </button>
         </div>
       </div>
@@ -921,7 +901,13 @@ export function CodeEditor({
         <div class="inline-banner danger">
           <span>{t(locale, 'diskConflictTitle')}</span>
           <div style={{ display: 'flex', gap: '6px' }}>
-            <button class="btn-primary" onClick={() => void loadFile()}>
+            <button
+              class="btn-primary"
+              onClick={async () => {
+                await bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
+                await loadFile(false);
+              }}
+            >
               {t(locale, 'reloadDisk')}
             </button>
             <button
@@ -1176,6 +1162,114 @@ export function CodeEditor({
             >
               <FormatIcon size={13} />
               <span>格式化文档 (⇧⌥F)</span>
+            </button>
+            {settings.turboConsoleLog && (
+              <>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setEditorCtxMenu(null);
+                    if (viewRef.current && fileInfo) {
+                      insertTurboConsoleLog(viewRef.current, fileInfo.language, fileName);
+                    }
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center', fontWeight: 700, fontSize: '10px' }}>L</span>
+                  <span>插入 Turbo Log (⌃⌥L)</span>
+                </button>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setEditorCtxMenu(null);
+                    if (viewRef.current) {
+                      const n = removeAllTurboLogs(viewRef.current);
+                      onToast(n > 0 ? `已清理 ${n} 条 Turbo Log` : '当前文件未发现 Turbo Log', 'info');
+                    }
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center', fontSize: '11px' }}>×</span>
+                  <span>清理全部 Turbo Log</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
+
+      {/* Toolbar More Menu (Portaled to body) */}
+      {moreMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${moreMenuPos.x}px`, top: `${moreMenuPos.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {!fileInfo?.isBinary && !fileInfo?.tooLarge && (
+              <>
+                <button
+                  class="context-menu-item"
+                  disabled={formatting}
+                  onClick={() => {
+                    setMoreMenuPos(null);
+                    void handleFormat(false);
+                  }}
+                >
+                  <FormatIcon size={13} />
+                  <span>格式化文档 (⇧⌥F)</span>
+                </button>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setMoreMenuPos(null);
+                    void handleQuoteSelection();
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
+                  <span>@ 引用到对话 (⌘L)</span>
+                </button>
+                {settings.turboConsoleLog && (
+                  <>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setMoreMenuPos(null);
+                        if (viewRef.current && fileInfo) {
+                          insertTurboConsoleLog(viewRef.current, fileInfo.language, fileName);
+                        }
+                      }}
+                    >
+                      <span style={{ width: '13px', textAlign: 'center', fontWeight: 700, fontSize: '10px' }}>L</span>
+                      <span>插入 Turbo Log (⌃⌥L)</span>
+                    </button>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setMoreMenuPos(null);
+                        if (viewRef.current) {
+                          const n = removeAllTurboLogs(viewRef.current);
+                          onToast(n > 0 ? `已清理 ${n} 条 Turbo Log` : '当前文件未发现 Turbo Log', 'info');
+                        }
+                      }}
+                    >
+                      <span style={{ width: '13px', textAlign: 'center', fontSize: '11px' }}>×</span>
+                      <span>清理全部 Log</span>
+                    </button>
+                  </>
+                )}
+                <div class="context-menu-sep" />
+              </>
+            )}
+            <button
+              class="context-menu-item"
+              onClick={async () => {
+                setMoreMenuPos(null);
+                const ok = await bridge.openInNativeFileView(absPath);
+                if (!ok) onToast('Native fileView unavailable in current surface', 'info');
+              }}
+            >
+              <ExternalIcon size={13} />
+              <span>{t(locale, 'openInNativeView')}</span>
             </button>
           </div>,
           document.body,

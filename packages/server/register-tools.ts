@@ -435,6 +435,8 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const res = state.addOrActivateProject(args.dirPath, args.name);
+        invalidateDiscoveryCache(res.project.id);
+        invalidateWarmCache(res.project.id);
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -532,7 +534,11 @@ export function registerAgyStudioCapabilities(
       },
       _meta: APP_ONLY_META,
     },
-    async (args) => okResult({ state: state.removeProject(args.projectId) }),
+    async (args) => {
+      invalidateDiscoveryCache(args.projectId);
+      invalidateWarmCache(args.projectId);
+      return okResult({ state: state.removeProject(args.projectId) });
+    },
   );
 
   mcp.registerTool(
@@ -540,7 +546,46 @@ export function registerAgyStudioCapabilities(
     {
       description: 'Update user settings',
       inputSchema: {
-        patch: z.record(z.string(), z.unknown()),
+        patch: z
+          .object({
+            locale: z.enum(['zh-CN', 'en-US']).optional(),
+            theme: z.enum(['auto', 'dark', 'light']).optional(),
+            syntaxTheme: z
+              .enum([
+                'github-dark-default',
+                'github-dark-dimmed',
+                'github-light-default',
+                'one-dark-pro',
+                'tokyo-night',
+                'dracula',
+                'monokai-pro',
+                'solarized-light',
+              ])
+              .optional(),
+            fontSize: z.number().int().min(10).max(28).optional(),
+            tabSize: z.number().int().min(2).max(8).optional(),
+            wordWrap: z.boolean().optional(),
+            indentRainbow: z.boolean().optional(),
+            indentGuides: z.boolean().optional(),
+            highlightMatchingTag: z.boolean().optional(),
+            autoCloseTag: z.boolean().optional(),
+            autoRenameTag: z.boolean().optional(),
+            templateStringConverter: z.boolean().optional(),
+            turboConsoleLog: z.boolean().optional(),
+            pathIntellisense: z.boolean().optional(),
+            npmIntellisense: z.boolean().optional(),
+            codeSnippets: z.boolean().optional(),
+            gitBlameInline: z.boolean().optional(),
+            errorLens: z.boolean().optional(),
+            formatOnSave: z.boolean().optional(),
+            hygieneGuard: z.boolean().optional(),
+            diffIgnoreWhitespace: z.boolean().optional(),
+            diffCollapseUnchanged: z.boolean().optional(),
+            diffLayout: z.enum(['split', 'unified']).optional(),
+            changesViewMode: z.enum(['list', 'tree', 'recent']).optional(),
+            autoRevealFile: z.boolean().optional(),
+          })
+          .strict(),
       },
       _meta: APP_ONLY_META,
     },
@@ -610,6 +655,7 @@ export function registerAgyStudioCapabilities(
         compareRef: z.string().optional(),
         twoDot: z.boolean().optional(),
         ignoreWhitespace: z.boolean().optional(),
+        includeWorkingTree: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -695,6 +741,7 @@ export function registerAgyStudioCapabilities(
         relPath: z.string().min(1),
         hunkIndex: z.number().int().min(0),
         action: z.enum(['stage', 'unstage', 'revert']),
+        ignoreWhitespace: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },

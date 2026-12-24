@@ -266,52 +266,58 @@ export function computeProjectRev(project: ProjectTabConfig): string {
       }
     }
 
-    // Quick shallow scan of tracked worktree dir mtimes (depth 2, capped) to detect file edits
-    collectDirMtimes(repo.path, 0, 2, parts, { count: 0, max: 60 });
+    // Bounded BFS scan (depth <= 3, strict stat budget) to detect subdirectory file edits with minimal CPU
+    collectDirMtimesBounded(repo.path, 3, parts, 160);
   }
 
   for (const r of nonGitRoots) {
-    collectDirMtimes(r, 0, 2, parts, { count: 0, max: 40 });
+    collectDirMtimesBounded(r, 3, parts, 80);
   }
 
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
-function collectDirMtimes(
-  dir: string,
-  depth: number,
+function collectDirMtimesBounded(
+  rootDir: string,
   maxDepth: number,
   parts: string[],
-  budget: { count: number; max: number },
+  maxStats: number,
 ): void {
-  if (budget.count >= budget.max) return;
-  try {
-    const st = fs.statSync(dir);
-    parts.push(`d:${dir}:${st.mtimeMs}`);
-    budget.count++;
-  } catch {
-    return;
-  }
-  if (depth >= maxDepth) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (budget.count >= budget.max) break;
-    if (SKIP_DIRS.has(entry.name)) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectDirMtimes(full, depth + 1, maxDepth, parts, budget);
-    } else if (depth === 0) {
-      try {
-        const st = fs.statSync(full);
-        parts.push(`f:${entry.name}:${st.mtimeMs}:${st.size}`);
-        budget.count++;
-      } catch {
-        // ignore
+  let count = 0;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+
+  while (queue.length > 0 && count < maxStats) {
+    const current = queue.shift()!;
+    try {
+      const st = fs.statSync(current.dir);
+      parts.push(`d:${current.dir}:${st.mtimeMs}`);
+      count++;
+    } catch {
+      continue;
+    }
+    if (current.depth >= maxDepth || count >= maxStats) continue;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (count >= maxStats) break;
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const full = path.join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        queue.push({ dir: full, depth: current.depth + 1 });
+      } else if (entry.isFile()) {
+        try {
+          const st = fs.statSync(full);
+          parts.push(`f:${current.depth}:${entry.name}:${st.mtimeMs}:${st.size}`);
+          count++;
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -328,7 +334,8 @@ export async function pickFolderNative(promptTitle = 'Select Project Folder'): P
 }> {
   const platform = process.platform;
   if (platform === 'darwin') {
-    const script = `POSIX path of (choose folder with prompt "${promptTitle.replace(/"/g, '\\"')}")`;
+    const safePrompt = promptTitle.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const script = `POSIX path of (choose folder with prompt "${safePrompt}")`;
     const res = await execSafeBinary('osascript', ['-e', script], process.cwd(), 120000);
     if (res.code === 0 && res.stdout.trim()) {
       return { path: res.stdout.trim().replace(/\/+$/, '') || '/' };
@@ -387,17 +394,20 @@ export async function openTerminalInDir(dirPath: string): Promise<{
   const platform = process.platform;
 
   if (platform === 'darwin') {
+    const itermCandidates = ['/Applications/iTerm.app', path.join(process.env.HOME || '', 'Applications/iTerm.app')];
+    if (itermCandidates.some((p) => fs.existsSync(p))) {
+      const itermRes = await execSafeBinary('open', ['-a', 'iTerm', dirPath], dirPath, 10_000);
+      if (itermRes.code === 0) {
+        return { ok: true, terminal: 'iTerm2' };
+      }
+    }
     const termRes = await execSafeBinary('open', ['-a', 'Terminal', dirPath], dirPath, 10_000);
     if (termRes.code === 0) {
-      return { ok: true, terminal: 'Terminal' };
-    }
-    const itermRes = await execSafeBinary('open', ['-a', 'iTerm', dirPath], dirPath, 10_000);
-    if (itermRes.code === 0) {
-      return { ok: true, terminal: 'iTerm' };
+      return { ok: true, terminal: 'Terminal.app' };
     }
     return {
       ok: false,
-      error: termRes.stderr.trim() || itermRes.stderr.trim() || 'Could not launch macOS Terminal',
+      error: termRes.stderr.trim() || 'Could not launch macOS Terminal',
     };
   }
 

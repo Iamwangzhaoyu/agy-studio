@@ -99,8 +99,23 @@ export function SourceControl({
   const [pendingHygiene, setPendingHygiene] = useState<PendingHygieneCommit | null>(null);
   const [repoError, setRepoError] = useState<RepoErrorBanner | null>(null);
   const branchReqSeqRef = useRef(0);
+  const compareSeqRef = useRef(0);
 
   const repos = snapshot?.repos || [];
+
+  // Close active modals on Escape (#21)
+  useEffect(() => {
+    if (!branchModalRepo && !batchCheckoutOpen && !pendingHygiene) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setBranchModalRepo(null);
+        setBatchCheckoutOpen(false);
+        setPendingHygiene(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [branchModalRepo, batchCheckoutOpen, pendingHygiene]);
 
   // Reset modal/compare state when switching projects
   useEffect(() => {
@@ -135,6 +150,7 @@ export function SourceControl({
   }, [branchModalRepo, modalRepoBranch]);
 
   const runBranchCompare = async (targetRef: string) => {
+    const seq = ++compareSeqRef.current;
     setCompareRef(targetRef);
     const next: Record<string, GitChangedFile[]> = {};
     for (const r of repos) {
@@ -144,16 +160,20 @@ export function SourceControl({
           targetRef,
           includeWorkingTree: true,
         });
+        if (seq !== compareSeqRef.current) return;
         next[r.repo.path] = (res.files || []).map((f) => ({
           ...f,
           repoName: r.repo.name,
           repoColor: r.repo.color,
         }));
       } catch {
+        if (seq !== compareSeqRef.current) return;
         next[r.repo.path] = [];
       }
     }
-    setCompareResults(next);
+    if (seq === compareSeqRef.current) {
+      setCompareResults(next);
+    }
   };
 
   const openBranchModal = async (repoPath: string) => {
@@ -212,7 +232,8 @@ export function SourceControl({
   const handleStage = async (repoPath: string, relPaths: string[]) => {
     setBusyRepo(repoPath);
     try {
-      await bridge.callTool('agy_git_stage', { repoPath, relPaths });
+      const res = await bridge.callTool<GitActionResult>('agy_git_stage', { repoPath, relPaths });
+      if (res && res.ok === false) throw new Error(res.message || res.stderr || '暂存失败');
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -224,7 +245,8 @@ export function SourceControl({
   const handleUnstage = async (repoPath: string, relPaths: string[]) => {
     setBusyRepo(repoPath);
     try {
-      await bridge.callTool('agy_git_unstage', { repoPath, relPaths });
+      const res = await bridge.callTool<GitActionResult>('agy_git_unstage', { repoPath, relPaths });
+      if (res && res.ok === false) throw new Error(res.message || res.stderr || '取消暂存失败');
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -264,7 +286,8 @@ export function SourceControl({
 
   const handleGitignore = async (repoPath: string, pattern: string) => {
     try {
-      await bridge.callTool('agy_git_ignore', { repoPath, pattern });
+      const res = await bridge.callTool<GitActionResult>('agy_git_ignore', { repoPath, pattern });
+      if (res && res.ok === false) throw new Error(res.message || res.stderr || '写入 .gitignore 失败');
       await onRefresh();
       onToast(`已加入 .gitignore: ${pattern}`, 'success');
     } catch (err) {
@@ -877,12 +900,19 @@ export function SourceControl({
                                 confirmLabel: '确认中止',
                                 danger: true,
                                 onConfirm: async () => {
-                                  await bridge.callTool('agy_git_merge_action', {
-                                    repoPath: r.repo.path,
-                                    operation: 'abort',
-                                  });
-                                  await onRefresh();
-                                  onFilesMutated();
+                                  try {
+                                    const res = await bridge.callTool<GitActionResult>('agy_git_merge_action', {
+                                      repoPath: r.repo.path,
+                                      operation: 'abort',
+                                    });
+                                    if (res && res.ok === false) {
+                                      throw new Error(res.message || res.stderr || '中止操作失败');
+                                    }
+                                    await onRefresh();
+                                    onFilesMutated();
+                                  } catch (err) {
+                                    onToast(err instanceof Error ? err.message : String(err), 'error');
+                                  }
                                 },
                               })
                             }
@@ -982,90 +1012,89 @@ export function SourceControl({
                       </div>
                     ) : (
                       <>
-                        <div class="commit-box">
-                          <textarea
-                            class="commit-textarea"
-                            value={msg}
-                            onInput={(e) =>
-                              setCommitMsgs((prev) => ({
-                                ...prev,
-                                [r.repo.path]: (e.target as HTMLTextAreaElement).value,
-                              }))
-                            }
-                            onKeyDown={(e) => {
-                              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                                e.preventDefault();
-                                void executeCommit(r.repo.path, msg);
-                              }
-                            }}
-                            placeholder={t(locale, 'commitPlaceholder')}
-                          />
+                        {(totalCount > 0 || r.repo.mergeState !== 'none') && (
+                          <div class="commit-box">
+                            <div class="commit-textarea-wrap">
+                              <textarea
+                                class="commit-textarea"
+                                value={msg}
+                                onInput={(e) =>
+                                  setCommitMsgs((prev) => ({
+                                    ...prev,
+                                    [r.repo.path]: (e.target as HTMLTextAreaElement).value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void executeCommit(r.repo.path, msg);
+                                  }
+                                }}
+                                placeholder={t(locale, 'commitPlaceholder')}
+                              />
+                              <button
+                                class={`commit-ai-inline-btn ${isAiBusy ? 'border-beam' : ''}`}
+                                data-tip="AI 写 Commit：将当前仓库 Diff 发送给 Antigravity 自动生成规范 Commit 消息"
+                                disabled={totalCount === 0 || isAiBusy}
+                                onClick={() => void handleAIWriteCommit(r)}
+                              >
+                                <SparklesIcon size={12} />
+                              </button>
+                            </div>
 
-                          <div class="sc-commit-actions">
-                            <button
-                              class="btn-success sc-commit-btn"
-                              data-tip="提交已暂存更改（若未暂存则自动暂存全部，⌘+Enter）"
-                              disabled={isBusy || !msg.trim()}
-                              onClick={() => void executeCommit(r.repo.path, msg)}
-                            >
-                              <CheckIcon size={13} />
-                              <span class="sc-commit-label">{t(locale, 'commit')}</span>
-                            </button>
-                            <button
-                              class="btn-secondary sc-icon-action"
-                              data-tip={t(locale, 'commitAndPush')}
-                              disabled={isBusy || !msg.trim()}
-                              onClick={() => void executeCommit(r.repo.path, msg, { pushAfter: true })}
-                            >
-                              <ArrowUpIcon size={12} />
-                            </button>
-                            <button
-                              class="btn-secondary sc-icon-action"
-                              data-tip={t(locale, 'amend')}
-                              disabled={isBusy}
-                              onClick={() =>
-                                onRequestConfirm({
-                                  title: '确认修订上次提交 (Amend)',
-                                  message: `确定将当前更改合并进 "${r.repo.name}" 最近一次提交中吗？这将改写 HEAD 的提交哈希（若已 Push 过远程请注意影响）。`,
-                                  confirmLabel: '确认 Amend',
-                                  danger: true,
-                                  onConfirm: () => executeCommit(r.repo.path, msg, { amend: true }),
-                                })
-                              }
-                            >
-                              <PencilIcon size={12} />
-                            </button>
-                            <button
-                              class="btn-secondary sc-icon-action"
-                              data-tip={t(locale, 'undoCommit')}
-                              disabled={isBusy}
-                              onClick={() => requestUndoCommit(r.repo.path, r.repo.name)}
-                            >
-                              <UndoIcon size={12} />
-                            </button>
+                            <div class="sc-commit-actions">
+                              <button
+                                class="btn-success sc-commit-btn"
+                                data-tip="提交已暂存更改（若未暂存则自动暂存全部，⌘+Enter）"
+                                disabled={isBusy || !msg.trim()}
+                                onClick={() => void executeCommit(r.repo.path, msg)}
+                              >
+                                <CheckIcon size={13} />
+                                <span class="sc-commit-label">{t(locale, 'commit')}</span>
+                              </button>
+                              <button
+                                class="btn-secondary sc-icon-action"
+                                data-tip={t(locale, 'commitAndPush')}
+                                disabled={isBusy || !msg.trim()}
+                                onClick={() => void executeCommit(r.repo.path, msg, { pushAfter: true })}
+                              >
+                                <ArrowUpIcon size={12} />
+                              </button>
+                              <button
+                                class="btn-secondary sc-icon-action"
+                                data-tip={t(locale, 'amend')}
+                                disabled={isBusy}
+                                onClick={() =>
+                                  onRequestConfirm({
+                                    title: '确认修订上次提交 (Amend)',
+                                    message: `确定将当前更改合并进 "${r.repo.name}" 最近一次提交中吗？这将改写 HEAD 的提交哈希（若已 Push 过远程请注意影响）。`,
+                                    confirmLabel: '确认 Amend',
+                                    danger: true,
+                                    onConfirm: () => executeCommit(r.repo.path, msg, { amend: true }),
+                                  })
+                                }
+                              >
+                                <PencilIcon size={12} />
+                              </button>
+                              <button
+                                class="btn-secondary sc-icon-action"
+                                data-tip={t(locale, 'undoCommit')}
+                                disabled={isBusy}
+                                onClick={() => requestUndoCommit(r.repo.path, r.repo.name)}
+                              >
+                                <UndoIcon size={12} />
+                              </button>
+                              <button
+                                class={`btn-secondary sc-icon-action ${isAiBusy ? 'border-beam' : ''}`}
+                                data-tip={t(locale, 'aiReviewNewChat')}
+                                disabled={totalCount === 0 || isAiBusy}
+                                onClick={() => void handleAIReviewRepo(r, true)}
+                              >
+                                <SparklesIcon size={12} />
+                              </button>
+                            </div>
                           </div>
-
-                          <div class="sc-ai-actions">
-                            <button
-                              class={`btn-secondary sc-ai-btn ${isAiBusy ? 'border-beam' : ''}`}
-                              data-tip="AI 写 Commit：将当前仓库 Diff 发送给 Antigravity 自动生成规范 Commit 消息"
-                              disabled={totalCount === 0 || isAiBusy}
-                              onClick={() => void handleAIWriteCommit(r)}
-                            >
-                              <SparklesIcon size={12} />
-                              <span class="sc-ai-label">AI 写 Commit</span>
-                            </button>
-                            <button
-                              class={`btn-secondary sc-ai-btn ${isAiBusy ? 'border-beam' : ''}`}
-                              data-tip={t(locale, 'aiReviewNewChat')}
-                              disabled={totalCount === 0 || isAiBusy}
-                              onClick={() => void handleAIReviewRepo(r, true)}
-                            >
-                              <SparklesIcon size={12} />
-                              <span class="sc-ai-label">Review</span>
-                            </button>
-                          </div>
-                        </div>
+                        )}
 
                         {r.conflicts.length > 0 && (
                           <div>

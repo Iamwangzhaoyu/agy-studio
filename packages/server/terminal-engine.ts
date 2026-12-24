@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { TerminalPollResult, TerminalSessionInfo } from '@shared/types';
-import { assertWithinAllowedRoots, execSafeBinary } from './security';
+import { openTerminalInDir } from './discovery';
+import { assertWithinAllowedRoots } from './security';
 import type { StateStore } from './state';
 
 interface TerminalSession {
@@ -23,6 +25,10 @@ interface TerminalSession {
   baseOffset: number; // total characters evicted from front
   totalChars: number;
   clearVersion: number;
+  clearPending: boolean;
+  oscCarry: string;
+  stdoutDecoder: StringDecoder;
+  stderrDecoder: StringDecoder;
   createdAt: number;
   waiters: Set<() => void>;
 }
@@ -76,6 +82,7 @@ os.close(slave_fd)
 stdin_fd = sys.stdin.fileno()
 stdout_fd = sys.stdout.fileno()
 in_buf = b''
+should_exit = False
 
 def kill_group():
     try:
@@ -166,7 +173,10 @@ while True:
                         pass
             elif line == b'K':
                 kill_group()
+                should_exit = True
                 break
+        if should_exit:
+            break
 
 try:
     os.close(master_fd)
@@ -260,14 +270,6 @@ function detectTerminalFontFamily(): string {
   return fonts.join(', ');
 }
 
-function findMacItermApp(): string | null {
-  if (process.platform !== 'darwin') return null;
-  const candidates = ['/Applications/iTerm.app', path.join(os.homedir(), 'Applications/iTerm.app')];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
-}
 
 export class TerminalEngine {
   private readonly sessions = new Map<string, TerminalSession>();
@@ -326,10 +328,11 @@ export class TerminalEngine {
   }
 
   private extractOscMetadata(sess: TerminalSession, chunk: string): void {
+    const combined = sess.oscCarry + chunk;
     // Parse OSC 7 (current working directory URI emitted by zsh/Oh My Zsh/Powerlevel10k)
     const osc7Re = /\x1b\]7;file:\/\/[^/\x07\x1b]*(\/[^\x07\x1b]*)(?:\x07|\x1b\\)/g;
     let m: RegExpExecArray | null;
-    while ((m = osc7Re.exec(chunk)) !== null) {
+    while ((m = osc7Re.exec(combined)) !== null) {
       try {
         const decoded = decodeURIComponent(m[1]);
         if (decoded && fs.existsSync(decoded) && fs.statSync(decoded).isDirectory()) {
@@ -344,11 +347,26 @@ export class TerminalEngine {
 
     // Parse OSC 0 / OSC 2 window title (often displays running command or short dir)
     const oscTitleRe = /\x1b\][02];([^\x07\x1b]{1,120})(?:\x07|\x1b\\)/g;
-    while ((m = oscTitleRe.exec(chunk)) !== null) {
+    while ((m = oscTitleRe.exec(combined)) !== null) {
       const rawTitle = m[1].trim();
       if (rawTitle) {
         sess.processTitle = rawTitle;
       }
+    }
+
+    // Preserve a trailing incomplete OSC sequence across chunk boundaries
+    const lastEscOsc = combined.lastIndexOf('\x1b]');
+    if (lastEscOsc >= 0) {
+      const tail = combined.slice(lastEscOsc);
+      if (!tail.includes('\x07') && !tail.includes('\x1b\\') && tail.length <= 512) {
+        sess.oscCarry = tail;
+      } else {
+        sess.oscCarry = '';
+      }
+    } else if (combined.endsWith('\x1b')) {
+      sess.oscCarry = '\x1b';
+    } else {
+      sess.oscCarry = '';
     }
   }
 
@@ -384,6 +402,10 @@ export class TerminalEngine {
       baseOffset: 0,
       totalChars: 0,
       clearVersion: 0,
+      clearPending: false,
+      oscCarry: '',
+      stdoutDecoder: new StringDecoder('utf8'),
+      stderrDecoder: new StringDecoder('utf8'),
       createdAt: Date.now(),
       waiters: new Set(),
     };
@@ -416,13 +438,15 @@ export class TerminalEngine {
       sess.running = true;
 
       child.stdout.on('data', (buf: Buffer) => {
-        const text = buf.toString('utf8');
-        this.extractOscMetadata(sess, text);
-        this.appendOutput(sess, text);
+        const text = sess.stdoutDecoder.write(buf);
+        if (text) {
+          this.extractOscMetadata(sess, text);
+          this.appendOutput(sess, text);
+        }
       });
 
       child.stderr.on('data', (buf: Buffer) => {
-        const text = buf.toString('utf8');
+        const text = sess.stderrDecoder.write(buf);
         if (text.trim()) {
           this.appendOutput(sess, text);
         }
@@ -436,6 +460,15 @@ export class TerminalEngine {
       });
 
       child.on('close', (code) => {
+        const tailOut = sess.stdoutDecoder.end();
+        if (tailOut) {
+          this.extractOscMetadata(sess, tailOut);
+          this.appendOutput(sess, tailOut);
+        }
+        const tailErr = sess.stderrDecoder.end();
+        if (tailErr.trim()) {
+          this.appendOutput(sess, tailErr);
+        }
         sess.running = false;
         sess.exitCode = code ?? 0;
         sess.child = null;
@@ -521,7 +554,9 @@ export class TerminalEngine {
       sess.buffer = '';
       sess.baseOffset = sess.totalChars;
       sess.clearVersion++;
+      sess.clearPending = true;
       sess.exitCode = 0;
+      this.notifyWaiters(sess);
       return this.toInfo(sess);
     }
 
@@ -620,7 +655,9 @@ export class TerminalEngine {
     const sess = this.sessions.get(sessionId);
     if (!sess) throw new Error(`Terminal session not found: ${sessionId}`);
 
-    if (sinceSeq <= sess.baseOffset) {
+    if (sess.clearPending || sinceSeq < sess.baseOffset || (sinceSeq === 0 && sess.buffer.length > 0)) {
+      const wasCleared = sess.clearPending || (sinceSeq > 0 && sinceSeq < sess.baseOffset);
+      sess.clearPending = false;
       return {
         id: sess.id,
         cwd: sess.cwd,
@@ -630,7 +667,7 @@ export class TerminalEngine {
         exitCode: sess.exitCode,
         seq: sess.totalChars,
         chunk: sess.buffer,
-        cleared: sinceSeq > 0,
+        cleared: wasCleared,
       };
     }
 
@@ -653,7 +690,7 @@ export class TerminalEngine {
     if (!sess) throw new Error(`Terminal session not found: ${sessionId}`);
 
     const cappedWait = Math.max(0, Math.min(1500, Math.floor(waitMs)));
-    const hasNewData = sinceSeq <= sess.baseOffset ? sess.buffer.length > 0 : sess.totalChars > sinceSeq;
+    const hasNewData = sess.clearPending || (sinceSeq <= sess.baseOffset ? sess.buffer.length > 0 : sess.totalChars > sinceSeq);
     if (hasNewData || cappedWait === 0 || !sess.running) {
       return this.pollOutput(sessionId, sinceSeq);
     }
@@ -741,25 +778,7 @@ export class TerminalEngine {
 
   async openExternalTerminal(dirPath?: string): Promise<{ ok: boolean; appName?: string; error?: string }> {
     const safeCwd = this.resolveSafeCwd(dirPath);
-    if (process.platform === 'darwin') {
-      const iterm = findMacItermApp();
-      if (iterm) {
-        const res = await execSafeBinary('open', ['-a', 'iTerm', safeCwd], safeCwd, 8000);
-        if (res.code === 0) return { ok: true, appName: 'iTerm2' };
-      }
-      const res = await execSafeBinary('open', ['-a', 'Terminal', safeCwd], safeCwd, 8000);
-      if (res.code === 0) return { ok: true, appName: 'Terminal.app' };
-      return { ok: false, error: res.stderr.trim() || 'Could not open iTerm2 or Terminal.app' };
-    }
-    if (process.platform === 'win32') {
-      const res = await execSafeBinary('cmd.exe', ['/c', 'start', 'cmd.exe', '/K', `cd /d "${safeCwd}"`], safeCwd, 8000);
-      return res.code === 0 ? { ok: true, appName: 'cmd.exe' } : { ok: false, error: res.stderr.trim() };
-    }
-    for (const term of ['x-terminal-emulator', 'gnome-terminal', 'konsole', 'xterm']) {
-      const res = await execSafeBinary(term, ['--working-directory', safeCwd], safeCwd, 5000);
-      if (res.code === 0) return { ok: true, appName: term };
-    }
-    return { ok: false, error: 'No external terminal emulator found' };
+    return openTerminalInDir(safeCwd);
   }
 
   disposeAll(): void {

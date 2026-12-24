@@ -44,6 +44,7 @@ const DEDUPE_READ_TOOLS = new Set([
 class AgyBridge {
   private app: App | null = null;
   private connected = false;
+  private initPromise: Promise<void> | null = null;
   private toolResultListeners = new Set<ToolResultHandler>();
   private themeListeners = new Set<ThemeChangeHandler>();
   private stageListeners = new Set<StageHandler>();
@@ -88,10 +89,18 @@ class AgyBridge {
 
   async init(): Promise<void> {
     if (this.connected) return;
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = this.doInit().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  private async doInit(): Promise<void> {
     this.emitStage('引擎已就绪，正在连接 Antigravity 宿主...', 42, 1);
     // Disable autoResize & webMcpBridge to avoid layout thrashing and extra startup probing
     const app = new App(
-      { name: 'AGY Studio', version: '1.2.2' },
+      { name: 'AGY Studio', version: '1.2.0' },
       {},
       { autoResize: false, webMcpBridge: false },
     );

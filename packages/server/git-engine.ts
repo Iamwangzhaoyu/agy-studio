@@ -205,6 +205,29 @@ export class GitEngine {
     return { repo, staged, changes, conflicts };
   }
 
+  private async readGitObjectSafe(
+    cwd: string,
+    spec: string,
+  ): Promise<{ exists: boolean; content: string; isBinary: boolean; tooLarge: boolean }> {
+    const sizeRes = await execGit({ cwd, args: ['cat-file', '-s', spec] });
+    if (sizeRes.code !== 0) {
+      return { exists: false, content: '', isBinary: false, tooLarge: false };
+    }
+    const byteSize = Number(sizeRes.stdout.trim());
+    if (Number.isFinite(byteSize) && byteSize > MAX_EDITABLE_BYTES) {
+      return { exists: true, content: '', isBinary: false, tooLarge: true };
+    }
+    const showRes = await execGit({ cwd, args: ['show', spec] });
+    if (showRes.code !== 0) {
+      return { exists: false, content: '', isBinary: false, tooLarge: false };
+    }
+    const buf = Buffer.from(showRes.stdout, 'utf8');
+    if (showRes.stdout.includes('\0') || isBinaryBuffer(buf)) {
+      return { exists: true, content: '', isBinary: true, tooLarge: false };
+    }
+    return { exists: true, content: showRes.stdout, isBinary: false, tooLarge: false };
+  }
+
   async getFileDiff(params: {
     repoPath: string;
     relPath: string;
@@ -212,6 +235,7 @@ export class GitEngine {
     compareRef?: string;
     twoDot?: boolean;
     ignoreWhitespace?: boolean;
+    includeWorkingTree?: boolean;
   }): Promise<DiffResult> {
     const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
     const gitRel = params.relPath.replace(/\\/g, '/');
@@ -241,20 +265,7 @@ export class GitEngine {
     let editable = params.mode === 'working';
 
     if (params.mode === 'working') {
-      baseRef = ':0 (Index)';
-      if (!isUntracked) {
-        const indexRes = await execGit({ cwd: realRepo, args: ['show', `:${gitRel}`] });
-        if (indexRes.code === 0) {
-          baseContent = indexRes.stdout;
-        } else {
-          const headRes = await execGit({ cwd: realRepo, args: ['show', `HEAD:${gitRel}`] });
-          baseContent = headRes.code === 0 ? headRes.stdout : '';
-          baseRef = 'HEAD';
-        }
-      } else {
-        baseRef = '(New File)';
-      }
-
+      baseRef = isUntracked ? '(New File)' : ':0 (Index)';
       if (fs.existsSync(absPath)) {
         const st = fs.statSync(absPath);
         mtimeMs = st.mtimeMs;
@@ -275,17 +286,39 @@ export class GitEngine {
         isDeleted = true;
         editable = false;
       }
+
+      if (!isUntracked && !isBinary && !tooLarge) {
+        const idxObj = await this.readGitObjectSafe(realRepo, `:${gitRel}`);
+        if (idxObj.exists) {
+          if (idxObj.tooLarge) { tooLarge = true; editable = false; modifiedContent = ''; }
+          else if (idxObj.isBinary) { isBinary = true; editable = false; modifiedContent = ''; }
+          else baseContent = idxObj.content;
+        } else {
+          const headObj = await this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`);
+          baseRef = 'HEAD';
+          if (headObj.tooLarge) { tooLarge = true; editable = false; modifiedContent = ''; }
+          else if (headObj.isBinary) { isBinary = true; editable = false; modifiedContent = ''; }
+          else baseContent = headObj.content;
+        }
+      }
     } else if (params.mode === 'staged') {
       baseRef = 'HEAD';
-      const headRes = await execGit({ cwd: realRepo, args: ['show', `HEAD:${gitRel}`] });
-      baseContent = headRes.code === 0 ? headRes.stdout : '';
-      const idxRes = await execGit({ cwd: realRepo, args: ['show', `:${gitRel}`] });
-      modifiedContent = idxRes.code === 0 ? idxRes.stdout : '';
-      isDeleted = idxRes.code !== 0;
       editable = false;
-      sha256 = crypto.createHash('sha256').update(modifiedContent).digest('hex');
+      const [headObj, idxObj] = await Promise.all([
+        this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`),
+        this.readGitObjectSafe(realRepo, `:${gitRel}`),
+      ]);
+      if (headObj.tooLarge || idxObj.tooLarge) {
+        tooLarge = true;
+      } else if (headObj.isBinary || idxObj.isBinary) {
+        isBinary = true;
+      } else {
+        baseContent = headObj.content;
+        modifiedContent = idxObj.content;
+        isDeleted = !idxObj.exists;
+        sha256 = crypto.createHash('sha256').update(modifiedContent).digest('hex');
+      }
     } else {
-      // Compare against another branch/ref (e.g. main)
       const ref = params.compareRef || 'main';
       if (params.twoDot) {
         baseRef = ref;
@@ -293,26 +326,43 @@ export class GitEngine {
         const mb = await execGit({ cwd: realRepo, args: ['merge-base', ref, 'HEAD'] });
         baseRef = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : ref;
       }
-      const baseRes = await execGit({ cwd: realRepo, args: ['show', `${baseRef}:${gitRel}`] });
-      baseContent = baseRes.code === 0 ? baseRes.stdout : '';
-
-      if (fs.existsSync(absPath)) {
-        const st = fs.statSync(absPath);
-        mtimeMs = st.mtimeMs;
-        if (st.size > MAX_EDITABLE_BYTES) {
-          tooLarge = true;
-        } else {
-          const buf = fs.readFileSync(absPath);
-          if (isBinaryBuffer(buf)) {
-            isBinary = true;
+      const useWorktree = params.includeWorkingTree !== false;
+      if (useWorktree) {
+        if (fs.existsSync(absPath)) {
+          const st = fs.statSync(absPath);
+          mtimeMs = st.mtimeMs;
+          if (st.size > MAX_EDITABLE_BYTES) {
+            tooLarge = true;
           } else {
-            modifiedContent = buf.toString('utf8');
-            sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-            editable = true;
+            const buf = fs.readFileSync(absPath);
+            if (isBinaryBuffer(buf)) {
+              isBinary = true;
+            } else {
+              modifiedContent = buf.toString('utf8');
+              sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+              editable = true;
+            }
           }
+        } else {
+          isDeleted = true;
         }
       } else {
-        isDeleted = true;
+        editable = false;
+        const headObj = await this.readGitObjectSafe(realRepo, `HEAD:${gitRel}`);
+        if (headObj.tooLarge) tooLarge = true;
+        else if (headObj.isBinary) isBinary = true;
+        else if (headObj.exists) {
+          modifiedContent = headObj.content;
+          sha256 = crypto.createHash('sha256').update(modifiedContent).digest('hex');
+        } else {
+          isDeleted = true;
+        }
+      }
+      if (!isBinary && !tooLarge) {
+        const baseObj = await this.readGitObjectSafe(realRepo, `${baseRef}:${gitRel}`);
+        if (baseObj.tooLarge) { tooLarge = true; editable = false; modifiedContent = ''; }
+        else if (baseObj.isBinary) { isBinary = true; editable = false; modifiedContent = ''; }
+        else baseContent = baseObj.content;
       }
     }
 
@@ -515,12 +565,14 @@ export class GitEngine {
     relPath: string;
     hunkIndex: number;
     action: 'stage' | 'unstage' | 'revert';
+    ignoreWhitespace?: boolean;
   }): Promise<GitActionResult> {
     const realRepo = this.ensureRepoAllowed(params.repoPath);
     const gitRel = params.relPath.replace(/\\/g, '/');
 
     return this.queue.enqueue(realRepo, async () => {
       const diffArgs = ['diff', '--unified=3', '--no-color'];
+      if (params.ignoreWhitespace) diffArgs.push('-w');
       if (params.action === 'unstage') diffArgs.push('--cached');
       diffArgs.push('--', gitRel);
 
@@ -560,14 +612,16 @@ export class GitEngine {
   }): Promise<{ ok: boolean; content?: string; remainingConflicts?: number; error?: string }> {
     const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
     return this.queue.enqueue(realRepo, async () => {
-      const content = fs.readFileSync(absPath, 'utf8');
-      const blocks = parseConflictBlocks(content);
+      const rawContent = fs.readFileSync(absPath, 'utf8');
+      const eol = rawContent.includes('\r\n') ? '\r\n' : '\n';
+      const normalized = rawContent.replace(/\r\n/g, '\n');
+      const blocks = parseConflictBlocks(normalized);
       const target = blocks[params.blockIndex];
       if (!target) {
         return { ok: false, error: `Conflict block #${params.blockIndex} not found.` };
       }
 
-      const lines = content.split('\n');
+      const lines = normalized.split('\n');
       let replacement = '';
       if (params.choice === 'current') replacement = target.currentContent;
       else if (params.choice === 'incoming') replacement = target.incomingContent;
@@ -577,7 +631,7 @@ export class GitEngine {
 
       const replacementLines = replacement === '' ? [] : replacement.split('\n');
       lines.splice(target.startLine - 1, target.endLine - target.startLine + 1, ...replacementLines);
-      const nextContent = lines.join('\n');
+      const nextContent = lines.join(eol);
       fs.writeFileSync(absPath, nextContent, 'utf8');
       this.state.clearDraft(absPath);
 
@@ -617,12 +671,25 @@ export class GitEngine {
     const scanWorktree = stagedFiles.length === 0 && includeWorkingTreeIfNoStaged;
 
     let filesToSizeCheck = stagedFiles;
+    const untrackedFiles: string[] = [];
     if (scanWorktree) {
       const wtList = await execGit({ cwd: realRepo, args: ['status', '--porcelain=v1', '-z', '-uall'] });
-      filesToSizeCheck = wtList.stdout
-        .split('\0')
-        .filter((t) => t.length > 3)
-        .map((t) => t.slice(3));
+      const tokens = wtList.stdout.split('\0');
+      filesToSizeCheck = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok.length <= 3) continue;
+        const xy = tok.slice(0, 2);
+        const rel = tok.slice(3);
+        if (rel) {
+          filesToSizeCheck.push(rel);
+          if (xy === '??') untrackedFiles.push(rel);
+        }
+        // In `git status --porcelain=v1 -z`, renames/copies emit a second NUL-terminated origPath token
+        if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+          i++;
+        }
+      }
     }
 
     // 1. Large file check (> 5MB)
@@ -643,6 +710,56 @@ export class GitEngine {
       }
     }
 
+    const secretPatterns: Array<{ label: string; regex: RegExp }> = [
+      { label: 'Private Key', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+      { label: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
+      { label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9_]{24,}\b/ },
+      { label: 'OpenAI/Anthropic Key', regex: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/ },
+      { label: 'Google API Key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+      { label: 'Generic Secret Assignment', regex: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|password)\s*[:=]\s*['"][A-Za-z0-9_/+=-]{16,}['"]/i },
+    ];
+    const debugPattern = /\b(debugger;|console\.log\(|pdb\.set_trace\(|breakpoint\(\))/;
+    const conflictPattern = /^(<{7}\s|={7}$|>{7}\s)/;
+
+    const inspectLine = (file: string, lineNum: number, rawText: string) => {
+      if (issues.length >= 50) return;
+      const text = rawText.replace(/\r$/, '');
+      if (conflictPattern.test(text)) {
+        issues.push({
+          severity: 'error',
+          kind: 'conflict-marker',
+          file,
+          line: lineNum,
+          message: 'Unresolved Git conflict marker detected',
+          snippet: text.trim().slice(0, 80),
+        });
+        return;
+      }
+      for (const pat of secretPatterns) {
+        if (pat.regex.test(text)) {
+          issues.push({
+            severity: 'error',
+            kind: 'secret',
+            file,
+            line: lineNum,
+            message: `Possible ${pat.label} in staged changes`,
+            snippet: text.trim().slice(0, 60) + '…',
+          });
+          break;
+        }
+      }
+      if (debugPattern.test(text) && !file.includes('.test.') && !file.includes('.spec.')) {
+        issues.push({
+          severity: 'warning',
+          kind: 'debug-statement',
+          file,
+          line: lineNum,
+          message: 'Debug statement detected (console.log / debugger / breakpoint)',
+          snippet: text.trim().slice(0, 80),
+        });
+      }
+    };
+
     // 2. Scan added lines in staged diff (or working tree diff when auto-staging on commit)
     const diffRes = await execGit({
       cwd: realRepo,
@@ -654,21 +771,9 @@ export class GitEngine {
       let currentFile = '';
       let currentLine = 0;
 
-      const secretPatterns: Array<{ label: string; regex: RegExp }> = [
-        { label: 'Private Key', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
-        { label: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
-        { label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9_]{24,}\b/ },
-        { label: 'OpenAI/Anthropic Key', regex: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/ },
-        { label: 'Google API Key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-        { label: 'Generic Secret Assignment', regex: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|password)\s*[:=]\s*['"][A-Za-z0-9_/+=-]{16,}['"]/i },
-      ];
-
-      const debugPattern = /\b(debugger;|console\.log\(|pdb\.set_trace\(|breakpoint\(\))/;
-      const conflictPattern = /^(<{7}\s|={7}$|>{7}\s)/;
-
       for (const rawLine of diffRes.stdout.split('\n')) {
         if (rawLine.startsWith('+++ b/')) {
-          currentFile = rawLine.slice(6);
+          currentFile = rawLine.slice(6).replace(/\r$/, '');
           continue;
         }
         const hunkMatch = rawLine.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
@@ -678,44 +783,28 @@ export class GitEngine {
         }
         if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
           currentLine++;
-          const text = rawLine.slice(1);
+          inspectLine(currentFile, currentLine, rawLine.slice(1));
+        }
+      }
+    }
 
-          if (conflictPattern.test(text)) {
-            issues.push({
-              severity: 'error',
-              kind: 'conflict-marker',
-              file: currentFile,
-              line: currentLine,
-              message: 'Unresolved Git conflict marker detected',
-              snippet: text.trim().slice(0, 80),
-            });
-            continue;
+    // 3. When auto-staging working tree, also scan untracked text files (not covered by `git diff`)
+    if (scanWorktree && untrackedFiles.length > 0 && issues.length < 50) {
+      const MAX_UNTRACKED_SCAN_BYTES = 512 * 1024;
+      for (const rel of untrackedFiles) {
+        if (issues.length >= 50) break;
+        const abs = path.join(realRepo, rel);
+        try {
+          const st = fs.statSync(abs);
+          if (!st.isFile() || st.size > MAX_UNTRACKED_SCAN_BYTES) continue;
+          const buf = fs.readFileSync(abs);
+          if (isBinaryBuffer(buf)) continue;
+          const lines = buf.toString('utf8').split('\n');
+          for (let idx = 0; idx < lines.length && issues.length < 50; idx++) {
+            inspectLine(rel, idx + 1, lines[idx]);
           }
-
-          for (const pat of secretPatterns) {
-            if (pat.regex.test(text)) {
-              issues.push({
-                severity: 'error',
-                kind: 'secret',
-                file: currentFile,
-                line: currentLine,
-                message: `Possible ${pat.label} in staged changes`,
-                snippet: text.trim().slice(0, 60) + '…',
-              });
-              break;
-            }
-          }
-
-          if (debugPattern.test(text) && !currentFile.includes('.test.') && !currentFile.includes('.spec.')) {
-            issues.push({
-              severity: 'warning',
-              kind: 'debug-statement',
-              file: currentFile,
-              line: currentLine,
-              message: 'Debug statement detected (console.log / debugger / breakpoint)',
-              snippet: text.trim().slice(0, 80),
-            });
-          }
+        } catch {
+          // ignore unreadable files
         }
       }
     }
@@ -889,8 +978,16 @@ export class GitEngine {
     return this.queue.enqueue(realRepo, async () => {
       const curBranchRes = await execGit({ cwd: realRepo, args: ['rev-parse', '--abbrev-ref', 'HEAD'] });
       const curBranch = curBranchRes.stdout.trim();
+      let remoteName = 'origin';
+      if (setUpstream && curBranch && curBranch !== 'HEAD') {
+        const remotesRes = await execGit({ cwd: realRepo, args: ['remote'] });
+        const remotes = remotesRes.stdout.split('\n').map((r) => r.trim()).filter(Boolean);
+        if (remotes.length > 0 && !remotes.includes('origin')) {
+          remoteName = remotes[0];
+        }
+      }
       const args = setUpstream && curBranch && curBranch !== 'HEAD'
-        ? ['push', '-u', 'origin', curBranch]
+        ? ['push', '-u', remoteName, curBranch]
         : ['push'];
       const res = await execGit({ cwd: realRepo, args, timeoutMs: 60000 });
       if (res.code === 0) return { ok: true, stdout: res.stdout, branch: curBranch };
@@ -956,11 +1053,11 @@ export class GitEngine {
 
   async getStagedSummaryForAI(repoPath: string): Promise<{ diff: string; files: string[]; truncated: boolean }> {
     const realRepo = this.ensureRepoAllowed(repoPath);
-    let diffRes = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--no-color'] });
+    let diffRes = await execGit({ cwd: realRepo, args: ['-c', 'core.quotepath=false', 'diff', '--cached', '--no-color'] });
     if (!diffRes.stdout.trim()) {
-      diffRes = await execGit({ cwd: realRepo, args: ['diff', '--no-color'] });
+      diffRes = await execGit({ cwd: realRepo, args: ['-c', 'core.quotepath=false', 'diff', '--no-color'] });
     }
-    const statRes = await execGit({ cwd: realRepo, args: ['status', '--short'] });
+    const statRes = await execGit({ cwd: realRepo, args: ['-c', 'core.quotepath=false', 'status', '--short'] });
     const files = statRes.stdout
       .split('\n')
       .map((l) => l.trim())
@@ -1106,7 +1203,7 @@ export function buildSingleHunkPatch(fullDiff: string, hunkIndex: number): strin
 }
 
 export function parseConflictBlocks(content: string): ConflictBlock[] {
-  const lines = content.split('\n');
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
   const blocks: ConflictBlock[] = [];
   let i = 0;
 

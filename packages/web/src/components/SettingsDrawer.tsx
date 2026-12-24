@@ -1,3 +1,4 @@
+import { useEffect } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type {
   EditorFeatureSettings,
@@ -48,6 +49,14 @@ export function SettingsDrawer({
   onRemoveRoot,
   onClose,
 }: Props): JSX.Element {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   return (
     <div class="drawer-backdrop" onClick={onClose}>
       <div class="drawer-panel" onClick={(e) => e.stopPropagation()}>
@@ -123,12 +132,14 @@ export function SettingsDrawer({
                 type="number"
                 class="sc-input"
                 style={{ width: '76px' }}
-                min={11}
-                max={20}
+                min={10}
+                max={28}
                 value={settings.fontSize}
-                onChange={(e) =>
-                  onUpdateSettings({ fontSize: Number((e.target as HTMLInputElement).value) || 13 })
-                }
+                onChange={(e) => {
+                  const raw = Number((e.target as HTMLInputElement).value);
+                  const clamped = Number.isFinite(raw) ? Math.min(28, Math.max(10, Math.round(raw))) : 13;
+                  onUpdateSettings({ fontSize: clamped });
+                }}
               />
             </div>
           </div>
