@@ -51,6 +51,7 @@ export interface EditorFeatureSettings {
   changesViewMode: ChangesViewMode;
   autoRevealFile: boolean;
   autoSave: boolean;
+  stickyScroll: boolean;
 }
 
 export const DEFAULT_SETTINGS: EditorFeatureSettings = {
@@ -81,13 +82,27 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   changesViewMode: 'list',
   autoRevealFile: true,
   autoSave: false,
+  stickyScroll: true,
 };
+
+export interface RecentProjectEntry {
+  name: string;
+  roots: string[];
+  closedAt: number;
+}
+
+export interface ProjectSessionState {
+  openTabs: string[];
+  activeTabPath?: string | null;
+}
 
 export interface PersistedState {
   version: number;
   projects: ProjectTabConfig[];
   activeProjectId: string | null;
   settings: EditorFeatureSettings;
+  recentProjects?: RecentProjectEntry[];
+  projectSessions?: Record<string, ProjectSessionState>;
 }
 
 export interface RepoInfo {
@@ -154,6 +169,7 @@ export interface FileTreeNode {
   gitStatus?: GitFileStatusCode;
   children?: FileTreeNode[];
   size?: number;
+  mtimeMs?: number;
 }
 
 export interface FileReadResult {
@@ -363,11 +379,13 @@ export interface DefinitionLocation {
   col: number;
   preview: string;
   docComment?: string;
+  contextLines?: Array<{ line: number; text: string }>;
 }
 
 export interface DefinitionResult {
   locations: DefinitionLocation[];
   symbol?: string;
+  mode?: 'definition' | 'references';
 }
 
 export interface SymbolItem {

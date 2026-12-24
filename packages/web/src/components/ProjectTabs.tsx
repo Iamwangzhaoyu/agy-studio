@@ -28,6 +28,7 @@ interface Props {
   onToggleThemeReveal: (e: MouseEvent) => void;
   onSelectProject: (id: string) => void;
   onCloseProject: (id: string) => void;
+  onReorderProjects?: (projectIds: string[]) => void;
   onAttachProject: (project: ProjectTabConfig) => void;
   onOpenAddModal: () => void;
   onOpenQuickOpen: () => void;
@@ -52,12 +53,15 @@ export function ProjectTabs({
   onToggleThemeReveal,
   onSelectProject,
   onCloseProject,
+  onReorderProjects,
   onAttachProject,
   onOpenAddModal,
   onOpenQuickOpen,
   onOpenSettings,
 }: Props): JSX.Element {
   const [aiOpen, setAiOpen] = useState(false);
+  const [dragProjectId, setDragProjectId] = useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!aiOpen) return;
@@ -98,17 +102,42 @@ export function ProjectTabs({
           return (
             <div
               key={p.id}
-              class={`project-tab ${active ? 'active' : ''}`}
+              class={`project-tab ${active ? 'active' : ''} ${dropTargetId === p.id ? 'drop-target' : ''}`}
               draggable
               onDragStart={(e) => {
                 setInternalDragActive(true);
+                setDragProjectId(p.id);
                 e.dataTransfer?.setData('text/plain', p.roots.join('\n'));
                 e.dataTransfer?.setData(
                   AGY_DRAG_MIME,
                   JSON.stringify({ source: 'project', projectId: p.id, roots: p.roots }),
                 );
               }}
-              onDragEnd={() => setInternalDragActive(false)}
+              onDragOver={(e) => {
+                if (!dragProjectId || dragProjectId === p.id) return;
+                e.preventDefault();
+                setDropTargetId(p.id);
+              }}
+              onDragLeave={() => {
+                if (dropTargetId === p.id) setDropTargetId(null);
+              }}
+              onDrop={(e) => {
+                setDropTargetId(null);
+                if (!dragProjectId || dragProjectId === p.id || !onReorderProjects) return;
+                e.preventDefault();
+                const ids = projects.map((x) => x.id).filter((id) => id !== dragProjectId);
+                const targetIdx = ids.indexOf(p.id);
+                if (targetIdx >= 0) {
+                  ids.splice(targetIdx, 0, dragProjectId);
+                  onReorderProjects(ids);
+                }
+                setDragProjectId(null);
+              }}
+              onDragEnd={() => {
+                setInternalDragActive(false);
+                setDragProjectId(null);
+                setDropTargetId(null);
+              }}
               onClick={() => onSelectProject(p.id)}
               data-tip={`项目: ${p.name}\n路径: ${p.roots.join('\n')}`}
             >

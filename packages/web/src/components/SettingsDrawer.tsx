@@ -1,4 +1,4 @@
-import { useEffect } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type {
   EditorFeatureSettings,
@@ -9,6 +9,7 @@ import type {
 } from '@shared/types';
 import { t, type I18nKey } from '../i18n';
 import { SYNTAX_THEME_LIST } from '../theme';
+import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { PlusIcon, SettingsIcon, XIcon } from './Icons';
 
 interface Props {
@@ -16,6 +17,8 @@ interface Props {
   settings: EditorFeatureSettings;
   activeProject: ProjectTabConfig | null;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
+  onResetSettings?: () => Promise<void>;
+  onRequestConfirm?: (req: ConfirmDialogRequest) => void;
   onAddRoot: () => void;
   onRemoveRoot: (dirPath: string) => void;
   onClose: () => void;
@@ -40,6 +43,7 @@ const FEATURE_TOGGLES: Array<{ key: keyof EditorFeatureSettings; label: I18nKey 
   { key: 'autoRevealFile', label: 'featAutoReveal' },
   { key: 'autoSave', label: 'featAutoSave' as I18nKey },
   { key: 'trimTrailingWhitespace', label: 'featTrimTrailingWhitespace' as I18nKey },
+  { key: 'stickyScroll', label: 'featStickyScroll' as I18nKey },
 ];
 
 export function SettingsDrawer({
@@ -47,10 +51,17 @@ export function SettingsDrawer({
   settings,
   activeProject,
   onUpdateSettings,
+  onResetSettings,
+  onRequestConfirm,
   onAddRoot,
   onRemoveRoot,
   onClose,
 }: Props): JSX.Element {
+  const [filterText, setFilterText] = useState('');
+  const q = filterText.trim().toLowerCase();
+  const filteredToggles = q
+    ? FEATURE_TOGGLES.filter((item) => t(locale, item.label).toLowerCase().includes(q) || String(item.key).toLowerCase().includes(q))
+    : FEATURE_TOGGLES;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -73,6 +84,13 @@ export function SettingsDrawer({
         </div>
 
         <div class="modal-body" style={{ flex: 1 }}>
+          <input
+            class="sc-input"
+            style={{ marginBottom: '10px' }}
+            value={filterText}
+            onInput={(e) => setFilterText((e.target as HTMLInputElement).value)}
+            placeholder={locale === 'zh-CN' ? '搜索设置项...' : 'Filter settings...'}
+          />
           <div class="settings-section-title">
             {locale === 'zh-CN' ? '外观与编辑器' : 'Appearance & Editor'}
           </div>
@@ -148,7 +166,7 @@ export function SettingsDrawer({
 
           <div class="settings-section-title">{t(locale, 'cursorFeatures')}</div>
           <div class="settings-card">
-            {FEATURE_TOGGLES.map((item) => {
+            {filteredToggles.map((item) => {
               const checked = Boolean(settings[item.key]);
               return (
                 <label key={item.key} class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
@@ -218,6 +236,28 @@ export function SettingsDrawer({
                   )}
                 </div>
               ))}
+            </div>
+          )}
+          {onResetSettings && (
+            <div style={{ marginTop: '14px', paddingTop: '10px', borderTop: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                class="btn-danger"
+                onClick={() => {
+                  if (onRequestConfirm) {
+                    onRequestConfirm({
+                      title: '确认恢复默认设置',
+                      message: '确定将所有外观与编辑器设置恢复为出厂默认值吗？',
+                      confirmLabel: '恢复默认',
+                      danger: true,
+                      onConfirm: onResetSettings,
+                    });
+                  } else {
+                    void onResetSettings();
+                  }
+                }}
+              >
+                恢复默认设置
+              </button>
             </div>
           )}
         </div>

@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale, SymbolItem } from '@shared/types';
 import { bridge } from '../api';
 import { t } from '../i18n';
 import { FileIcon } from './Icons';
 
-interface QuickFileItem {
+export interface QuickFileItem {
   absPath: string;
   relPath: string;
   repoPath?: string;
@@ -25,27 +25,86 @@ interface Props {
   locale: Locale;
   projectId: string;
   activeFilePath?: string | null;
+  mruPaths?: string[];
   initialPrefix?: string;
   commands?: QuickCommandItem[];
   onClose: () => void;
   onSelect: (item: QuickFileItem) => void;
+  onSelectSplit?: (item: QuickFileItem, direction: 'horizontal' | 'vertical') => void;
   onJumpLine?: (line: number) => void;
+}
+
+interface FuzzyResult {
+  score: number;
+  indices: number[];
+}
+
+export function fuzzyMatch(pattern: string, target: string): FuzzyResult | null {
+  const p = pattern.toLowerCase();
+  const s = target.toLowerCase();
+  if (!p) return { score: 0, indices: [] };
+  let pi = 0;
+  let score = 0;
+  let prevIdx = -1;
+  const indices: number[] = [];
+  const lastSlash = target.lastIndexOf('/');
+
+  for (let si = 0; si < s.length && pi < p.length; si++) {
+    if (s[si] === p[pi]) {
+      indices.push(si);
+      score += 10;
+      if (prevIdx === si - 1) score += 12; // consecutive bonus
+      if (si === 0 || '/_- .'.includes(target[si - 1]) || (target[si] >= 'A' && target[si] <= 'Z')) {
+        score += 15; // word boundary / camelCase bonus
+      }
+      if (si > lastSlash) score += 8; // filename match bonus
+      prevIdx = si;
+      pi++;
+    }
+  }
+  if (pi < p.length) return null;
+  score -= Math.min(30, target.length - p.length);
+  return { score, indices };
+}
+
+function renderHighlighted(text: string, indices?: number[]): JSX.Element {
+  if (!indices || indices.length === 0) return <>{text}</>;
+  const set = new Set(indices);
+  const parts: JSX.Element[] = [];
+  let buf = '';
+  let inHl = false;
+  for (let i = 0; i < text.length; i++) {
+    const hl = set.has(i);
+    if (hl !== inHl && buf) {
+      parts.push(inHl ? <strong key={i} class="qo-hl">{buf}</strong> : <span key={i}>{buf}</span>);
+      buf = '';
+    }
+    inHl = hl;
+    buf += text[i];
+  }
+  if (buf) {
+    parts.push(inHl ? <strong key="end" class="qo-hl">{buf}</strong> : <span key="end">{buf}</span>);
+  }
+  return <>{parts}</>;
 }
 
 export function QuickOpen({
   locale,
   projectId,
   activeFilePath,
+  mruPaths = [],
   initialPrefix = '',
   commands = [],
   onClose,
   onSelect,
+  onSelectSplit,
   onJumpLine,
 }: Props): JSX.Element {
   const [files, setFiles] = useState<QuickFileItem[]>([]);
   const [symbols, setSymbols] = useState<SymbolItem[]>([]);
   const [query, setQuery] = useState(initialPrefix);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
 
   const trimmed = query.trimStart();
   const mode: 'file' | 'symbol' | 'line' | 'cmd' = trimmed.startsWith('>')
@@ -73,30 +132,72 @@ export function QuickOpen({
 
   const rawBody = mode === 'file' ? trimmed : trimmed.slice(1).trim();
   const lineTargetMatch = mode === 'file' ? /^(.+?):(\d+)$/.exec(rawBody) : null;
-  const fileFilter = (lineTargetMatch ? lineTargetMatch[1] : rawBody).toLowerCase();
+  const fileFilter = (lineTargetMatch ? lineTargetMatch[1] : rawBody).trim();
   const explicitLine = lineTargetMatch ? Number(lineTargetMatch[2]) : undefined;
-  const terms = fileFilter.split(/\s+/).filter(Boolean);
 
-  const filteredFiles =
-    mode === 'file'
-      ? files
-          .filter((f) => {
-            if (terms.length === 0) return true;
-            const hay = `${f.repoName}/${f.relPath}`.toLowerCase();
-            return terms.every((term) => hay.includes(term));
-          })
-          .slice(0, 50)
-      : [];
+  const mruRank = useMemo(() => {
+    const map = new Map<string, number>();
+    mruPaths.forEach((p, idx) => map.set(p, idx));
+    return map;
+  }, [mruPaths]);
 
-  const filteredSymbols =
-    mode === 'symbol'
-      ? symbols.filter((s) => !rawBody || s.name.toLowerCase().includes(rawBody.toLowerCase())).slice(0, 60)
-      : [];
+  const filteredFiles = useMemo(() => {
+    if (mode !== 'file') return [];
+    if (!fileFilter) {
+      return [...files]
+        .sort((a, b) => {
+          const ra = mruRank.has(a.absPath) ? mruRank.get(a.absPath)! : 99999;
+          const rb = mruRank.has(b.absPath) ? mruRank.get(b.absPath)! : 99999;
+          if (ra !== rb) return ra - rb;
+          return a.relPath.localeCompare(b.relPath);
+        })
+        .slice(0, 60)
+        .map((item) => ({ item, nameIndices: [] as number[], pathIndices: [] as number[] }));
+    }
+    const compactPattern = fileFilter.replace(/\s+/g, '');
+    const scored: Array<{ item: QuickFileItem; score: number; nameIndices: number[]; pathIndices: number[] }> = [];
+    for (const item of files) {
+      const name = item.relPath.split('/').pop() || item.relPath;
+      const fullPath = `${item.repoName}/${item.relPath}`;
+      const mName = fuzzyMatch(compactPattern, name);
+      const mPath = fuzzyMatch(compactPattern, fullPath);
+      if (!mName && !mPath) continue;
+      const mruBoost = mruRank.has(item.absPath) ? Math.max(0, 20 - mruRank.get(item.absPath)!) : 0;
+      const bestScore = Math.max(mName ? mName.score + 30 : -9999, mPath ? mPath.score : -9999) + mruBoost;
+      scored.push({
+        item,
+        score: bestScore,
+        nameIndices: mName ? mName.indices : [],
+        pathIndices: mPath ? mPath.indices : [],
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 60);
+  }, [mode, files, fileFilter, mruRank]);
 
-  const filteredCmds =
-    mode === 'cmd'
-      ? commands.filter((c) => !rawBody || c.label.toLowerCase().includes(rawBody.toLowerCase()))
-      : [];
+  const filteredSymbols = useMemo(() => {
+    if (mode !== 'symbol') return [];
+    if (!rawBody) return symbols.slice(0, 80).map((s) => ({ item: s, indices: [] as number[] }));
+    const scored: Array<{ item: SymbolItem; score: number; indices: number[] }> = [];
+    for (const s of symbols) {
+      const m = fuzzyMatch(rawBody, s.name);
+      if (m) scored.push({ item: s, score: m.score, indices: m.indices });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 80);
+  }, [mode, symbols, rawBody]);
+
+  const filteredCmds = useMemo(() => {
+    if (mode !== 'cmd') return [];
+    if (!rawBody) return commands.map((c) => ({ item: c, indices: [] as number[] }));
+    const scored: Array<{ item: QuickCommandItem; score: number; indices: number[] }> = [];
+    for (const c of commands) {
+      const m = fuzzyMatch(rawBody, c.label);
+      if (m) scored.push({ item: c, score: m.score, indices: m.indices });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }, [mode, commands, rawBody]);
 
   const listLen =
     mode === 'file'
@@ -107,19 +208,28 @@ export function QuickOpen({
           ? filteredCmds.length
           : 1;
 
-  const commitIdx = (idx: number) => {
+  useEffect(() => {
+    const el = listRef.current?.querySelector('.tree-row.selected') as HTMLElement | null;
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [selectedIdx, mode, query]);
+
+  const commitIdx = (idx: number, split = false) => {
     if (mode === 'line') {
       const n = Number(rawBody);
       if (Number.isInteger(n) && n >= 1) onJumpLine?.(n);
       onClose();
     } else if (mode === 'symbol' && filteredSymbols[idx]) {
-      onJumpLine?.(filteredSymbols[idx].line);
+      onJumpLine?.(filteredSymbols[idx].item.line);
       onClose();
     } else if (mode === 'cmd' && filteredCmds[idx]) {
-      filteredCmds[idx].run();
+      filteredCmds[idx].item.run();
       onClose();
     } else if (mode === 'file' && filteredFiles[idx]) {
-      onSelect({ ...filteredFiles[idx], line: explicitLine });
+      const target = { ...filteredFiles[idx].item, line: explicitLine };
+      if (split && onSelectSplit) onSelectSplit(target, 'horizontal');
+      else onSelect(target);
       onClose();
     }
   };
@@ -132,7 +242,7 @@ export function QuickOpen({
             class="sc-input"
             autoFocus
             value={query}
-            placeholder={`${t(locale, 'quickOpenPlaceholder')}  (@符号 :跳行 >命令)`}
+            placeholder={`${t(locale, 'quickOpenPlaceholder')}  (@符号 :跳行 >命令 · ⌘↵分屏)`}
             onInput={(e) => {
               setQuery((e.target as HTMLInputElement).value);
               setSelectedIdx(0);
@@ -147,12 +257,12 @@ export function QuickOpen({
                 setSelectedIdx((i) => Math.max(0, i - 1));
               } else if (e.key === 'Enter') {
                 e.preventDefault();
-                commitIdx(selectedIdx);
+                commitIdx(selectedIdx, e.metaKey || e.altKey);
               }
             }}
           />
         </div>
-        <div style={{ maxHeight: '340px', overflowY: 'auto', padding: '4px 0' }}>
+        <div ref={listRef} style={{ maxHeight: '360px', overflowY: 'auto', padding: '4px 0' }}>
           {mode === 'line' && (
             <div class="tree-row selected" style={{ padding: '0 12px', height: '28px' }} onClick={() => commitIdx(0)}>
               <span class="tree-row-label">跳转到第 {rawBody || '…'} 行</span>
@@ -162,30 +272,34 @@ export function QuickOpen({
             (filteredSymbols.length === 0 ? (
               <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>无匹配符号</div>
             ) : (
-              filteredSymbols.map((s, idx) => (
+              filteredSymbols.map(({ item: s, indices }, idx) => (
                 <div
-                  key={`${s.name}:${s.line}`}
+                  key={`${s.name}:${s.line}:${idx}`}
                   class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
                   style={{ padding: '0 12px', height: '28px' }}
                   onClick={() => commitIdx(idx)}
                 >
-                  <span class="tree-row-sub" style={{ minWidth: '52px' }}>{s.kind}</span>
-                  <span class="tree-row-label">{s.name}</span>
+                  <span class="tree-row-sub" style={{ minWidth: '56px' }}>{s.kind}</span>
+                  <span class="tree-row-label">{renderHighlighted(s.name, indices)}</span>
                   <span class="tree-row-sub">:{s.line}</span>
                 </div>
               ))
             ))}
           {mode === 'cmd' &&
-            filteredCmds.map((c, idx) => (
-              <div
-                key={c.id}
-                class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
-                style={{ padding: '0 12px', height: '28px' }}
-                onClick={() => commitIdx(idx)}
-              >
-                <span class="tree-row-label">{c.label}</span>
-                {c.shortcut && <span class="kbd">{c.shortcut}</span>}
-              </div>
+            (filteredCmds.length === 0 ? (
+              <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>无匹配命令</div>
+            ) : (
+              filteredCmds.map(({ item: c, indices }, idx) => (
+                <div
+                  key={c.id}
+                  class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
+                  style={{ padding: '0 12px', height: '28px' }}
+                  onClick={() => commitIdx(idx)}
+                >
+                  <span class="tree-row-label">{renderHighlighted(c.label, indices)}</span>
+                  {c.shortcut && <span class="kbd">{c.shortcut}</span>}
+                </div>
+              ))
             ))}
           {mode === 'file' &&
             (filteredFiles.length === 0 ? (
@@ -193,23 +307,26 @@ export function QuickOpen({
                 {t(locale, 'noFilesFound')}
               </div>
             ) : (
-              filteredFiles.map((item, idx) => {
+              filteredFiles.map(({ item, nameIndices, pathIndices }, idx) => {
                 const name = item.relPath.split('/').pop() || item.relPath;
+                const fullPath = `${item.repoName}/${item.relPath}`;
+                const isRecent = !fileFilter && mruRank.has(item.absPath);
                 return (
                   <div
                     key={item.absPath}
                     class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
                     style={{ padding: '0 12px', height: '28px' }}
-                    onClick={() => commitIdx(idx)}
+                    onClick={(e) => commitIdx(idx, e.metaKey || e.altKey)}
                   >
                     <span class="repo-dot" style={{ background: item.repoColor }} />
                     <FileIcon name={name} />
                     <span class="tree-row-label">
-                      {name}
+                      {renderHighlighted(name, nameIndices)}
                       <span class="tree-row-sub">
-                        {item.repoName}/{item.relPath}
+                        {renderHighlighted(fullPath, pathIndices)}
                       </span>
                     </span>
+                    {isRecent && <span class="kbd" style={{ fontSize: '9px' }}>最近</span>}
                   </div>
                 );
               })

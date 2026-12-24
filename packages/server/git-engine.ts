@@ -1367,6 +1367,28 @@ export class GitEngine {
       return toActionResult(await execGit({ cwd: realRepo, args: ['stash', 'drop', `stash@{${safeIdx}}`] }));
     });
   }
+
+  async cherryPick(repoPath: string, commitHash: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    if (!/^[0-9a-fA-F]{4,64}$/.test(commitHash)) {
+      throw new Error('Invalid commit hash');
+    }
+    return this.queue.enqueue(realRepo, async () => {
+      const res = await execGit({ cwd: realRepo, args: ['cherry-pick', commitHash] });
+      return toActionResult(res);
+    });
+  }
+
+  async revertCommit(repoPath: string, commitHash: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    if (!/^[0-9a-fA-F]{4,64}$/.test(commitHash)) {
+      throw new Error('Invalid commit hash');
+    }
+    return this.queue.enqueue(realRepo, async () => {
+      const res = await execGit({ cwd: realRepo, args: ['revert', '--no-edit', commitHash] });
+      return toActionResult(res);
+    });
+  }
 }
 
 export function parseUnifiedDiffHunks(diffText: string): DiffHunk[] {

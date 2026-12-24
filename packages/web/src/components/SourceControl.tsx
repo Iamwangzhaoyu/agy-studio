@@ -108,6 +108,7 @@ export function SourceControl({
 
   const [branchModalRepo, setBranchModalRepo] = useState<string | null>(null);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
+  const [branchFilter, setBranchFilter] = useState('');
   const [newBranchName, setNewBranchName] = useState('');
 
   const [batchCheckoutOpen, setBatchCheckoutOpen] = useState(false);
@@ -117,6 +118,11 @@ export function SourceControl({
   const [pendingHygiene, setPendingHygiene] = useState<PendingHygieneCommit | null>(null);
   const [repoError, setRepoError] = useState<RepoErrorBanner | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ScContextMenu | null>(null);
+  const [commitCtxMenu, setCommitCtxMenu] = useState<{ x: number; y: number; repoPath: string; commit: CommitLogItem } | null>(null);
+  const [createBranchCommit, setCreateBranchCommit] = useState<{ repoPath: string; hash: string; shortHash: string } | null>(null);
+  const [commitBranchName, setCommitBranchName] = useState('');
+  const commitHistIdxRef = useRef<Record<string, number>>({});
+  const commitHistDraftRef = useRef<Record<string, string>>({});
 
   // Batch 4A: Stash & Commit History per repo
   const [openStashRepos, setOpenStashRepos] = useState<Record<string, boolean>>({});
@@ -133,8 +139,11 @@ export function SourceControl({
   const repos = snapshot?.repos || [];
 
   useEffect(() => {
-    if (!ctxMenu) return;
-    const close = () => setCtxMenu(null);
+    if (!ctxMenu && !commitCtxMenu) return;
+    const close = () => {
+      setCtxMenu(null);
+      setCommitCtxMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
     };
@@ -144,20 +153,21 @@ export function SourceControl({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [ctxMenu]);
+  }, [ctxMenu, commitCtxMenu]);
 
   useEffect(() => {
-    if (!branchModalRepo && !batchCheckoutOpen && !pendingHygiene) return;
+    if (!branchModalRepo && !batchCheckoutOpen && !pendingHygiene && !createBranchCommit) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setBranchModalRepo(null);
         setBatchCheckoutOpen(false);
         setPendingHygiene(null);
+        setCreateBranchCommit(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [branchModalRepo, batchCheckoutOpen, pendingHygiene]);
+  }, [branchModalRepo, batchCheckoutOpen, pendingHygiene, createBranchCommit]);
 
   useEffect(() => {
     setBranchModalRepo(null);
@@ -257,6 +267,7 @@ export function SourceControl({
 
   const openBranchModal = async (repoPath: string) => {
     setBranchModalRepo(repoPath);
+    setBranchFilter('');
     setNewBranchName('');
     const seq = ++branchReqSeqRef.current;
     try {
@@ -414,6 +425,18 @@ export function SourceControl({
         return;
       }
 
+      const trimmedMsg = message.trim();
+      if (trimmedMsg) {
+        try {
+          const raw = localStorage.getItem('agy_commit_history_v1');
+          const prevHist: string[] = raw ? JSON.parse(raw) : [];
+          const nextHist = [trimmedMsg, ...prevHist.filter((m) => m !== trimmedMsg)].slice(0, 20);
+          localStorage.setItem('agy_commit_history_v1', JSON.stringify(nextHist));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      commitHistIdxRef.current[repoPath] = -1;
       setCommitMsgs((prev) => ({ ...prev, [repoPath]: '' }));
       onToast(`提交成功 ${res.commitHash || ''}`, 'success');
       if (openHistoryRepos[repoPath]) void loadCommitHistory(repoPath);
@@ -1053,16 +1076,48 @@ export function SourceControl({
                               <textarea
                                 class="commit-textarea"
                                 value={msg}
-                                onInput={(e) =>
+                                onInput={(e) => {
+                                  commitHistIdxRef.current[r.repo.path] = -1;
                                   setCommitMsgs((prev) => ({
                                     ...prev,
                                     [r.repo.path]: (e.target as HTMLTextAreaElement).value,
-                                  }))
-                                }
+                                  }));
+                                }}
                                 onKeyDown={(e) => {
                                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                                     e.preventDefault();
                                     void executeCommit(r.repo.path, msg);
+                                    return;
+                                  }
+                                  const ta = e.currentTarget as HTMLTextAreaElement;
+                                  if (e.key === 'ArrowUp' && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+                                    let hist: string[] = [];
+                                    try {
+                                      hist = JSON.parse(localStorage.getItem('agy_commit_history_v1') || '[]');
+                                    } catch {
+                                      hist = [];
+                                    }
+                                    if (hist.length === 0) return;
+                                    e.preventDefault();
+                                    const curIdx = commitHistIdxRef.current[r.repo.path] ?? -1;
+                                    if (curIdx === -1) commitHistDraftRef.current[r.repo.path] = msg;
+                                    const nextIdx = Math.min(hist.length - 1, curIdx + 1);
+                                    commitHistIdxRef.current[r.repo.path] = nextIdx;
+                                    setCommitMsgs((prev) => ({ ...prev, [r.repo.path]: hist[nextIdx] }));
+                                  } else if (e.key === 'ArrowDown' && ta.selectionStart === ta.value.length && ta.selectionEnd === ta.value.length) {
+                                    const curIdx = commitHistIdxRef.current[r.repo.path] ?? -1;
+                                    if (curIdx < 0) return;
+                                    let hist: string[] = [];
+                                    try {
+                                      hist = JSON.parse(localStorage.getItem('agy_commit_history_v1') || '[]');
+                                    } catch {
+                                      hist = [];
+                                    }
+                                    e.preventDefault();
+                                    const nextIdx = curIdx - 1;
+                                    commitHistIdxRef.current[r.repo.path] = nextIdx;
+                                    const nextVal = nextIdx < 0 ? (commitHistDraftRef.current[r.repo.path] || '') : (hist[nextIdx] || '');
+                                    setCommitMsgs((prev) => ({ ...prev, [r.repo.path]: nextVal }));
                                   }
                                 }}
                                 placeholder={t(locale, 'commitPlaceholder')}
@@ -1305,6 +1360,13 @@ export function SourceControl({
                                       class="tree-row"
                                       style={{ paddingLeft: '8px', fontSize: '11px' }}
                                       onClick={() => void toggleCommitFiles(r.repo.path, c.hash)}
+                                      onContextMenu={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 210));
+                                        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 170));
+                                        setCommitCtxMenu({ x, y, repoPath: r.repo.path, commit: c });
+                                      }}
                                     >
                                       <ChevronIcon open={Boolean(cFiles)} size={10} />
                                       <span class="kbd" style={{ fontSize: '9.5px', padding: '0 4px' }}>{c.shortHash}</span>
@@ -1417,11 +1479,20 @@ export function SourceControl({
                     if (newBranchName.trim()) void handleCheckout(branchModalRepo, newBranchName.trim(), true);
                   }}
                 >
-                  <input class="sc-input" autoFocus value={newBranchName} onInput={(e) => setNewBranchName((e.target as HTMLInputElement).value)} placeholder={t(locale, 'newBranchPlaceholder')} />
+                  <input class="sc-input" value={newBranchName} onInput={(e) => setNewBranchName((e.target as HTMLInputElement).value)} placeholder={t(locale, 'newBranchPlaceholder')} />
                   <button class="btn-primary" type="submit" disabled={!newBranchName.trim()}><PlusIcon size={12} /><span>创建</span></button>
                 </form>
+                <input
+                  class="sc-input"
+                  autoFocus
+                  value={branchFilter}
+                  onInput={(e) => setBranchFilter((e.target as HTMLInputElement).value)}
+                  placeholder="搜索分支..."
+                />
                 <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
-                  {branches.map((b) => (
+                  {branches
+                    .filter((b) => !branchFilter.trim() || b.name.toLowerCase().includes(branchFilter.trim().toLowerCase()))
+                    .map((b) => (
                     <div
                       key={b.name}
                       class={`tree-row ${b.current ? 'selected' : ''}`}
@@ -1525,6 +1596,160 @@ export function SourceControl({
                   {t(locale, 'hygieneCommitAnyway')}
                 </button>
               </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Commit History Right-Click Menu */}
+      {commitCtxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${commitCtxMenu.x}px`, top: `${commitCtxMenu.y}px`, minWidth: '195px' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                const sha = commitCtxMenu.commit.hash;
+                setCommitCtxMenu(null);
+                copyText(sha, '完整 SHA');
+              }}
+            >
+              复制完整 SHA ({commitCtxMenu.commit.shortHash})
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                const { repoPath: rp, commit } = commitCtxMenu;
+                setCommitCtxMenu(null);
+                setCommitBranchName(`branch-${commit.shortHash}`);
+                setCreateBranchCommit({ repoPath: rp, hash: commit.hash, shortHash: commit.shortHash });
+              }}
+            >
+              从此提交创建分支...
+            </button>
+            <div class="context-menu-sep" />
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                const { repoPath: rp, commit } = commitCtxMenu;
+                setCommitCtxMenu(null);
+                onRequestConfirm({
+                  title: `确认 Cherry-pick ${commit.shortHash}`,
+                  message: `确定将提交 "${commit.subject}" (${commit.shortHash}) Cherry-pick 到当前分支吗？`,
+                  confirmLabel: '确认 Cherry-pick',
+                  onConfirm: async () => {
+                    setBusyRepo(rp);
+                    try {
+                      const res = await bridge.callTool<GitActionResult>('agy_git_cherry_pick', {
+                        repoPath: rp,
+                        commitHash: commit.hash,
+                      });
+                      if (!res.ok) throw new Error(res.message || res.stderr || 'Cherry-pick 失败');
+                      await onRefresh();
+                      onFilesMutated();
+                      if (openHistoryRepos[rp]) void loadCommitHistory(rp);
+                      onToast(`已 Cherry-pick ${commit.shortHash}`, 'success');
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : String(err), 'error');
+                    } finally {
+                      setBusyRepo(null);
+                    }
+                  },
+                });
+              }}
+            >
+              Cherry-pick 到当前分支
+            </button>
+            <button
+              class="context-menu-item danger"
+              onClick={() => {
+                const { repoPath: rp, commit } = commitCtxMenu;
+                setCommitCtxMenu(null);
+                onRequestConfirm({
+                  title: `确认 Revert ${commit.shortHash}`,
+                  message: `确定创建一条反向提交以撤销 "${commit.subject}" (${commit.shortHash}) 吗？`,
+                  confirmLabel: '确认 Revert',
+                  danger: true,
+                  onConfirm: async () => {
+                    setBusyRepo(rp);
+                    try {
+                      const res = await bridge.callTool<GitActionResult>('agy_git_revert_commit', {
+                        repoPath: rp,
+                        commitHash: commit.hash,
+                      });
+                      if (!res.ok) throw new Error(res.message || res.stderr || 'Revert 失败');
+                      await onRefresh();
+                      onFilesMutated();
+                      if (openHistoryRepos[rp]) void loadCommitHistory(rp);
+                      onToast(`已 Revert ${commit.shortHash}`, 'success');
+                    } catch (err) {
+                      onToast(err instanceof Error ? err.message : String(err), 'error');
+                    } finally {
+                      setBusyRepo(null);
+                    }
+                  },
+                });
+              }}
+            >
+              Revert 此提交
+            </button>
+          </div>,
+          document.body,
+        )}
+
+      {/* Create Branch From Commit Modal */}
+      {createBranchCommit &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setCreateBranchCommit(null)}>
+            <div class="modal-box" style={{ maxWidth: '380px' }} onClick={(e) => e.stopPropagation()}>
+              <div class="modal-header">
+                <span>从提交 {createBranchCommit.shortHash} 创建分支</span>
+                <button class="icon-btn" onClick={() => setCreateBranchCommit(null)}><XIcon size={13} /></button>
+              </div>
+              <form
+                class="modal-body"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const bName = commitBranchName.trim();
+                  if (!bName) return;
+                  const target = createBranchCommit;
+                  setCreateBranchCommit(null);
+                  setBusyRepo(target.repoPath);
+                  try {
+                    const res = await bridge.callTool<GitActionResult>('agy_git_checkout', {
+                      repoPath: target.repoPath,
+                      branch: bName,
+                      create: true,
+                      startPoint: target.hash,
+                    });
+                    if (!res.ok) throw new Error(res.message || res.stderr || '创建分支失败');
+                    await onRefresh();
+                    onFilesMutated();
+                    onToast(`已从 ${target.shortHash} 创建并切换到 ${bName}`, 'success');
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : String(err), 'error');
+                  } finally {
+                    setBusyRepo(null);
+                  }
+                }}
+              >
+                <input
+                  class="sc-input"
+                  autoFocus
+                  value={commitBranchName}
+                  onInput={(e) => setCommitBranchName((e.target as HTMLInputElement).value)}
+                  placeholder="feat/new-branch"
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '8px' }}>
+                  <button type="button" class="btn-secondary" onClick={() => setCreateBranchCommit(null)}>{t(locale, 'cancel')}</button>
+                  <button type="submit" class="btn-primary" disabled={!commitBranchName.trim()}>创建并切换</button>
+                </div>
+              </form>
             </div>
           </div>,
           document.body,

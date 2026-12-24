@@ -15,6 +15,7 @@ import { sql } from '@codemirror/lang-sql';
 import { vue } from '@codemirror/lang-vue';
 import { yaml } from '@codemirror/lang-yaml';
 import {
+  EditorSelection,
   EditorState,
   RangeSetBuilder,
   StateEffect,
@@ -29,8 +30,8 @@ import {
   moveLineUp,
   toggleComment,
 } from '@codemirror/commands';
-import { foldKeymap } from '@codemirror/language';
-import { selectNextOccurrence } from '@codemirror/search';
+import { foldAll, foldKeymap, unfoldAll } from '@codemirror/language';
+import { selectNextOccurrence, selectSelectionMatches } from '@codemirror/search';
 import {
   crosshairCursor,
   Decoration,
@@ -1245,6 +1246,388 @@ export function buildGlobalSearchHighlight(): Extension {
   });
 }
 
+// =========================================================================
+// 12. Cmd-Hover Link Underline Highlight (Batch 4B)
+// =========================================================================
+
+export const setCmdLinkEffect = StateEffect.define<{ from: number; to: number } | null>();
+const cmdLinkMark = Decoration.mark({ class: 'cm-cmd-link-underline' });
+
+export function buildCmdLinkHighlight(): Extension {
+  return StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(decos, tr) {
+      if (tr.docChanged) return Decoration.none;
+      for (const e of tr.effects) {
+        if (e.is(setCmdLinkEffect)) {
+          if (!e.value || e.value.from >= e.value.to) return Decoration.none;
+          const builder = new RangeSetBuilder<Decoration>();
+          builder.add(e.value.from, e.value.to, cmdLinkMark);
+          return builder.finish();
+        }
+      }
+      return decos;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+}
+
+// =========================================================================
+// 13. Auto-Surround Selection (Batch 4B)
+// =========================================================================
+
+const SURROUND_PAIRS: Record<string, string> = {
+  '"': '"',
+  "'": "'",
+  '`': '`',
+  '(': ')',
+  '[': ']',
+  '{': '}',
+};
+
+function buildAutoSurround(): Extension {
+  return EditorView.inputHandler.of((view, from, to, text) => {
+    const close = SURROUND_PAIRS[text];
+    if (!close || from === to) return false;
+    const ranges = view.state.selection.ranges;
+    if (!ranges.some((r) => !r.empty)) return false;
+    const tr = view.state.changeByRange((range) => {
+      if (range.empty) {
+        return {
+          changes: { from: range.from, to: range.to, insert: text },
+          range: EditorSelection.cursor(range.from + 1),
+        };
+      }
+      const selected = view.state.sliceDoc(range.from, range.to);
+      return {
+        changes: { from: range.from, to: range.to, insert: `${text}${selected}${close}` },
+        range: EditorSelection.range(range.from + 1, range.to + 1),
+      };
+    });
+    view.dispatch(tr);
+    return true;
+  });
+}
+
+// =========================================================================
+// 14. Multi-Cursor, Matching Bracket Jump & Smart Expand/Shrink Selection
+// =========================================================================
+
+function addCursorVertical(view: EditorView, dir: -1 | 1): boolean {
+  const { doc, selection } = view.state;
+  const nextRanges = [...selection.ranges];
+  const existing = new Set(nextRanges.map((r) => `${r.from}:${r.to}`));
+  for (const r of selection.ranges) {
+    const line = doc.lineAt(r.head);
+    const targetLineNum = line.number + dir;
+    if (targetLineNum < 1 || targetLineNum > doc.lines) continue;
+    const col = r.head - line.from;
+    const targetLine = doc.line(targetLineNum);
+    const pos = Math.min(targetLine.to, targetLine.from + col);
+    const key = `${pos}:${pos}`;
+    if (!existing.has(key)) {
+      existing.add(key);
+      nextRanges.push(EditorSelection.cursor(pos));
+    }
+  }
+  if (nextRanges.length === selection.ranges.length) return false;
+  view.dispatch({ selection: EditorSelection.create(nextRanges, nextRanges.length - 1), scrollIntoView: true });
+  return true;
+}
+
+function addCursorsToLineEnds(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const r = selection.main;
+  if (r.empty) return false;
+  const startLine = doc.lineAt(r.from).number;
+  const endLine = doc.lineAt(r.to).number;
+  const ranges: ReturnType<typeof EditorSelection.cursor>[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    ranges.push(EditorSelection.cursor(doc.line(ln).to));
+  }
+  view.dispatch({ selection: EditorSelection.create(ranges, ranges.length - 1) });
+  return true;
+}
+
+const OPEN_TO_CLOSE: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+const CLOSE_TO_OPEN: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+
+export function jumpToMatchingBracket(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const head = selection.main.head;
+  const text = doc.toString();
+  let pos = head;
+  let ch = text[pos];
+  if (!OPEN_TO_CLOSE[ch] && !CLOSE_TO_OPEN[ch] && pos > 0) {
+    pos = head - 1;
+    ch = text[pos];
+  }
+  if (OPEN_TO_CLOSE[ch]) {
+    const target = OPEN_TO_CLOSE[ch];
+    let depth = 0;
+    for (let i = pos; i < text.length; i++) {
+      if (text[i] === ch) depth++;
+      else if (text[i] === target) {
+        depth--;
+        if (depth === 0) {
+          view.dispatch({ selection: EditorSelection.cursor(i + 1), scrollIntoView: true });
+          return true;
+        }
+      }
+    }
+  } else if (CLOSE_TO_OPEN[ch]) {
+    const target = CLOSE_TO_OPEN[ch];
+    let depth = 0;
+    for (let i = pos; i >= 0; i--) {
+      if (text[i] === ch) depth++;
+      else if (text[i] === target) {
+        depth--;
+        if (depth === 0) {
+          view.dispatch({ selection: EditorSelection.cursor(i), scrollIntoView: true });
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const expandHistoryMap = new WeakMap<EditorView, Array<{ from: number; to: number }>>();
+
+export function smartExpandSelection(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const main = selection.main;
+  const text = doc.toString();
+  const history = expandHistoryMap.get(view) || [];
+  const pushAndApply = (from: number, to: number) => {
+    if (from === main.from && to === main.to) return false;
+    history.push({ from: main.from, to: main.to });
+    if (history.length > 24) history.shift();
+    expandHistoryMap.set(view, history);
+    view.dispatch({ selection: EditorSelection.range(from, to), scrollIntoView: true });
+    return true;
+  };
+
+  if (main.empty) {
+    const word = view.state.wordAt(main.head);
+    if (word && word.from < word.to) return pushAndApply(word.from, word.to);
+  }
+
+  let extFrom = main.from;
+  let extTo = main.to;
+  while (extFrom > 0 && /[\w$.-]/.test(text[extFrom - 1])) extFrom--;
+  while (extTo < text.length && /[\w$.-]/.test(text[extTo])) extTo++;
+  if (extFrom < main.from || extTo > main.to) {
+    return pushAndApply(extFrom, extTo);
+  }
+
+  const pairs: Array<[string, string]> = [['(', ')'], ['[', ']'], ['{', '}'], ['"', '"'], ["'", "'"], ['`', '`']];
+  let best: { innerFrom: number; innerTo: number; outerFrom: number; outerTo: number } | null = null;
+  for (const [open, close] of pairs) {
+    let l = -1;
+    let depth = 0;
+    for (let i = main.from - 1; i >= Math.max(0, main.from - 4000); i--) {
+      const c = text[i];
+      if (open === close) {
+        if (c === open && text[i - 1] !== '\\') { l = i; break; }
+      } else {
+        if (c === close) depth++;
+        else if (c === open) {
+          if (depth === 0) { l = i; break; }
+          depth--;
+        }
+      }
+    }
+    if (l === -1) continue;
+    let r = -1;
+    depth = 0;
+    for (let i = main.to; i < Math.min(text.length, main.to + 4000); i++) {
+      const c = text[i];
+      if (open === close) {
+        if (c === close && text[i - 1] !== '\\') { r = i; break; }
+      } else {
+        if (c === open) depth++;
+        else if (c === close) {
+          if (depth === 0) { r = i; break; }
+          depth--;
+        }
+      }
+    }
+    if (r === -1) continue;
+    const candidate = { innerFrom: l + 1, innerTo: r, outerFrom: l, outerTo: r + 1 };
+    if (!best || (candidate.outerTo - candidate.outerFrom) < (best.outerTo - best.outerFrom)) {
+      best = candidate;
+    }
+  }
+  if (best) {
+    if (main.from > best.innerFrom || main.to < best.innerTo) {
+      return pushAndApply(best.innerFrom, best.innerTo);
+    }
+    if (main.from > best.outerFrom || main.to < best.outerTo) {
+      return pushAndApply(best.outerFrom, best.outerTo);
+    }
+  }
+
+  const lineFrom = doc.lineAt(main.from).from;
+  const lineTo = doc.lineAt(main.to).to;
+  if (main.from > lineFrom || main.to < lineTo) {
+    return pushAndApply(lineFrom, lineTo);
+  }
+
+  if (main.from > 0 || main.to < doc.length) {
+    return pushAndApply(0, doc.length);
+  }
+  return false;
+}
+
+export function smartShrinkSelection(view: EditorView): boolean {
+  const history = expandHistoryMap.get(view);
+  if (!history || history.length === 0) return false;
+  const prev = history.pop()!;
+  view.dispatch({ selection: EditorSelection.range(prev.from, prev.to), scrollIntoView: true });
+  return true;
+}
+
+// =========================================================================
+// 15. TODO / FIXME / HACK / NOTE Highlight (skipped in largeFileMode)
+// =========================================================================
+
+const todoMarks: Record<string, Decoration> = {
+  TODO: Decoration.mark({ class: 'cm-todo-tag cm-todo-todo' }),
+  FIXME: Decoration.mark({ class: 'cm-todo-tag cm-todo-fixme' }),
+  HACK: Decoration.mark({ class: 'cm-todo-tag cm-todo-hack' }),
+  NOTE: Decoration.mark({ class: 'cm-todo-tag cm-todo-note' }),
+};
+
+function buildTodoHighlight(): Extension {
+  const re = /\b(TODO|FIXME|HACK|NOTE)\b/g;
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.viewportChanged) {
+          this.decorations = this.compute(update.view);
+        }
+      }
+      compute(view: EditorView): DecorationSet {
+        const builder = new RangeSetBuilder<Decoration>();
+        for (const { from, to } of view.visibleRanges) {
+          const text = view.state.doc.sliceString(from, to);
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(text)) !== null) {
+            const mark = todoMarks[m[1]];
+            if (mark) builder.add(from + m.index, from + m.index + m[0].length, mark);
+          }
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
+
+// =========================================================================
+// 16. Text Transforms & Fold Helpers (Batch 4B)
+// =========================================================================
+
+export function transformSelectionCase(view: EditorView, mode: 'upper' | 'lower' | 'camelSnake'): boolean {
+  const tr = view.state.changeByRange((range) => {
+    let from = range.from;
+    let to = range.to;
+    if (range.empty) {
+      const word = view.state.wordAt(range.head);
+      if (!word) return { range };
+      from = word.from;
+      to = word.to;
+    }
+    const raw = view.state.sliceDoc(from, to);
+    let next = raw;
+    if (mode === 'upper') next = raw.toUpperCase();
+    else if (mode === 'lower') next = raw.toLowerCase();
+    else {
+      if (raw.includes('_')) {
+        next = raw.replace(/_+([a-zA-Z0-9])/g, (_, ch: string) => ch.toUpperCase());
+      } else {
+        next = raw.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+      }
+    }
+    return {
+      changes: { from, to, insert: next },
+      range: EditorSelection.range(from, from + next.length),
+    };
+  });
+  view.dispatch(tr);
+  return true;
+}
+
+export function sortSelectedLines(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const main = selection.main;
+  const startLine = main.empty ? 1 : doc.lineAt(main.from).number;
+  const endLine = main.empty ? doc.lines : doc.lineAt(main.to).number;
+  const lines: string[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) lines.push(doc.line(ln).text);
+  lines.sort((a, b) => a.localeCompare(b));
+  const from = doc.line(startLine).from;
+  const to = doc.line(endLine).to;
+  view.dispatch({ changes: { from, to, insert: lines.join('\n') } });
+  return true;
+}
+
+export function dedupSelectedLines(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const main = selection.main;
+  const startLine = main.empty ? 1 : doc.lineAt(main.from).number;
+  const endLine = main.empty ? doc.lines : doc.lineAt(main.to).number;
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const text = doc.line(ln).text;
+    if (!seen.has(text)) {
+      seen.add(text);
+      unique.push(text);
+    }
+  }
+  const from = doc.line(startLine).from;
+  const to = doc.line(endLine).to;
+  view.dispatch({ changes: { from, to, insert: unique.join('\n') } });
+  return true;
+}
+
+export function joinSelectedLines(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const main = selection.main;
+  const startLine = doc.lineAt(main.from).number;
+  let endLine = doc.lineAt(main.to).number;
+  if (endLine === startLine && startLine < doc.lines) endLine = startLine + 1;
+  if (endLine <= startLine) return false;
+  const parts: string[] = [];
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const txt = doc.line(ln).text;
+    parts.push(ln === startLine ? txt.trimEnd() : txt.trim());
+  }
+  const joined = parts.filter((p, idx) => idx === 0 || p.length > 0).join(' ');
+  const from = doc.line(startLine).from;
+  const to = doc.line(endLine).to;
+  view.dispatch({
+    changes: { from, to, insert: joined },
+    selection: EditorSelection.cursor(from + joined.length),
+  });
+  return true;
+}
+
+export function runFoldAll(view: EditorView): boolean {
+  return foldAll(view);
+}
+
+export function runUnfoldAll(view: EditorView): boolean {
+  return unfoldAll(view);
+}
+
 export function buildCursorExtras(params: {
   settings: EditorFeatureSettings;
   language: string;
@@ -1257,8 +1640,17 @@ export function buildCursorExtras(params: {
     scrollPastEnd(),
     rectangularSelection(),
     crosshairCursor(),
+    buildAutoSurround(),
     keymap.of([
       { key: 'Mod-d', run: selectNextOccurrence, preventDefault: true },
+      { key: 'Mod-Shift-l', run: selectSelectionMatches, preventDefault: true },
+      { key: 'Alt-Mod-ArrowUp', run: (v) => addCursorVertical(v, -1), preventDefault: true },
+      { key: 'Alt-Mod-ArrowDown', run: (v) => addCursorVertical(v, 1), preventDefault: true },
+      { key: 'Shift-Alt-i', run: addCursorsToLineEnds, preventDefault: true },
+      { key: 'Mod-Shift-\\', run: jumpToMatchingBracket, preventDefault: true },
+      { key: 'Ctrl-Shift-ArrowRight', run: smartExpandSelection, preventDefault: true },
+      { key: 'Ctrl-Shift-ArrowLeft', run: smartShrinkSelection, preventDefault: true },
+      { key: 'Ctrl-j', run: joinSelectedLines, preventDefault: true },
       { key: 'Mod-/', run: toggleComment },
       { key: 'Alt-ArrowUp', run: moveLineUp },
       { key: 'Alt-ArrowDown', run: moveLineDown },
@@ -1286,6 +1678,7 @@ export function buildCursorExtras(params: {
     if (language !== 'markdown' && language !== 'text') {
       exts.push(buildBracketPairColorization());
     }
+    exts.push(buildTodoHighlight());
   }
   if (settings.templateStringConverter && ['vue', 'typescript', 'tsx', 'javascript', 'jsx'].includes(language)) {
     exts.push(buildTemplateStringConverter());

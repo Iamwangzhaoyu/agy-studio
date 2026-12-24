@@ -18,11 +18,13 @@ export interface OpenEditorTab {
   repoColor?: string;
   diffMode?: 'working' | 'staged' | 'branch';
   compareRef?: string;
+  compareLeftPath?: string;
   commitHash?: string;
   dirty?: boolean;
   pinned?: boolean;
   preview?: boolean;
   jumpLine?: number;
+  jumpCol?: number;
 }
 
 interface Props {

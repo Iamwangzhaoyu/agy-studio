@@ -596,6 +596,7 @@ export function registerAgyStudioCapabilities(
             autoRevealFile: z.boolean().optional(),
             autoSave: z.boolean().optional(),
             trimTrailingWhitespace: z.boolean().optional(),
+            stickyScroll: z.boolean().optional(),
           })
           .strict(),
       },
@@ -1991,5 +1992,142 @@ export function registerAgyStudioCapabilities(
         return errResult(err);
       }
     },
+  );
+
+  // --- Batch 4B: Find References, File Compare, Cherry-Pick/Revert, Session & Project Reorder ---
+
+  mcp.registerTool(
+    'agy_fs_find_references',
+    {
+      description: 'Find all source-code references for symbol at (line, col)',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        repoPath: z.string().optional(),
+        projectId: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await fsEngine.findReferences(args);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_compare_files',
+    {
+      description: 'Compare two arbitrary allowed files side-by-side',
+      inputSchema: {
+        leftPath: z.string().min(1),
+        rightPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const diff = fsEngine.compareFiles(args.leftPath, args.rightPath);
+        return okResult({ diff });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_cherry_pick',
+    {
+      description: 'Cherry-pick a commit into current branch',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        commitHash: z.string().min(4),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.cherryPick(args.repoPath, args.commitHash);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_revert_commit',
+    {
+      description: 'Revert a commit (git revert --no-edit)',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        commitHash: z.string().min(4),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.revertCommit(args.repoPath, args.commitHash);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_reorder_projects',
+    {
+      description: 'Persist drag-and-drop project tab order',
+      inputSchema: {
+        projectIds: z.array(z.string().min(1)).min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        return okResult({ state: state.reorderProjects(args.projectIds) });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_save_project_session',
+    {
+      description: 'Persist open tabs and active tab for a project',
+      inputSchema: {
+        projectId: z.string().min(1),
+        openPaths: z.array(z.string()),
+        activePath: z.string().nullable().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        return okResult({
+          state: state.saveProjectSession(args.projectId, args.openPaths, args.activePath ?? null),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_reset_settings',
+    {
+      description: 'Reset editor settings to defaults',
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => okResult({ state: state.resetSettings() }),
   );
 }

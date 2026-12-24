@@ -43,7 +43,7 @@ interface Props {
   activeFilePath: string | null;
   revealSignal?: number;
   autoReveal: boolean;
-  onOpenFile: (absPath: string, repoPath?: string, repoColor?: string) => void;
+  onOpenFile: (absPath: string, repoPath?: string, repoColor?: string, opts?: { preview?: boolean }) => void;
   onOpenFileSplit: (
     absPath: string,
     direction: 'horizontal' | 'vertical',
@@ -51,6 +51,7 @@ interface Props {
     repoColor?: string,
   ) => void;
   onOpenDiff: (absPath: string, relPath: string, repoPath: string, repoName: string, repoColor: string) => void;
+  onCompareFiles?: (leftAbsPath: string, rightAbsPath: string) => void;
   onFindInFolder: (includePath: string) => void;
   onOpenTerminal: (dirPath: string) => void;
   onOpenExternalTerminal: (dirPath: string) => void;
@@ -114,6 +115,7 @@ export function FileTree({
   onOpenFile,
   onOpenFileSplit,
   onOpenDiff,
+  onCompareFiles,
   onFindInFolder,
   onOpenTerminal,
   onOpenExternalTerminal,
@@ -153,6 +155,7 @@ export function FileTree({
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
   const [showFilter, setShowFilter] = useState(false);
   const [filterText, setFilterText] = useState('');
+  const [compareSource, setCompareSource] = useState<string | null>(null);
 
   const statusEntries: Array<{ path: string; status: GitFileStatusCode }> = [];
   if (snapshot) {
@@ -427,7 +430,7 @@ export function FileTree({
     }
   };
 
-  const handleMoveIntoDir = async (srcAbsPath: string, destDir: string) => {
+  const handleMoveIntoDir = async (srcAbsPath: string, destDir: string, isDir = false) => {
     if (!srcAbsPath || !destDir || srcAbsPath === destDir || isPathInside(destDir, srcAbsPath)) return;
     const baseName = srcAbsPath.split(/[\\/]/).pop() || '';
     const srcParent = srcAbsPath.slice(0, srcAbsPath.lastIndexOf('/'));
@@ -438,7 +441,7 @@ export function FileTree({
         absPath: srcAbsPath,
         newName: newPath,
       });
-      if (res.absPath) onEntryRenamed(srcAbsPath, res.absPath, false);
+      if (res.absPath) onEntryRenamed(srcAbsPath, res.absPath, isDir);
       await Promise.all([loadDir(srcParent), loadDir(destDir)]);
       onRefresh();
       onToast(`已移动到 ${destDir.split('/').pop()}`, 'success');
@@ -458,7 +461,7 @@ export function FileTree({
         await loadDir(destDir, repoPath, repoColor, showIgnored);
         if (res.absPath) onToast('已复制粘贴', 'success');
       } else {
-        await handleMoveIntoDir(clipboard.absPath, destDir);
+        await handleMoveIntoDir(clipboard.absPath, destDir, clipboard.isDir);
         setClipboard(null);
       }
       onRefresh();
@@ -556,7 +559,39 @@ export function FileTree({
       return rows;
     }
 
-    for (const node of nodes) {
+    const formatNodeTip = (n: FileTreeNode): string => {
+      if (n.isDir) return n.absPath;
+      const parts = [n.absPath];
+      if (typeof n.size === 'number') {
+        parts.push(n.size >= 1024 ? `${(n.size / 1024).toFixed(1)} KB` : `${n.size} B`);
+      }
+      if (typeof n.mtimeMs === 'number' && n.mtimeMs > 0) {
+        parts.push(new Date(n.mtimeMs).toLocaleString());
+      }
+      return parts.join(' · ');
+    };
+
+    for (const rawNode of nodes) {
+      const chain: FileTreeNode[] = [rawNode];
+      if (rawNode.isDir && !normFilter) {
+        let cur = rawNode;
+        while (
+          expanded[cur.absPath] &&
+          renamingPath !== cur.absPath &&
+          (!creatingIn || creatingIn.dir !== cur.absPath)
+        ) {
+          const kids = childrenMap[cur.absPath];
+          if (kids && kids.length === 1 && kids[0].isDir && renamingPath !== kids[0].absPath) {
+            chain.push(kids[0]);
+            cur = kids[0];
+          } else {
+            break;
+          }
+        }
+      }
+      const node = chain[chain.length - 1];
+      const isCompact = chain.length > 1;
+      const effectiveParent = isCompact ? chain[chain.length - 2].absPath : parentDir;
       const isOpen = !!expanded[node.absPath];
       const matchesFilter = !normFilter || node.name.toLowerCase().includes(normFilter) || node.isDir;
       if (!matchesFilter) continue;
@@ -566,7 +601,7 @@ export function FileTree({
         name: node.name,
         isDir: node.isDir,
         isRoot: false,
-        parentDir,
+        parentDir: effectiveParent,
         repoPath,
         repoColor,
       });
@@ -631,7 +666,7 @@ export function FileTree({
             try {
               const payload = JSON.parse(raw) as { absPath?: string; source?: string };
               if (payload.absPath && (payload.source === 'tree' || payload.source === 'tree-dir')) {
-                void handleMoveIntoDir(payload.absPath, node.absPath);
+                void handleMoveIntoDir(payload.absPath, node.absPath, payload.source === 'tree-dir');
               }
             } catch {
               // ignore
@@ -640,7 +675,10 @@ export function FileTree({
           onClick={() => {
             setFocusedPath(node.absPath);
             if (node.isDir) toggleDir(node.absPath, repoPath, repoColor);
-            else onOpenFile(node.absPath, repoPath, repoColor);
+            else onOpenFile(node.absPath, repoPath, repoColor, { preview: true });
+          }}
+          onDblClick={() => {
+            if (!node.isDir) onOpenFile(node.absPath, repoPath, repoColor, { preview: false });
           }}
           onContextMenu={(e) => {
             setFocusedPath(node.absPath);
@@ -651,7 +689,7 @@ export function FileTree({
               name: node.name,
               isDir: node.isDir,
               isRoot: false,
-              parentDir,
+              parentDir: effectiveParent,
               repoPath,
               repoName: rootName,
               repoColor,
@@ -674,7 +712,7 @@ export function FileTree({
             <form
               style={{ flex: 1 }}
               onClick={(e) => e.stopPropagation()}
-              onSubmit={(e) => handleRenameSubmit(e, node.absPath, parentDir, node.isDir, repoPath, repoColor)}
+              onSubmit={(e) => handleRenameSubmit(e, node.absPath, effectiveParent, node.isDir, repoPath, repoColor)}
             >
               <input
                 ref={renameInputRef}
@@ -688,8 +726,27 @@ export function FileTree({
                 onBlur={() => setRenamingPath(null)}
               />
             </form>
+          ) : isCompact ? (
+            <span class="tree-row-label" style={{ color: statusColor }} data-tip={formatNodeTip(node)}>
+              {chain.map((seg, idx) => (
+                <span key={seg.absPath}>
+                  {idx > 0 && <span style={{ opacity: 0.5, margin: '0 1px' }}>/</span>}
+                  <span
+                    class="compact-folder-seg"
+                    onClick={(e) => {
+                      if (idx < chain.length - 1) {
+                        e.stopPropagation();
+                        toggleDir(seg.absPath, repoPath, repoColor);
+                      }
+                    }}
+                  >
+                    {seg.name}
+                  </span>
+                </span>
+              ))}
+            </span>
           ) : (
-            <span class="tree-row-label" style={{ color: statusColor }} data-tip={node.absPath}>
+            <span class="tree-row-label" style={{ color: statusColor }} data-tip={formatNodeTip(node)}>
               {node.name}
             </span>
           )}
@@ -810,6 +867,19 @@ export function FileTree({
           >
             <SearchNavIcon size={12} />
           </button>
+          <button
+            class="icon-btn"
+            disabled={!activeFilePath}
+            data-tip="在文件树中定位当前文件"
+            onClick={() => {
+              if (activeFilePath) {
+                setFocusedPath(activeFilePath);
+                void expandAncestorsFor(activeFilePath);
+              }
+            }}
+          >
+            <span style={{ fontSize: '12px', lineHeight: 1 }}>◎</span>
+          </button>
           <button class={`icon-btn ${showIgnored ? 'active' : ''}`} data-tip={t(locale, 'showIgnoredDirs')} onClick={() => setShowIgnored((v) => !v)}>
             <EyeIcon off={!showIgnored} size={13} />
           </button>
@@ -892,7 +962,7 @@ export function FileTree({
                     try {
                       const payload = JSON.parse(raw) as { absPath?: string; source?: string };
                       if (payload.absPath && (payload.source === 'tree' || payload.source === 'tree-dir')) {
-                        void handleMoveIntoDir(payload.absPath, root.path);
+                        void handleMoveIntoDir(payload.absPath, root.path, payload.source === 'tree-dir');
                       }
                     } catch {
                       // ignore
@@ -978,6 +1048,33 @@ export function FileTree({
                   <button class="context-menu-item" onClick={() => { onOpenDiff(ctxMenu.absPath, ctxMenu.relFromRepo, ctxMenu.repoPath!, ctxMenu.repoName || '', ctxMenu.repoColor || '#38BDF8'); setCtxMenu(null); }}>
                     <DiffIcon size={13} /><span>{t(locale, 'viewDiff')}</span>
                   </button>
+                )}
+                {onCompareFiles && (
+                  <>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setCompareSource(ctxMenu.absPath);
+                        setCtxMenu(null);
+                        onToast(`已选择比较基准: ${ctxMenu.name}`, 'info');
+                      }}
+                    >
+                      <DiffIcon size={13} /><span>选择以进行比较</span>
+                    </button>
+                    {compareSource && compareSource !== ctxMenu.absPath && (
+                      <button
+                        class="context-menu-item"
+                        onClick={() => {
+                          const left = compareSource;
+                          const right = ctxMenu.absPath;
+                          setCtxMenu(null);
+                          onCompareFiles(left, right);
+                        }}
+                      >
+                        <DiffIcon size={13} /><span>与已选文件比较 ({compareSource.split('/').pop()})</span>
+                      </button>
+                    )}
+                  </>
                 )}
                 <button
                   class="context-menu-item"

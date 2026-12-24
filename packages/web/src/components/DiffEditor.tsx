@@ -33,8 +33,12 @@ interface Props {
   absPath: string;
   mode: 'working' | 'staged' | 'branch';
   compareRef?: string;
+  compareLeftPath?: string;
   commitHash?: string;
   reloadNonce?: number;
+  saveAllNonce?: number;
+  diffFileCounter?: { current: number; total: number };
+  onNavigateDiffFile?: (delta: -1 | 1) => void;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
@@ -117,8 +121,12 @@ export function DiffEditor({
   absPath,
   mode,
   compareRef,
+  compareLeftPath,
   commitHash,
   reloadNonce = 0,
+  saveAllNonce = 0,
+  diffFileCounter,
+  onNavigateDiffFile,
   isDark,
   settings,
   onUpdateSettings,
@@ -140,13 +148,16 @@ export function DiffEditor({
   const draftTimerRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
-  const lastTargetKeyRef = useRef(`${repoPath}:${relPath}:${mode}:${compareRef || ''}:${commitHash || ''}`);
+  const lastTargetKeyRef = useRef(`${repoPath}:${relPath}:${mode}:${compareRef || ''}:${compareLeftPath || ''}:${commitHash || ''}`);
   const lastReloadNonceRef = useRef(reloadNonce);
+  const lastSaveAllNonceRef = useRef(saveAllNonce);
   const scrolledKeyRef = useRef('');
   const rulerDragCleanupRef = useRef<(() => void) | null>(null);
   const measureRafRef = useRef<number>(0);
 
   const [diff, setDiff] = useState<DiffResult | null>(null);
+  const [swapped, setSwapped] = useState(false);
+  const [diffCtxMenu, setDiffCtxMenu] = useState<{ x: number; y: number; hunkIndex: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
   dirtyRef.current = dirty;
@@ -175,7 +186,13 @@ export function DiffEditor({
   };
 
   const getScrollContainer = (): HTMLElement | null => {
-    if (mergeRef.current) return mergeRef.current.dom;
+    if (mergeRef.current) {
+      const mv = mergeRef.current;
+      if (mv.dom.scrollHeight > mv.dom.clientHeight + 1) return mv.dom;
+      if (mv.b.scrollDOM.scrollHeight > mv.b.scrollDOM.clientHeight + 1) return mv.b.scrollDOM;
+      if (mv.a.scrollDOM.scrollHeight > mv.a.scrollDOM.clientHeight + 1) return mv.a.scrollDOM;
+      return mv.dom;
+    }
     if (unifiedRef.current) return unifiedRef.current.scrollDOM;
     return null;
   };
@@ -308,6 +325,31 @@ export function DiffEditor({
   const loadDiff = async (preserveDirtyOnReload = false, silent = false, forceLoad = false) => {
     const seq = ++loadSeqRef.current;
 
+    if (compareLeftPath) {
+      if (!silent) setLoading(true);
+      setDiskConflict(null);
+      try {
+        const res = await bridge.callTool<{ diff: DiffResult }>('agy_fs_compare_files', {
+          leftPath: compareLeftPath,
+          rightPath: absPath,
+        });
+        if (seq !== loadSeqRef.current) return;
+        setDiff(res.diff);
+        shaRef.current = res.diff.sha256;
+        origModifiedRef.current = res.diff.modifiedContent;
+        liveEditedDocRef.current = null;
+        setDirty(false);
+        dirtyRef.current = false;
+        onDirtyChange(false);
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        onToast(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        if (!silent && seq === loadSeqRef.current) setLoading(false);
+      }
+      return;
+    }
+
     if (commitHash) {
       if (!silent) setLoading(true);
       setDiskConflict(null);
@@ -383,9 +425,10 @@ export function DiffEditor({
   };
 
   useEffect(() => {
-    const targetKey = `${repoPath}:${relPath}:${mode}:${compareRef || ''}:${commitHash || ''}`;
+    const targetKey = `${repoPath}:${relPath}:${mode}:${compareRef || ''}:${compareLeftPath || ''}:${commitHash || ''}`;
     const isSameTargetReload =
       lastTargetKeyRef.current === targetKey && lastReloadNonceRef.current !== reloadNonce;
+    if (!isSameTargetReload) setSwapped(false);
     lastTargetKeyRef.current = targetKey;
     lastReloadNonceRef.current = reloadNonce;
     void loadDiff(isSameTargetReload);
@@ -398,7 +441,15 @@ export function DiffEditor({
         measureRafRef.current = 0;
       }
     };
-  }, [repoPath, relPath, mode, compareRef, commitHash, settings.diffIgnoreWhitespace, reloadNonce]);
+  }, [repoPath, relPath, mode, compareRef, compareLeftPath, commitHash, settings.diffIgnoreWhitespace, reloadNonce]);
+
+  useEffect(() => {
+    if (saveAllNonce === lastSaveAllNonceRef.current) return;
+    lastSaveAllNonceRef.current = saveAllNonce;
+    if (dirtyRef.current && diff?.editable && !swapped) {
+      void handleSaveRef.current(false);
+    }
+  }, [saveAllNonce, diff?.editable, swapped]);
 
   const handleSave = async (force = false) => {
     const view = getRightView();
@@ -510,10 +561,13 @@ export function DiffEditor({
   handleSaveRef.current = handleSave;
   handleQuoteRightRef.current = handleQuoteRightSelection;
 
-  // Close more menu on outside click / Escape
+  // Close more menu & diff context menu on outside click / Escape
   useEffect(() => {
-    if (!moreMenuPos) return;
-    const close = () => setMoreMenuPos(null);
+    if (!moreMenuPos && !diffCtxMenu) return;
+    const close = () => {
+      setMoreMenuPos(null);
+      setDiffCtxMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
     };
@@ -523,7 +577,7 @@ export function DiffEditor({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [moreMenuPos]);
+  }, [moreMenuPos, diffCtxMenu]);
 
   // Mount Split MergeView or Unified MergeView
   useEffect(() => {
@@ -554,6 +608,10 @@ export function DiffEditor({
       ...getLanguageExtension(diff.language),
     ];
 
+    const effectiveEditable = Boolean(diff.editable && !swapped);
+    const leftDoc = swapped ? initialModified : diff.baseContent;
+    const rightDoc = swapped ? diff.baseContent : initialModified;
+
     const editableRightExtensions = [
       ...sharedExtensions,
       history(),
@@ -577,7 +635,7 @@ export function DiffEditor({
           {
             key: 'Mod-s',
             run: () => {
-              void handleSaveRef.current(false);
+              if (effectiveEditable) void handleSaveRef.current(false);
               return true;
             },
           },
@@ -605,8 +663,8 @@ export function DiffEditor({
         ]),
       ),
       keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
-      EditorView.editable.of(diff.editable),
-      EditorState.readOnly.of(!diff.editable),
+      EditorView.editable.of(effectiveEditable),
+      EditorState.readOnly.of(!effectiveEditable),
       EditorView.updateListener.of((update) => {
         if (update.geometryChanged || update.docChanged) {
           scheduleRecomputeRuler(diff);
@@ -616,7 +674,7 @@ export function DiffEditor({
           const block = update.view.lineBlockAt(head);
           setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
         }
-        if (!update.docChanged || !diff.editable) return;
+        if (!update.docChanged || !effectiveEditable) return;
         const text = update.state.doc.toString();
         const isDirty = text !== origModifiedRef.current;
         liveEditedDocRef.current = isDirty ? text : null;
@@ -645,13 +703,14 @@ export function DiffEditor({
     const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${commitHash || ''}:${settings.diffLayout}`;
 
     if (settings.diffLayout === 'split') {
+      const hostEl = hostRef.current;
       const mv = new MergeView({
-        parent: hostRef.current,
+        parent: hostEl,
         orientation: 'a-b',
         gutter: true,
         collapseUnchanged: collapseConfig,
         a: {
-          doc: diff.baseContent,
+          doc: leftDoc,
           extensions: [
             ...sharedExtensions,
             EditorView.editable.of(false),
@@ -659,7 +718,7 @@ export function DiffEditor({
           ],
         },
         b: {
-          doc: initialModified,
+          doc: rightDoc,
           extensions: editableRightExtensions,
         },
       });
@@ -668,8 +727,10 @@ export function DiffEditor({
       const sc = mv.dom;
       const onScroll = () => syncViewportFromScroll();
       sc.addEventListener('scroll', onScroll, { passive: true });
+      hostEl.addEventListener('scroll', onScroll, { passive: true, capture: true });
       const ro = new ResizeObserver(() => scheduleRecomputeRuler(diff));
       ro.observe(sc);
+      ro.observe(mv.b.contentDOM);
 
       let raf2 = 0;
       const raf = requestAnimationFrame(() => {
@@ -695,22 +756,24 @@ export function DiffEditor({
         cancelAnimationFrame(raf);
         if (raf2) cancelAnimationFrame(raf2);
         sc.removeEventListener('scroll', onScroll);
+        hostEl.removeEventListener('scroll', onScroll, true);
         ro.disconnect();
-        if (dirtyRef.current) {
+        if (dirtyRef.current && effectiveEditable) {
           liveEditedDocRef.current = mv.b.state.doc.toString();
         }
         mv.destroy();
         mergeRef.current = null;
       };
     } else {
+      const hostEl = hostRef.current;
       const view = new EditorView({
-        parent: hostRef.current,
+        parent: hostEl,
         state: EditorState.create({
-          doc: initialModified,
+          doc: rightDoc,
           extensions: [
             ...editableRightExtensions,
             unifiedMergeView({
-              original: diff.baseContent,
+              original: leftDoc,
               mergeControls: false,
               highlightChanges: true,
               gutter: true,
@@ -724,8 +787,10 @@ export function DiffEditor({
       const sc = view.scrollDOM;
       const onScroll = () => syncViewportFromScroll();
       sc.addEventListener('scroll', onScroll, { passive: true });
+      hostEl.addEventListener('scroll', onScroll, { passive: true, capture: true });
       const ro = new ResizeObserver(() => scheduleRecomputeRuler(diff));
       ro.observe(sc);
+      ro.observe(view.contentDOM);
 
       let raf2 = 0;
       const raf = requestAnimationFrame(() => {
@@ -751,8 +816,9 @@ export function DiffEditor({
         cancelAnimationFrame(raf);
         if (raf2) cancelAnimationFrame(raf2);
         sc.removeEventListener('scroll', onScroll);
+        hostEl.removeEventListener('scroll', onScroll, true);
         ro.disconnect();
-        if (dirtyRef.current) {
+        if (dirtyRef.current && effectiveEditable) {
           liveEditedDocRef.current = view.state.doc.toString();
         }
         view.destroy();
@@ -765,7 +831,9 @@ export function DiffEditor({
     diff?.sha256,
     diff?.baseRef,
     diff?.mode,
+    compareLeftPath,
     commitHash,
+    swapped,
     isDark,
     locale,
     settings.diffLayout,
@@ -838,6 +906,13 @@ export function DiffEditor({
         </div>
 
         <div class="editor-toolbar-actions">
+          {onNavigateDiffFile && diffFileCounter && diffFileCounter.total > 1 && (
+            <span class="diff-nav-pill" data-tip="切换上一个/下一个修改文件">
+              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => onNavigateDiffFile(-1)} data-tip="上一个修改文件">‹</button>
+              <span class="diff-nav-count">{diffFileCounter.current}/{diffFileCounter.total}</span>
+              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => onNavigateDiffFile(1)} data-tip="下一个修改文件">›</button>
+            </span>
+          )}
           {rulerMarks.length > 0 && (
             <span class="diff-nav-pill" data-tip="变更导航 (Alt+F5 / Shift+Alt+F5)">
               <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => jumpToChunk(-1)} data-tip="上一处修改 (Shift+Alt+F5)">↑</button>
@@ -845,7 +920,7 @@ export function DiffEditor({
               <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => jumpToChunk(1)} data-tip="下一处修改 (Alt+F5)">↓</button>
             </span>
           )}
-          {diff.editable && dirty && (
+          {diff.editable && !swapped && dirty && (
             <button
               class="btn-primary editor-save-pill"
               data-tip={t(locale, 'saveTip')}
@@ -855,6 +930,13 @@ export function DiffEditor({
               {saving ? t(locale, 'saving') : t(locale, 'save')}
             </button>
           )}
+          <button
+            class={`icon-btn ${swapped ? 'active' : ''}`}
+            data-tip={swapped ? '还原左右对比顺序' : '左右互换 (Swap Left/Right，只读预览)'}
+            onClick={() => setSwapped((v) => !v)}
+          >
+            ⇄
+          </button>
           <button
             class={`icon-btn ${settings.diffLayout === 'split' ? 'active' : ''}`}
             data-tip={t(locale, 'diffLayoutTip')}
@@ -1079,7 +1161,30 @@ export function DiffEditor({
         </div>
       ) : (
         <div class="diff-stage-wrap">
-          <div ref={hostRef} class="editor-stage diff-editor-stage" />
+          <div
+            ref={hostRef}
+            class="editor-stage cm-host-wrap diff-editor-stage"
+            onContextMenu={(e) => {
+              if (commitHash || compareLeftPath || diff.conflicted || (mode !== 'working' && mode !== 'staged') || diff.hunks.length === 0) return;
+              const view = getRightView();
+              if (!view) return;
+              const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+              if (pos === null) return;
+              const ln = view.state.doc.lineAt(pos).number;
+              const hit = diff.hunks.find((h) => {
+                const start = Math.max(1, h.newStart || h.oldStart || 1);
+                const end = start + Math.max(1, h.newLines || 1);
+                return ln >= start - 2 && ln <= end + 2;
+              });
+              if (!hit) return;
+              e.preventDefault();
+              setDiffCtxMenu({
+                x: Math.min(e.clientX, Math.max(8, window.innerWidth - 200)),
+                y: Math.min(e.clientY, Math.max(8, window.innerHeight - 120)),
+                hunkIndex: hit.index,
+              });
+            }}
+          />
           <div
             ref={rulerRef}
             class="diff-overview-ruler"
@@ -1106,6 +1211,63 @@ export function DiffEditor({
           </div>
         </div>
       )}
+
+      {/* Right-click Hunk Action Menu */}
+      {diffCtxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${diffCtxMenu.x}px`, top: `${diffCtxMenu.y}px`, minWidth: '180px' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {mode === 'working' ? (
+              <>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    const idx = diffCtxMenu.hunkIndex;
+                    setDiffCtxMenu(null);
+                    void handleHunkAction(idx, 'stage');
+                  }}
+                >
+                  <PlusIcon size={12} />
+                  <span>暂存当前修改块 (#{diffCtxMenu.hunkIndex + 1})</span>
+                </button>
+                <button
+                  class="context-menu-item danger"
+                  onClick={() => {
+                    const idx = diffCtxMenu.hunkIndex;
+                    setDiffCtxMenu(null);
+                    onRequestConfirm({
+                      title: `确认还原修改块 #${idx + 1}`,
+                      message: `确定还原 ${fileName} 修改块 #${idx + 1} 吗？此块改动将无法恢复。`,
+                      confirmLabel: '确认还原',
+                      danger: true,
+                      onConfirm: () => handleHunkAction(idx, 'revert'),
+                    });
+                  }}
+                >
+                  <UndoIcon size={12} />
+                  <span>还原当前修改块 (#{diffCtxMenu.hunkIndex + 1})</span>
+                </button>
+              </>
+            ) : (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  const idx = diffCtxMenu.hunkIndex;
+                  setDiffCtxMenu(null);
+                  void handleHunkAction(idx, 'unstage');
+                }}
+              >
+                <MinusIcon size={12} />
+                <span>取消暂存修改块 (#{diffCtxMenu.hunkIndex + 1})</span>
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
 
       {/* Portaled Diff More Menu */}
       {moreMenuPos &&

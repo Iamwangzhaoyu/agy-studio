@@ -36,6 +36,15 @@ export class StateStore {
                 Boolean(p && typeof p.id === 'string' && Array.isArray(p.roots) && p.roots.length > 0),
             )
           : [];
+        const recentProjects = Array.isArray(parsed.recentProjects)
+          ? parsed.recentProjects
+              .filter((r) => Boolean(r && typeof r.name === 'string' && Array.isArray(r.roots) && r.roots.length > 0))
+              .slice(0, 10)
+          : [];
+        const projectSessions =
+          parsed.projectSessions && typeof parsed.projectSessions === 'object'
+            ? parsed.projectSessions
+            : {};
         return {
           version: 1,
           projects,
@@ -48,6 +57,8 @@ export class StateStore {
             ...DEFAULT_SETTINGS,
             ...(parsed.settings ?? {}),
           },
+          recentProjects,
+          projectSessions,
         };
       }
     } catch {
@@ -59,6 +70,8 @@ export class StateStore {
       projects: [],
       activeProjectId: null,
       settings: { ...DEFAULT_SETTINGS },
+      recentProjects: [],
+      projectSessions: {},
     };
   }
 
@@ -108,6 +121,9 @@ export class StateStore {
 
     this.state.projects.push(project);
     this.state.activeProjectId = project.id;
+    if (Array.isArray(this.state.recentProjects)) {
+      this.state.recentProjects = this.state.recentProjects.filter((r) => !r.roots.includes(realDir));
+    }
     this.persist();
     return { project: structuredClone(project), state: this.getState() };
   }
@@ -165,10 +181,63 @@ export class StateStore {
   removeProject(projectId: string): PersistedState {
     const idx = this.state.projects.findIndex((p) => p.id === projectId);
     if (idx === -1) return this.getState();
-    this.state.projects.splice(idx, 1);
+    const [removed] = this.state.projects.splice(idx, 1);
+    if (removed && removed.roots.length > 0) {
+      const prev = this.state.recentProjects ?? [];
+      const primaryRoot = removed.roots[0];
+      const filtered = prev.filter((r) => r.roots[0] !== primaryRoot);
+      this.state.recentProjects = [
+        { name: removed.name, roots: [...removed.roots], closedAt: Date.now() },
+        ...filtered,
+      ].slice(0, 10);
+    }
+    if (this.state.projectSessions && projectId in this.state.projectSessions) {
+      delete this.state.projectSessions[projectId];
+    }
     if (this.state.activeProjectId === projectId) {
       this.state.activeProjectId = this.state.projects[Math.max(0, idx - 1)]?.id ?? null;
     }
+    this.persist();
+    return this.getState();
+  }
+
+  reorderProjects(projectIds: string[]): PersistedState {
+    const byId = new Map(this.state.projects.map((p) => [p.id, p]));
+    const next: ProjectTabConfig[] = [];
+    const seen = new Set<string>();
+    for (const id of projectIds) {
+      const proj = byId.get(id);
+      if (proj && !seen.has(id)) {
+        seen.add(id);
+        next.push(proj);
+      }
+    }
+    for (const proj of this.state.projects) {
+      if (!seen.has(proj.id)) next.push(proj);
+    }
+    this.state.projects = next;
+    this.persist();
+    return this.getState();
+  }
+
+  saveProjectSession(projectId: string, openTabs: string[], activeTabPath: string | null): PersistedState {
+    if (!this.state.projects.some((p) => p.id === projectId)) return this.getState();
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const p of openTabs) {
+      if (typeof p === 'string' && p.trim() && !seen.has(p)) {
+        seen.add(p);
+        deduped.push(p);
+        if (deduped.length >= 15) break;
+      }
+    }
+    this.state.projectSessions = {
+      ...(this.state.projectSessions ?? {}),
+      [projectId]: {
+        openTabs: deduped,
+        activeTabPath: activeTabPath || null,
+      },
+    };
     this.persist();
     return this.getState();
   }
@@ -178,6 +247,12 @@ export class StateStore {
       ...this.state.settings,
       ...patch,
     };
+    this.persist();
+    return this.getState();
+  }
+
+  resetSettings(): PersistedState {
+    this.state.settings = { ...DEFAULT_SETTINGS };
     this.persist();
     return this.getState();
   }

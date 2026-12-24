@@ -1593,23 +1593,27 @@ button:disabled {
 }
 
 /* Diff Merge View overrides: MergeView is the sole vertical scroll container */
-.cm-host-wrap .cm-mergeView {
+.cm-host-wrap .cm-mergeView,
+.diff-editor-stage .cm-mergeView {
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
 }
 
-.cm-host-wrap .cm-mergeViewEditors {
+.cm-host-wrap .cm-mergeViewEditors,
+.diff-editor-stage .cm-mergeViewEditors {
   height: auto !important;
   min-height: 100%;
 }
 
-.cm-host-wrap .cm-mergeView .cm-editor {
+.cm-host-wrap .cm-mergeView .cm-editor,
+.diff-editor-stage .cm-mergeView .cm-editor {
   height: auto !important;
   min-height: 100%;
 }
 
-.cm-host-wrap .cm-mergeView .cm-scroller {
+.cm-host-wrap .cm-mergeView .cm-scroller,
+.diff-editor-stage .cm-mergeView .cm-scroller {
   overflow-x: auto !important;
   overflow-y: visible !important;
 }
@@ -2826,3 +2830,31 @@ button:disabled {
 .tree-filter-input:focus { border-color: var(--accent); }
 .tree-row.drop-target { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
 .tree-empty-hint { color: var(--text-muted); font-size: 11px; font-style: italic; padding: 2px 8px; }
+
+/* Batch 4B additions */
+.cm-cmd-pointer, .cm-cmd-pointer .cm-content, .cm-cmd-pointer .cm-line { cursor: pointer !important; }
+.cm-cmd-link-underline { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 2px; color: var(--accent) !important; cursor: pointer !important; }
+.cm-sticky-scroll { position: sticky; top: 0; z-index: 12; background: var(--bg-secondary); border-bottom: 1px solid var(--border-subtle); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; }
+.cm-sticky-line { display: flex; align-items: center; gap: 8px; padding: 1px 10px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); }
+.cm-sticky-line:hover { background: var(--bg-hover); color: var(--text-primary); }
+.cm-sticky-ln { min-width: 30px; text-align: right; color: var(--text-muted); font-size: 10.5px; user-select: none; }
+.cm-todo-tag { font-weight: 700; padding: 0 3px; border-radius: 3px; background: rgba(234, 179, 8, 0.22); color: var(--warning); }
+.md-split-wrap { flex: 1; min-height: 0; display: flex; flex-direction: row; overflow: hidden; }
+.md-split-pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.md-split-pane + .md-split-pane { border-left: 1px solid var(--border-primary); }
+.compact-folder-seg { border-radius: 3px; padding: 0 2px; }
+.compact-folder-seg:hover { background: var(--bg-hover); color: var(--accent); }
+.qo-hl { color: var(--accent); font-weight: 700; }
+.term-xterm-wrap.drop-active { box-shadow: inset 0 0 0 2px var(--accent); }
+
+/* Cursor-style Peek Popover (clean native elevated surface) */
+.peek-popover { position: fixed; z-index: 9650; width: min(440px, calc(100vw - 20px)); max-height: 410px; display: flex; flex-direction: column; background: var(--bg-elevated); border: 1px solid var(--border-primary); border-radius: 10px; box-shadow: var(--shadow-float); overflow: hidden; animation: agy-modal-in 0.12s ease; }
+.peek-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: var(--bg-secondary); border-bottom: 1px solid var(--border-subtle); font-size: 11.5px; font-weight: 600; }
+.peek-list { max-height: 185px; overflow-y: auto; padding: 4px; border-bottom: 1px solid var(--border-subtle); }
+.peek-item { width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 5px 8px; border-radius: 6px; text-align: left; font-size: 11.5px; }
+.peek-item:hover, .peek-item.selected { background: var(--accent-soft); }
+.peek-code-preview { max-height: 150px; overflow: auto; padding: 6px 0; background: var(--bg-editor); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; }
+.peek-code-line { display: flex; gap: 8px; padding: 0 10px; white-space: pre; }
+.peek-code-line.target { background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
+.peek-code-ln { min-width: 28px; text-align: right; color: var(--text-muted); user-select: none; }
+

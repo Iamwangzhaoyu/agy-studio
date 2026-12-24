@@ -6,7 +6,14 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { Locale, TerminalPollResult } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
-import { ExternalIcon, PlusIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
+import { AGY_DRAG_MIME } from './FileTree';
+import { ExternalIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
+
+function shellEscapePath(p: string): string {
+  if (!p) return '';
+  if (/^[a-zA-Z0-9_./:-]+$/.test(p)) return p;
+  return `'${p.replace(/'/g, `'"'"'`)}'`;
+}
 
 export interface TerminalPaneState {
   sessionId: string;
@@ -32,14 +39,17 @@ interface Props {
   isDark: boolean;
   visible: boolean;
   creating?: boolean;
+  maximized?: boolean;
   groups: TerminalGroup[];
   activeGroupId: string | null;
   height: number;
   onStartResize: (e: MouseEvent) => void;
+  onToggleMaximize?: () => void;
   onSelectGroup: (groupId: string) => void;
   onFocusPane: (groupId: string, sessionId: string) => void;
   onNewTerminal: (cwd?: string) => void;
   onSplitTerminal: (groupId: string, cwd?: string) => void;
+  onRestartPane?: (groupId: string, sessionId: string) => void;
   onClosePane: (groupId: string, sessionId: string) => void;
   onOpenExternal: (cwd?: string) => void;
   onUpdatePane: (sessionId: string, updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
@@ -107,6 +117,8 @@ function XtermPane({
   focused,
   registerClear,
   onFocus,
+  onSplitSelf,
+  onRestartSelf,
   onUpdatePane,
   onAttachText,
   onOpenFile,
@@ -120,6 +132,8 @@ function XtermPane({
   focused: boolean;
   registerClear: (sessionId: string, fn: (() => void) | null) => void;
   onFocus: () => void;
+  onSplitSelf?: () => void;
+  onRestartSelf?: () => void;
   onUpdatePane: (updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
   onOpenFile?: (absPath: string, line?: number, col?: number) => void;
@@ -146,6 +160,9 @@ function XtermPane({
   onAttachTextRef.current = onAttachText;
   const onOpenFileRef = useRef(onOpenFile);
   onOpenFileRef.current = onOpenFile;
+  const onSplitSelfRef = useRef(onSplitSelf);
+  onSplitSelfRef.current = onSplitSelf;
+  const [dropActive, setDropActive] = useState(false);
   const [selectedText, setSelectedText] = useState('');
   const [termCtxMenu, setTermCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -424,6 +441,11 @@ function XtermPane({
         return false;
       }
 
+      if (mod && e.key === '\\') {
+        if (e.type === 'keydown') onSplitSelfRef.current?.();
+        return false;
+      }
+
       if (mod && key === 'f' && !e.shiftKey) {
         if (e.type === 'keydown') {
           setSearchOpen(true);
@@ -591,8 +613,33 @@ function XtermPane({
       }}
     >
       <div
-        class="term-xterm-wrap"
+        class={`term-xterm-wrap ${dropActive ? 'drop-active' : ''}`}
         onClick={() => termRef.current?.focus()}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes(AGY_DRAG_MIME)) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            if (!dropActive) setDropActive(true);
+          }
+        }}
+        onDragLeave={() => setDropActive(false)}
+        onDrop={(e) => {
+          setDropActive(false);
+          const raw = e.dataTransfer?.getData(AGY_DRAG_MIME);
+          if (!raw) return;
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            const parsed = JSON.parse(raw) as { absPath?: string; filePath?: string };
+            const targetPath = parsed.absPath || parsed.filePath;
+            if (targetPath) {
+              enqueueInput(`${shellEscapePath(targetPath)} `);
+              termRef.current?.focus();
+            }
+          } catch {
+            // ignore malformed drag payload
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -705,6 +752,20 @@ function XtermPane({
             >
               复制全部输出
             </button>
+            {onRestartSelf && (
+              <>
+                <div class="context-menu-sep" />
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setTermCtxMenu(null);
+                    onRestartSelf();
+                  }}
+                >
+                  重启终端
+                </button>
+              </>
+            )}
           </div>,
           document.body,
         )}
@@ -717,14 +778,17 @@ export function TerminalPanel({
   isDark,
   visible,
   creating = false,
+  maximized = false,
   groups,
   activeGroupId,
   height,
   onStartResize,
+  onToggleMaximize,
   onSelectGroup,
   onFocusPane,
   onNewTerminal,
   onSplitTerminal,
+  onRestartPane,
   onClosePane,
   onOpenExternal,
   onUpdatePane,
@@ -831,7 +895,9 @@ export function TerminalPanel({
     <section
       class="terminal-dock"
       style={{
-        height: `${height}px`,
+        height: maximized ? '100%' : `${height}px`,
+        maxHeight: maximized ? '100%' : undefined,
+        flex: maximized ? '1 1 100%' : undefined,
         display: visible ? 'flex' : 'none',
       }}
     >
@@ -914,6 +980,15 @@ export function TerminalPanel({
           >
             <PlusIcon size={13} />
           </button>
+          {focusedPane && activeGroup && onRestartPane && (
+            <button
+              class="icon-btn"
+              data-tip="重启当前终端会话"
+              onClick={() => onRestartPane(activeGroup.id, focusedPane.sessionId)}
+            >
+              <RefreshIcon size={12} />
+            </button>
+          )}
           {focusedPane && (
             <button
               class="icon-btn"
@@ -930,6 +1005,15 @@ export function TerminalPanel({
           >
             <ExternalIcon size={13} />
           </button>
+          {onToggleMaximize && (
+            <button
+              class={`icon-btn ${maximized ? 'active' : ''}`}
+              data-tip={maximized ? '还原终端面板高度' : '最大化终端面板'}
+              onClick={onToggleMaximize}
+            >
+              <span style={{ fontSize: '11px', lineHeight: 1 }}>{maximized ? '⤡' : '⤢'}</span>
+            </button>
+          )}
           <button
             class={`icon-btn ${showSideList ? 'active' : ''}`}
             data-tip="显示 / 隐藏右侧终端会话树"
@@ -996,6 +1080,8 @@ export function TerminalPanel({
                         focused={isGroupActive && group.focusedSessionId === pane.sessionId}
                         registerClear={registerClear}
                         onFocus={() => onFocusPane(group.id, pane.sessionId)}
+                        onSplitSelf={() => onSplitTerminal(group.id, pane.cwd)}
+                        onRestartSelf={onRestartPane ? () => onRestartPane(group.id, pane.sessionId) : undefined}
                         onUpdatePane={(updater) => onUpdatePane(pane.sessionId, updater)}
                         onAttachText={onAttachText}
                         onOpenFile={onOpenFile}

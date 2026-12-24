@@ -6,9 +6,12 @@ export interface ConfirmDialogRequest {
   message: string;
   detail?: string;
   confirmLabel?: string;
+  secondaryLabel?: string;
+  secondaryDanger?: boolean;
   cancelLabel?: string;
   danger?: boolean;
   onConfirm: () => void | Promise<void>;
+  onSecondary?: () => void | Promise<void>;
 }
 
 interface Props {
@@ -55,6 +58,18 @@ export function ConfirmDialog({ request, onClose }: Props): JSX.Element | null {
           <button class="btn-secondary" onClick={onClose}>
             {request.cancelLabel || '取消'}
           </button>
+          {request.secondaryLabel && request.onSecondary && (
+            <button
+              class={request.secondaryDanger ? 'btn-danger-solid' : 'btn-secondary'}
+              onClick={() => {
+                const fn = request.onSecondary!;
+                onClose();
+                void fn();
+              }}
+            >
+              {request.secondaryLabel}
+            </button>
+          )}
           <button
             class={request.danger ? 'btn-danger-solid' : 'btn-primary'}
             autoFocus

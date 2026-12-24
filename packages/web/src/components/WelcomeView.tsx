@@ -1,17 +1,18 @@
 import { useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { Locale } from '@shared/types';
+import type { Locale, RecentProjectEntry } from '@shared/types';
 import { t } from '../i18n';
 import { FolderIcon } from './Icons';
 
 interface Props {
   locale: Locale;
   busy: boolean;
+  recentProjects?: RecentProjectEntry[];
   onPickFolder: () => Promise<void>;
   onAddPath: (dirPath: string) => Promise<void>;
 }
 
-export function WelcomeView({ locale, busy, onPickFolder, onAddPath }: Props): JSX.Element {
+export function WelcomeView({ locale, busy, recentProjects = [], onPickFolder, onAddPath }: Props): JSX.Element {
   const [pathInput, setPathInput] = useState('');
 
   const handleSubmit = async (e: Event) => {
@@ -47,6 +48,36 @@ export function WelcomeView({ locale, busy, onPickFolder, onAddPath }: Props): J
             {t(locale, 'add')}
           </button>
         </form>
+
+        {recentProjects.length > 0 && (
+          <div style={{ marginTop: '4px' }}>
+            <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '5px' }}>
+              最近打开的项目
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '140px', overflowY: 'auto' }}>
+              {recentProjects.slice(0, 8).map((rp) => {
+                const primaryPath = rp.roots[0] || '';
+                if (!primaryPath) return null;
+                return (
+                  <button
+                    key={primaryPath}
+                    class="tree-row"
+                    style={{ width: '100%', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--border-subtle)', background: 'var(--bg-secondary)', textAlign: 'left' }}
+                    disabled={busy}
+                    data-tip={primaryPath}
+                    onClick={() => void onAddPath(primaryPath)}
+                  >
+                    <FolderIcon open={false} size={13} />
+                    <span style={{ fontWeight: 600, fontSize: '12px' }}>{rp.name}</span>
+                    <span style={{ fontSize: '11px', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginLeft: '6px' }}>
+                      {primaryPath}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <ul class="welcome-hints">
           <li>{t(locale, 'welcomeHint1')}</li>

@@ -23,6 +23,7 @@ import type {
 } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
 import {
+  buildCmdLinkHighlight,
   buildCursorExtras,
   buildErrorLensExtension,
   buildGitBlameExtension,
@@ -30,14 +31,21 @@ import {
   buildGlobalSearchHighlight,
   buildInternalDragGuard,
   compileGlobalSearchRegex,
+  dedupSelectedLines,
   getLanguageExtension,
   getSearchPhrases,
   insertTurboConsoleLog,
+  joinSelectedLines,
   removeAllTurboLogs,
+  runFoldAll,
+  runUnfoldAll,
   setBlameMapEffect,
+  setCmdLinkEffect,
   setDiagnosticsEffect,
   setGitGutterEffect,
   setGlobalSearchEffect,
+  sortSelectedLines,
+  transformSelectionCase,
   type GlobalSearchHighlightSpec,
 } from '../extensions/cursorExtras';
 import { t } from '../i18n';
@@ -54,12 +62,16 @@ interface Props {
   relPath: string;
   repoPath?: string;
   jumpLine?: number;
+  jumpCol?: number;
   reloadNonce?: number;
+  saveAllNonce?: number;
+  editorAction?: { type: string; nonce: number } | null;
   searchHighlight?: GlobalSearchHighlightSpec | null;
   onClearSearchHighlight?: () => void;
   lineEndingToggleNonce?: number;
   isDark: boolean;
   settings: EditorFeatureSettings;
+  onUpdateSettings?: (patch: Partial<EditorFeatureSettings>) => void;
   onDirtyChange: (dirty: boolean) => void;
   onCursorChange: (line: number, col: number, lang: string) => void;
   onSelectionStats?: (chars: number, count: number) => void;
@@ -70,8 +82,8 @@ interface Props {
   onCloseSelf?: () => void;
   onNavBack?: () => void;
   onNavForward?: () => void;
-  onGotoDefinition?: (line: number, col: number) => void;
-  onFindReferences?: (word: string) => void;
+  onGotoDefinition?: (line: number, col: number, anchor?: { x: number; y: number }) => void;
+  onFindReferences?: (line: number, col: number, word: string, anchor?: { x: number; y: number }) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -82,12 +94,16 @@ export function CodeEditor({
   relPath,
   repoPath,
   jumpLine,
+  jumpCol,
   reloadNonce = 0,
+  saveAllNonce = 0,
+  editorAction = null,
   searchHighlight = null,
   onClearSearchHighlight,
   lineEndingToggleNonce = 0,
   isDark,
   settings,
+  onUpdateSettings,
   onDirtyChange,
   onCursorChange,
   onSelectionStats,
@@ -133,8 +149,18 @@ export function CodeEditor({
   const [saving, setSaving] = useState(false);
   const [formatting, setFormatting] = useState(false);
   const [diagCount, setDiagCount] = useState({ errors: 0, warnings: 0 });
-  const [previewMode, setPreviewMode] = useState(false);
+  const [mdMode, setMdMode] = useState<'edit' | 'split' | 'preview'>('edit');
+  const [imgPreviewMode, setImgPreviewMode] = useState(false);
   const [mdHtml, setMdHtml] = useState('');
+  const [stickyScopes, setStickyScopes] = useState<Array<{ line: number; text: string }>>([]);
+  const mdPreviewRef = useRef<HTMLDivElement>(null);
+  const lastSaveAllNonceRef = useRef(saveAllNonce);
+  const lastActionNonceRef = useRef(0);
+  const onUpdateSettingsRef = useRef(onUpdateSettings);
+  onUpdateSettingsRef.current = onUpdateSettings;
+  const cmdKeyHeldRef = useRef(false);
+  const chordKTimerRef = useRef<number | null>(null);
+  const chordKActiveRef = useRef(false);
   const [recoveredDraft, setRecoveredDraft] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string; diskSha256: string } | null>(null);
   const [externalDeleted, setExternalDeleted] = useState(false);
@@ -288,7 +314,8 @@ export function CodeEditor({
     lastAbsPathRef.current = absPath;
     lastReloadNonceRef.current = reloadNonce;
     if (!isSameFileReload) {
-      setPreviewMode(false);
+      setMdMode('edit');
+      setImgPreviewMode(false);
       setImgFit(true);
       setImgZoom(1);
       setImgRotate(0);
@@ -534,6 +561,47 @@ export function CodeEditor({
     };
   }, []);
 
+  useEffect(() => {
+    if (saveAllNonce === lastSaveAllNonceRef.current) return;
+    lastSaveAllNonceRef.current = saveAllNonce;
+    if (dirtyRef.current) {
+      void handleSaveRef.current(false);
+    }
+  }, [saveAllNonce]);
+
+  useEffect(() => {
+    if (!editorAction || editorAction.nonce === lastActionNonceRef.current) return;
+    lastActionNonceRef.current = editorAction.nonce;
+    const v = viewRef.current;
+    if (editorAction.type === 'save') {
+      void handleSaveRef.current(false);
+      return;
+    }
+    if (editorAction.type === 'saveAndClose') {
+      void handleSaveRef.current(false).then(() => {
+        if (!dirtyRef.current) onCloseSelfRef.current?.();
+      });
+      return;
+    }
+    if (editorAction.type === 'format') {
+      void handleFormatRef.current(false);
+      return;
+    }
+    if (!v) return;
+    switch (editorAction.type) {
+      case 'foldAll': runFoldAll(v); break;
+      case 'unfoldAll': runUnfoldAll(v); break;
+      case 'upper': transformSelectionCase(v, 'upper'); break;
+      case 'lower': transformSelectionCase(v, 'lower'); break;
+      case 'camelSnake': transformSelectionCase(v, 'camelSnake'); break;
+      case 'sortLines': sortSelectedLines(v); break;
+      case 'dedupLines': dedupSelectedLines(v); break;
+      case 'joinLines': joinSelectedLines(v); break;
+      default: break;
+    }
+    v.focus();
+  }, [editorAction?.nonce]);
+
   // Reset floating overlays when switching file
   useEffect(() => {
     setSelectionBubble(null);
@@ -542,6 +610,7 @@ export function CodeEditor({
     setCrumbMenu(null);
     setSymbolMenu(null);
     setSearchRulerMarks([]);
+    setStickyScopes([]);
   }, [absPath]);
 
   const recomputeSearchRuler = (view: EditorView | null, spec: GlobalSearchHighlightSpec | null) => {
@@ -638,7 +707,12 @@ export function CodeEditor({
             if (!onGotoDefRef.current) return false;
             const head = v.state.selection.main.head;
             const ln = v.state.doc.lineAt(head);
-            onGotoDefRef.current(ln.number, head - ln.from + 1);
+            const coords = v.coordsAtPos(head);
+            onGotoDefRef.current(
+              ln.number,
+              head - ln.from + 1,
+              coords ? { x: coords.left, y: coords.bottom } : undefined,
+            );
             return true;
           },
         },
@@ -647,17 +721,111 @@ export function CodeEditor({
           run: (v) => {
             if (!onFindRefsRef.current) return false;
             const sel = v.state.selection.main;
+            const head = sel.head;
+            const ln = v.state.doc.lineAt(head);
             let word = sel.from !== sel.to ? v.state.sliceDoc(sel.from, sel.to).trim() : '';
             if (!word) {
-              const wr = v.state.wordAt(sel.head);
+              const wr = v.state.wordAt(head);
               if (wr) word = v.state.sliceDoc(wr.from, wr.to);
             }
-            if (word) onFindRefsRef.current(word);
+            const coords = v.coordsAtPos(head);
+            if (word) {
+              onFindRefsRef.current(
+                ln.number,
+                head - ln.from + 1,
+                word,
+                coords ? { x: coords.left, y: coords.bottom } : undefined,
+              );
+            }
             return true;
+          },
+        },
+        {
+          key: 'Mod-=',
+          run: () => {
+            const cur = settingsRef.current.fontSize || 13;
+            onUpdateSettingsRef.current?.({ fontSize: Math.min(28, cur + 1) });
+            return true;
+          },
+        },
+        {
+          key: 'Mod--',
+          run: () => {
+            const cur = settingsRef.current.fontSize || 13;
+            onUpdateSettingsRef.current?.({ fontSize: Math.max(10, cur - 1) });
+            return true;
+          },
+        },
+        {
+          key: 'Mod-0',
+          run: (v) => {
+            if (chordKActiveRef.current) {
+              chordKActiveRef.current = false;
+              if (chordKTimerRef.current) window.clearTimeout(chordKTimerRef.current);
+              runFoldAll(v);
+              return true;
+            }
+            onUpdateSettingsRef.current?.({ fontSize: 13 });
+            return true;
+          },
+        },
+        {
+          key: 'Mod-k',
+          run: () => {
+            chordKActiveRef.current = true;
+            if (chordKTimerRef.current) window.clearTimeout(chordKTimerRef.current);
+            chordKTimerRef.current = window.setTimeout(() => {
+              chordKActiveRef.current = false;
+            }, 1200);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-j',
+          run: (v) => {
+            if (chordKActiveRef.current) {
+              chordKActiveRef.current = false;
+              if (chordKTimerRef.current) window.clearTimeout(chordKTimerRef.current);
+              runUnfoldAll(v);
+              return true;
+            }
+            return false;
           },
         },
       ]),
     );
+
+    const resolveCmdLinkRange = (v: EditorView, pos: number): { from: number; to: number } | null => {
+      const ln = v.state.doc.lineAt(pos);
+      const col = pos - ln.from;
+      const text = ln.text;
+      if (/(?:from|require|import)\s*\(?/.test(text)) {
+        const strRe = /['"]([^'"]+)['"]/g;
+        let sm: RegExpExecArray | null;
+        while ((sm = strRe.exec(text)) !== null) {
+          if (col >= sm.index && col <= sm.index + sm[0].length) {
+            return { from: ln.from + sm.index + 1, to: ln.from + sm.index + sm[0].length - 1 };
+          }
+        }
+      }
+      const isId = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
+      if (col < text.length && isId(text[col])) {
+        let s = col;
+        let e = col;
+        while (s > 0 && isId(text[s - 1])) s--;
+        while (e < text.length && isId(text[e])) e++;
+        if (e - s >= 2) return { from: ln.from + s, to: ln.from + e };
+      }
+      return null;
+    };
+
+    const clearCmdHover = (v?: EditorView | null) => {
+      const target = v || viewRef.current;
+      if (target) {
+        target.dom.classList.remove('cm-cmd-pointer');
+        target.dispatch({ effects: setCmdLinkEffect.of(null) });
+      }
+    };
 
     const navHandlers = EditorView.domEventHandlers({
       mousedown: (e, v) => {
@@ -666,8 +834,9 @@ export function CodeEditor({
           if (pos !== null) {
             e.preventDefault();
             setHoverDef(null);
+            clearCmdHover(v);
             const ln = v.state.doc.lineAt(pos);
-            onGotoDefRef.current(ln.number, pos - ln.from + 1);
+            onGotoDefRef.current(ln.number, pos - ln.from + 1, { x: e.clientX, y: e.clientY });
             return true;
           }
         }
@@ -679,8 +848,21 @@ export function CodeEditor({
           hoverTimerRef.current = null;
         }
         if (!(e.metaKey || e.ctrlKey) || fileInfo.largeFileMode) {
+          if (cmdKeyHeldRef.current) {
+            cmdKeyHeldRef.current = false;
+            clearCmdHover(v);
+          }
           if (hoverDef) setHoverDef(null);
           return false;
+        }
+        cmdKeyHeldRef.current = true;
+        const posNow = v.posAtCoords({ x: e.clientX, y: e.clientY });
+        const linkRange = posNow !== null ? resolveCmdLinkRange(v, posNow) : null;
+        if (linkRange) {
+          v.dom.classList.add('cm-cmd-pointer');
+          v.dispatch({ effects: setCmdLinkEffect.of(linkRange) });
+        } else {
+          clearCmdHover(v);
         }
         const cx = e.clientX;
         const cy = e.clientY;
@@ -715,11 +897,13 @@ export function CodeEditor({
         }, 420);
         return false;
       },
-      mouseleave: () => {
+      mouseleave: (_e, v) => {
         if (hoverTimerRef.current) {
           window.clearTimeout(hoverTimerRef.current);
           hoverTimerRef.current = null;
         }
+        cmdKeyHeldRef.current = false;
+        clearCmdHover(v);
         setHoverDef(null);
         return false;
       },
@@ -772,6 +956,7 @@ export function CodeEditor({
             },
           ]),
           navHandlers,
+          buildCmdLinkHighlight(),
           buildGitGutter(),
           buildGlobalSearchHighlight(),
           keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
@@ -860,18 +1045,74 @@ export function CodeEditor({
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
 
+    const computeSticky = () => {
+      if (!settingsRef.current.stickyScroll || fileInfo.largeFileMode || view.scrollDOM.scrollTop < 18) {
+        setStickyScopes((prev) => (prev.length > 0 ? [] : prev));
+        return;
+      }
+      const topBlock = view.lineBlockAtHeight(view.scrollDOM.scrollTop + 4);
+      const topLn = view.state.doc.lineAt(topBlock.from).number;
+      if (topLn <= 2) {
+        setStickyScopes((prev) => (prev.length > 0 ? [] : prev));
+        return;
+      }
+      const scopeRe = /^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+\w+|class\s+\w+|interface\s+\w+|type\s+\w+\s*=|def\s+\w+|(?:public|private|protected|static|async)\s+\w+\s*\(|const\s+\w+\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)/;
+      const found: Array<{ line: number; text: string; indent: number }> = [];
+      let minIndent = Infinity;
+      const scanStart = Math.max(1, topLn - 260);
+      for (let ln = topLn - 1; ln >= scanStart; ln--) {
+        const text = view.state.doc.line(ln).text;
+        const trimmed = text.trim();
+        if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('*')) continue;
+        const indent = text.length - text.trimStart().length;
+        if (indent < minIndent && scopeRe.test(text)) {
+          minIndent = indent;
+          found.unshift({ line: ln, text: trimmed.slice(0, 110), indent });
+          if (indent === 0 || found.length >= 2) break;
+        }
+      }
+      const next = found.slice(0, 2).map(({ line, text }) => ({ line, text }));
+      setStickyScopes((prev) => {
+        if (prev.length === next.length && prev.every((p, idx) => p.line === next[idx].line)) return prev;
+        return next;
+      });
+    };
+
     const onEditorScroll = () => {
       setSelectionBubble(null);
       setHoverDef(null);
+      computeSticky();
+      if (mdPreviewRef.current && isMarkdown) {
+        const sc = view.scrollDOM;
+        const maxS = Math.max(1, sc.scrollHeight - sc.clientHeight);
+        const ratio = sc.scrollTop / maxS;
+        const pv = mdPreviewRef.current;
+        pv.scrollTop = ratio * Math.max(0, pv.scrollHeight - pv.clientHeight);
+      }
+    };
+    const onGlobalKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Meta' || e.key === 'Control') {
+        cmdKeyHeldRef.current = false;
+        clearCmdHover(view);
+      }
+    };
+    const onWindowBlur = () => {
+      cmdKeyHeldRef.current = false;
+      clearCmdHover(view);
+      setHoverDef(null);
     };
     view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true });
+    window.addEventListener('keyup', onGlobalKeyUp);
+    window.addEventListener('blur', onWindowBlur);
 
     if (jumpLine && jumpLine > 0 && jumpLine <= view.state.doc.lines) {
       const lineObj = view.state.doc.line(jumpLine);
       const colOff =
-        searchHighlightRef.current && searchHighlightRef.current.activeLine === jumpLine
-          ? Math.max(0, Math.min(lineObj.length, searchHighlightRef.current.activeColumn - 1))
-          : 0;
+        typeof jumpCol === 'number' && jumpCol > 1
+          ? Math.max(0, Math.min(lineObj.length, jumpCol - 1))
+          : searchHighlightRef.current && searchHighlightRef.current.activeLine === jumpLine
+            ? Math.max(0, Math.min(lineObj.length, searchHighlightRef.current.activeColumn - 1))
+            : 0;
       const targetPos = lineObj.from + colOff;
       view.dispatch({
         selection: { anchor: targetPos },
@@ -924,6 +1165,12 @@ export function CodeEditor({
         head: view.state.selection.main.head,
       });
       view.scrollDOM.removeEventListener('scroll', onEditorScroll);
+      window.removeEventListener('keyup', onGlobalKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+      if (chordKTimerRef.current) {
+        window.clearTimeout(chordKTimerRef.current);
+        chordKTimerRef.current = null;
+      }
       if (hoverTimerRef.current) {
         window.clearTimeout(hoverTimerRef.current);
         hoverTimerRef.current = null;
@@ -1044,17 +1291,19 @@ export function CodeEditor({
     searchHighlight?.activeLength,
   ]);
 
-  // Jump to line when already mounted
+  // Jump to line/col when already mounted
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpLine || jumpLine <= 0 || jumpLine > view.state.doc.lines) return;
     const lineObj = view.state.doc.line(jumpLine);
+    const colOff = typeof jumpCol === 'number' && jumpCol > 1 ? Math.min(lineObj.length, jumpCol - 1) : 0;
+    const targetPos = lineObj.from + colOff;
     view.dispatch({
-      selection: { anchor: lineObj.from },
-      effects: EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+      selection: { anchor: targetPos },
+      effects: EditorView.scrollIntoView(targetPos, { y: 'center' }),
     });
     view.focus();
-  }, [jumpLine]);
+  }, [jumpLine, jumpCol]);
 
   if (loading) {
     return (
@@ -1218,13 +1467,24 @@ export function CodeEditor({
               {saving ? t(locale, 'saving') : t(locale, 'save')}
             </button>
           )}
-          {(isMarkdown || fileInfo?.isImage) && !fileInfo?.isBinary && (
+          {isMarkdown && !fileInfo?.isBinary && (
             <button
-              class={`icon-btn ${previewMode ? 'active' : ''}`}
-              data-tip={previewMode ? t(locale, 'viewSource') : t(locale, 'viewPreviewTip')}
-              onClick={() => setPreviewMode(!previewMode)}
+              class={`icon-btn ${mdMode !== 'edit' ? 'active' : ''}`}
+              data-tip={mdMode === 'edit' ? '切换到 Markdown 分栏实时预览' : mdMode === 'split' ? '切换到 Markdown 纯预览' : '返回纯源码编辑'}
+              onClick={() => setMdMode((m) => (m === 'edit' ? 'split' : m === 'split' ? 'preview' : 'edit'))}
             >
-              <span style={{ fontSize: '11px', fontWeight: 600 }}>{previewMode ? '</>' : '预'}</span>
+              <span style={{ fontSize: '10.5px', fontWeight: 600 }}>
+                {mdMode === 'edit' ? '分栏' : mdMode === 'split' ? '纯预' : '</>'}
+              </span>
+            </button>
+          )}
+          {fileInfo?.isImage && !fileInfo?.isBinary && (
+            <button
+              class={`icon-btn ${imgPreviewMode ? 'active' : ''}`}
+              data-tip={imgPreviewMode ? t(locale, 'viewSource') : t(locale, 'viewPreviewTip')}
+              onClick={() => setImgPreviewMode(!imgPreviewMode)}
+            >
+              <span style={{ fontSize: '11px', fontWeight: 600 }}>{imgPreviewMode ? '</>' : '预'}</span>
             </button>
           )}
           {onOpenDiff && repoPath && (
@@ -1364,7 +1624,7 @@ export function CodeEditor({
             </div>
           </div>
         </div>
-      ) : fileInfo.isImage && (fileInfo.isBinary || previewMode) ? (
+      ) : fileInfo.isImage && (fileInfo.isBinary || imgPreviewMode) ? (
         <div
           class={`image-viewer-root ${imgLightBg ? 'checker-light' : 'checker-dark'}`}
           tabIndex={0}
@@ -1466,7 +1726,7 @@ export function CodeEditor({
         <div
           class="editor-stage"
           onContextMenu={(e) => {
-            if (previewMode && isMarkdown) return;
+            if (isMarkdown && mdMode === 'preview') return;
             e.preventDefault();
             const menuW = 225;
             const menuH = 190;
@@ -1475,14 +1735,45 @@ export function CodeEditor({
             setEditorCtxMenu({ x, y });
           }}
         >
-          <div
-            ref={hostRef}
-            class="cm-host-wrap"
-            style={{
-              display: previewMode && isMarkdown ? 'none' : 'flex',
-            }}
-          />
-          {searchRulerMarks.length > 0 && !(previewMode && isMarkdown) && (
+          <div class={isMarkdown && mdMode === 'split' ? 'md-split-wrap' : 'cm-host-wrap'} style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+            <div
+              class={isMarkdown && mdMode === 'split' ? 'md-split-pane' : 'cm-host-wrap'}
+              style={{ display: isMarkdown && mdMode === 'preview' ? 'none' : 'flex', position: 'relative' }}
+            >
+              {settings.stickyScroll && stickyScopes.length > 0 && !fileInfo.largeFileMode && (
+                <div class="cm-sticky-scroll">
+                  {stickyScopes.map((sc) => (
+                    <div
+                      key={sc.line}
+                      class="cm-sticky-line"
+                      onClick={() => {
+                        const v = viewRef.current;
+                        if (!v || sc.line < 1 || sc.line > v.state.doc.lines) return;
+                        const ln = v.state.doc.line(sc.line);
+                        v.dispatch({
+                          selection: { anchor: ln.from },
+                          effects: EditorView.scrollIntoView(ln.from, { y: 'start' }),
+                        });
+                        v.focus();
+                      }}
+                    >
+                      <span class="cm-sticky-ln">{sc.line}</span>
+                      <span>{sc.text}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div ref={hostRef} class="cm-host-wrap" />
+            </div>
+            {isMarkdown && (mdMode === 'split' || mdMode === 'preview') && (
+              <div
+                ref={mdPreviewRef}
+                class={`md-preview ${mdMode === 'split' ? 'md-split-pane' : ''}`}
+                dangerouslySetInnerHTML={{ __html: mdHtml }}
+              />
+            )}
+          </div>
+          {searchRulerMarks.length > 0 && !(isMarkdown && mdMode === 'preview') && (
             <div class="editor-search-ruler">
               {searchRulerMarks.map((m, i) => (
                 <div
@@ -1503,9 +1794,6 @@ export function CodeEditor({
                 />
               ))}
             </div>
-          )}
-          {previewMode && isMarkdown && (
-            <div class="md-preview" dangerouslySetInnerHTML={{ __html: mdHtml }} />
           )}
         </div>
       )}
@@ -1575,7 +1863,12 @@ export function CodeEditor({
                   if (v) {
                     const head = v.state.selection.main.head;
                     const ln = v.state.doc.lineAt(head);
-                    onGotoDefinition(ln.number, head - ln.from + 1);
+                    const coords = v.coordsAtPos(head);
+                    onGotoDefinition(
+                      ln.number,
+                      head - ln.from + 1,
+                      coords ? { x: coords.left, y: coords.bottom } : { x: editorCtxMenu.x, y: editorCtxMenu.y },
+                    );
                   }
                 }}
               >
@@ -1591,12 +1884,22 @@ export function CodeEditor({
                   const v = viewRef.current;
                   if (v) {
                     const sel = v.state.selection.main;
+                    const head = sel.head;
+                    const ln = v.state.doc.lineAt(head);
                     let word = sel.from !== sel.to ? v.state.sliceDoc(sel.from, sel.to).trim() : '';
                     if (!word) {
-                      const wr = v.state.wordAt(sel.head);
+                      const wr = v.state.wordAt(head);
                       if (wr) word = v.state.sliceDoc(wr.from, wr.to);
                     }
-                    if (word) onFindReferences(word);
+                    const coords = v.coordsAtPos(head);
+                    if (word) {
+                      onFindReferences(
+                        ln.number,
+                        head - ln.from + 1,
+                        word,
+                        coords ? { x: coords.left, y: coords.bottom } : { x: editorCtxMenu.x, y: editorCtxMenu.y },
+                      );
+                    }
                   }
                 }}
               >
@@ -1709,7 +2012,7 @@ export function CodeEditor({
               const target = hoverDef;
               setHoverDef(null);
               if (target && onGotoDefRef.current) {
-                onGotoDefRef.current(target.srcLine, target.srcCol);
+                onGotoDefRef.current(target.srcLine, target.srcCol, { x: target.x, y: target.y });
               }
             }}
           >

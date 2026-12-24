@@ -18,6 +18,7 @@ import {
 interface Props {
   locale: Locale;
   projectId: string | null;
+  repos?: Array<{ path: string; name: string; color: string }>;
   openFilePaths: string[];
   folderScopePreset?: { includePath: string; nonce: number } | null;
   queryPreset?: { query: string; nonce: number } | null;
@@ -46,9 +47,29 @@ function matchKey(m: SearchMatch): string {
   return `${m.absPath}:${m.line}:${m.column}`;
 }
 
+const SEARCH_HIST_KEY = 'agy_search_query_hist';
+const REPLACE_HIST_KEY = 'agy_search_replace_hist';
+function loadHist(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
+function pushHist(key: string, prev: string[], val: string): string[] {
+  const v = val.trim();
+  if (!v) return prev;
+  const next = [v, ...prev.filter((x) => x !== v)].slice(0, 20);
+  try { localStorage.setItem(key, JSON.stringify(next)); } catch {}
+  return next;
+}
+
 export function SearchPanel({
   locale,
   projectId,
+  repos = [],
   openFilePaths,
   folderScopePreset,
   queryPreset,
@@ -75,6 +96,12 @@ export function SearchPanel({
   const [onlyOpenFiles, setOnlyOpenFiles] = useState(false);
   const [useIgnoreFiles, setUseIgnoreFiles] = useState(true);
 
+  const [selectedRepo, setSelectedRepo] = useState('');
+  const [queryHist, setQueryHist] = useState<string[]>(() => loadHist(SEARCH_HIST_KEY));
+  const [replaceHist, setReplaceHist] = useState<string[]>(() => loadHist(REPLACE_HIST_KEY));
+  const queryHistIdxRef = useRef(-1);
+  const replaceHistIdxRef = useRef(-1);
+
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SearchResult | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
@@ -97,6 +124,7 @@ export function SearchPanel({
       setDismissedMatches({});
       setSelectedKey('');
       setIncludePattern('');
+      setSelectedRepo('');
       onClearHighlight?.();
     }
   }, [projectId]);
@@ -186,10 +214,13 @@ export function SearchPanel({
       }
     }
 
+    setQueryHist((prev) => pushHist(SEARCH_HIST_KEY, prev, activeQuery));
+    queryHistIdxRef.current = -1;
     const seq = ++searchSeqRef.current;
     setLoading(true);
     setDismissedFiles({});
     setDismissedMatches({});
+    const effectiveInclude = (overrides?.includeOverride ?? includePattern).trim();
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
@@ -197,7 +228,7 @@ export function SearchPanel({
         regex: useRe,
         caseSensitive: overrides?.caseOverride ?? caseSensitive,
         wholeWord: overrides?.wholeWordOverride ?? wholeWord,
-        includePattern: (overrides?.includeOverride ?? includePattern).trim() || undefined,
+        includePattern: effectiveInclude || undefined,
         excludePattern: (overrides?.excludeOverride ?? excludePattern).trim() || undefined,
         useIgnoreFiles: overrides?.useIgnoreOverride ?? useIgnoreFiles,
         onlyOpenFiles: overrides?.onlyOpenOverride ?? onlyOpenFiles,
@@ -275,15 +306,33 @@ export function SearchPanel({
 
   const grouped = new Map<string, SearchMatch[]>();
   const flatVisible: SearchMatch[] = [];
+  const allActiveMatches: SearchMatch[] = [];
   if (result) {
     for (const m of result.matches) {
+      if (selectedRepo && m.repoPath !== selectedRepo) continue;
       if (dismissedFiles[m.absPath]) continue;
       if (dismissedMatches[matchKey(m)]) continue;
       if (!grouped.has(m.absPath)) grouped.set(m.absPath, []);
       grouped.get(m.absPath)!.push(m);
+      allActiveMatches.push(m);
       if (!collapsedFiles[m.absPath]) flatVisible.push(m);
     }
   }
+
+  const navStateRef = useRef({ matches: allActiveMatches, selectedKey, emitOpenMatch });
+  navStateRef.current = { matches: allActiveMatches, selectedKey, emitOpenMatch };
+  useEffect(() => {
+    const onNav = (e: Event) => {
+      const dir = (e as CustomEvent<{ dir: 1 | -1 }>).detail?.dir ?? 1;
+      const { matches, selectedKey: sk, emitOpenMatch: open } = navStateRef.current;
+      if (matches.length === 0) return;
+      const idx = matches.findIndex((m) => matchKey(m) === sk);
+      const nextIdx = idx < 0 ? 0 : (idx + dir + matches.length) % matches.length;
+      open(matches[nextIdx]);
+    };
+    window.addEventListener('agy:search-nav', onNav);
+    return () => window.removeEventListener('agy:search-nav', onNav);
+  }, []);
 
   const allFileKeys = [...grouped.keys()];
   const allCollapsed = allFileKeys.length > 0 && allFileKeys.every((k) => collapsedFiles[k]);
@@ -337,7 +386,18 @@ export function SearchPanel({
     }
     const hitSlice = trimmed.slice(adjStart, adjEnd);
     const showDiff = showReplace && replaceText.length > 0;
-    const previewRepl = preserveCase ? applyPreserveCaseLocal(hitSlice, replaceText) : replaceText;
+    let previewRepl = replaceText;
+    if (showDiff && regex && query) {
+      try {
+        const re = new RegExp(query, caseSensitive ? '' : 'i');
+        previewRepl = hitSlice.replace(re, replaceText);
+      } catch {
+        previewRepl = replaceText;
+      }
+    }
+    if (showDiff && preserveCase) {
+      previewRepl = applyPreserveCaseLocal(hitSlice, previewRepl);
+    }
     return (
       <span class="tree-row-label">
         {trimmed.slice(0, adjStart)}
@@ -418,6 +478,13 @@ export function SearchPanel({
                     void runSearch();
                   } else if (e.key === 'Escape') {
                     onClearHighlight?.();
+                  } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !query.includes('\n') && queryHist.length > 0) {
+                    e.preventDefault();
+                    const nextIdx = e.key === 'ArrowUp'
+                      ? Math.min(queryHist.length - 1, queryHistIdxRef.current + 1)
+                      : Math.max(-1, queryHistIdxRef.current - 1);
+                    queryHistIdxRef.current = nextIdx;
+                    setQuery(nextIdx >= 0 ? queryHist[nextIdx] : '');
                   }
                 }}
                 placeholder={t(locale, 'searchPlaceholder')}
@@ -479,6 +546,19 @@ export function SearchPanel({
                     class="search-inline-input"
                     value={replaceText}
                     onInput={(e) => setReplaceText((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && replaceText) {
+                        setReplaceHist((prev) => pushHist(REPLACE_HIST_KEY, prev, replaceText));
+                        replaceHistIdxRef.current = -1;
+                      } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && replaceHist.length > 0) {
+                        e.preventDefault();
+                        const nextIdx = e.key === 'ArrowUp'
+                          ? Math.min(replaceHist.length - 1, replaceHistIdxRef.current + 1)
+                          : Math.max(-1, replaceHistIdxRef.current - 1);
+                        replaceHistIdxRef.current = nextIdx;
+                        setReplaceText(nextIdx >= 0 ? replaceHist[nextIdx] : '');
+                      }
+                    }}
                     placeholder={t(locale, 'replacePlaceholder')}
                   />
                   <div class="search-inline-toggles">
@@ -527,6 +607,22 @@ export function SearchPanel({
 
         {showDetails && (
           <div class="search-details-wrap">
+            {repos.length > 1 && (
+              <div>
+                <div class="search-field-label">限定仓库</div>
+                <select
+                  class="sc-input"
+                  style={{ height: '24px', padding: '0 6px', fontSize: '11px' }}
+                  value={selectedRepo}
+                  onChange={(e) => setSelectedRepo((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="">全部仓库 ({repos.length})</option>
+                  {repos.map((r) => (
+                    <option key={r.path} value={r.path}>{r.name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <div class="search-field-label">{t(locale, 'includeFilesLabel')}</div>
               <div class="search-input-wrap">
