@@ -1,0 +1,63 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { FsEngine } from './fs-engine';
+import { GitEngine } from './git-engine';
+import { RepoWriteQueue } from './queue';
+import { registerAgyGitCapabilities, type ServerServices } from './register-tools';
+import { StateStore } from './state';
+
+export interface CreateServerOptions {
+  dataDir?: string;
+  htmlPath?: string;
+}
+
+export function createAgyGitServer(options: CreateServerOptions = {}): {
+  mcp: McpServer;
+  services: ServerServices;
+} {
+  const state = new StateStore(options.dataDir);
+  const queue = new RepoWriteQueue();
+  const git = new GitEngine(state, queue);
+  const fs = new FsEngine(state);
+
+  const mcp = new McpServer(
+    {
+      name: 'agy-git',
+      version: '1.0.0',
+    },
+    {
+      capabilities: {
+        resources: {},
+        tools: {},
+      },
+    },
+  );
+
+  const services: ServerServices = { state, queue, git, fs };
+  registerAgyGitCapabilities(mcp, services, options.htmlPath);
+  return { mcp, services };
+}
+
+function parseDataDirArg(argv: string[]): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--data-dir=')) return arg.slice('--data-dir='.length);
+    if (arg.startsWith('--data_dir=')) return arg.slice('--data_dir='.length);
+    if ((arg === '--data-dir' || arg === '--data_dir') && argv[i + 1]) return argv[i + 1];
+  }
+  return process.env.AGY_GIT_DATA_DIR || undefined;
+}
+
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith('server.mjs') || process.argv[1].endsWith('index.ts'));
+
+if (isDirectRun) {
+  const dataDir = parseDataDirArg(process.argv.slice(2));
+  const { mcp } = createAgyGitServer({ dataDir });
+  const transport = new StdioServerTransport();
+  mcp.connect(transport).catch((err) => {
+    process.stderr.write(`[agy-git] Fatal startup error: ${err instanceof Error ? err.stack : String(err)}\n`);
+    process.exit(1);
+  });
+}

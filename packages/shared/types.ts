@@ -1,0 +1,276 @@
+export type ActivityTab = 'files' | 'changes' | 'search';
+export type Locale = 'zh-CN' | 'en-US';
+export type ThemeMode = 'auto' | 'dark' | 'light';
+export type ChangesViewMode = 'list' | 'tree' | 'recent';
+export type DiffLayoutMode = 'split' | 'unified';
+export type DiffCompareMode = 'working' | 'branch';
+
+export interface ProjectTabConfig {
+  id: string;
+  name: string;
+  roots: string[]; // Supports single repo, multi-repo parent dir, or multi-root project
+  createdAt: number;
+  lastActiveAt: number;
+}
+
+export interface EditorFeatureSettings {
+  locale: Locale;
+  theme: ThemeMode;
+  fontSize: number;
+  tabSize: number;
+  wordWrap: boolean;
+  indentRainbow: boolean;
+  highlightMatchingTag: boolean;
+  autoRenameTag: boolean;
+  templateStringConverter: boolean;
+  turboConsoleLog: boolean;
+  pathIntellisense: boolean;
+  codeSnippets: boolean;
+  hygieneGuard: boolean;
+  diffIgnoreWhitespace: boolean;
+  diffCollapseUnchanged: boolean;
+  diffLayout: DiffLayoutMode;
+  changesViewMode: ChangesViewMode;
+  autoRevealFile: boolean;
+}
+
+export const DEFAULT_SETTINGS: EditorFeatureSettings = {
+  locale: 'zh-CN',
+  theme: 'auto',
+  fontSize: 13,
+  tabSize: 2,
+  wordWrap: false,
+  indentRainbow: true,
+  highlightMatchingTag: true,
+  autoRenameTag: true,
+  templateStringConverter: true,
+  turboConsoleLog: true,
+  pathIntellisense: true,
+  codeSnippets: true,
+  hygieneGuard: true,
+  diffIgnoreWhitespace: false,
+  diffCollapseUnchanged: true,
+  diffLayout: 'split',
+  changesViewMode: 'list',
+  autoRevealFile: true,
+};
+
+export interface PersistedState {
+  version: number;
+  projects: ProjectTabConfig[];
+  activeProjectId: string | null;
+  settings: EditorFeatureSettings;
+}
+
+export interface RepoInfo {
+  id: string;
+  name: string;
+  path: string;
+  rootPath: string;
+  relFromRoot: string;
+  color: string;
+  branch: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  detached: boolean;
+  isWorktree: boolean;
+  isSubmodule: boolean;
+  mergeState: 'none' | 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  conflictCount: number;
+}
+
+export type GitFileStatusCode = 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | '?' | '!';
+
+export interface GitChangedFile {
+  repoPath: string;
+  repoName: string;
+  repoColor: string;
+  relPath: string;
+  absPath: string;
+  origPath?: string;
+  indexStatus: GitFileStatusCode | ' ';
+  worktreeStatus: GitFileStatusCode | ' ';
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+  conflicted: boolean;
+  mtimeMs: number;
+}
+
+export interface RepoStatusResult {
+  repo: RepoInfo;
+  staged: GitChangedFile[];
+  changes: GitChangedFile[];
+  conflicts: GitChangedFile[];
+}
+
+export interface ProjectSnapshot {
+  project: ProjectTabConfig;
+  repos: RepoStatusResult[];
+  nonGitRoots: string[];
+  rev: string;
+  timestamp: number;
+}
+
+export interface FileTreeNode {
+  name: string;
+  relPath: string;
+  absPath: string;
+  isDir: boolean;
+  repoPath?: string;
+  repoColor?: string;
+  gitStatus?: GitFileStatusCode;
+  children?: FileTreeNode[];
+  size?: number;
+}
+
+export interface FileReadResult {
+  absPath: string;
+  relPath: string;
+  repoPath?: string;
+  content: string;
+  sha256: string;
+  mtimeMs: number;
+  size: number;
+  language: string;
+  isBinary: boolean;
+  isImage: boolean;
+  imageDataUrl?: string;
+  tooLarge: boolean;
+  draft?: DraftEntry | null;
+}
+
+export interface FileWriteResult {
+  ok: boolean;
+  conflict?: boolean;
+  diskSha256?: string;
+  diskMtimeMs?: number;
+  diskContent?: string;
+  sha256?: string;
+  mtimeMs?: number;
+  error?: string;
+}
+
+export interface DraftEntry {
+  absPath: string;
+  content: string;
+  baseSha256: string;
+  updatedAt: number;
+}
+
+export interface DiffHunk {
+  index: number;
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+
+export interface ConflictBlock {
+  index: number;
+  startLine: number; // 1-based inclusive
+  midLine: number;
+  endLine: number;
+  currentLabel: string;
+  incomingLabel: string;
+  currentContent: string;
+  incomingContent: string;
+}
+
+export interface DiffResult {
+  repoPath: string;
+  relPath: string;
+  absPath: string;
+  mode: 'working' | 'staged' | 'branch';
+  baseRef: string;
+  baseContent: string;
+  modifiedContent: string;
+  sha256: string;
+  mtimeMs: number;
+  language: string;
+  isBinary: boolean;
+  tooLarge: boolean;
+  isUntracked: boolean;
+  isDeleted: boolean;
+  conflicted: boolean;
+  conflicts: ConflictBlock[];
+  hunks: DiffHunk[];
+  editable: boolean;
+  draft?: DraftEntry | null;
+}
+
+export interface BranchInfo {
+  name: string;
+  current: boolean;
+  isRemote: boolean;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+  commitHash?: string;
+  subject?: string;
+}
+
+export interface HygieneIssue {
+  severity: 'error' | 'warning';
+  kind: 'secret' | 'conflict-marker' | 'debug-statement' | 'large-file';
+  file: string;
+  line?: number;
+  message: string;
+  snippet?: string;
+}
+
+export interface GitActionResult {
+  ok: boolean;
+  stdout?: string;
+  stderr?: string;
+  errorCode?:
+    | 'NO_UPSTREAM'
+    | 'NON_FAST_FORWARD'
+    | 'HOOK_FAILED'
+    | 'NOTHING_TO_COMMIT'
+    | 'CONFLICT'
+    | 'LOCK_FAILED'
+    | 'UNKNOWN';
+  message?: string;
+  branch?: string;
+  commitHash?: string;
+}
+
+export interface SearchMatch {
+  absPath: string;
+  relPath: string;
+  repoPath?: string;
+  repoName: string;
+  repoColor: string;
+  line: number;
+  column: number;
+  lineText: string;
+  matchText: string;
+}
+
+export interface SearchResult {
+  matches: SearchMatch[];
+  truncated: boolean;
+  totalFiles: number;
+  engine: 'rg' | 'git-grep' | 'node';
+}
+
+export interface PathCompletionItem {
+  label: string;
+  insertText: string;
+  isDir: boolean;
+  detail?: string;
+}
+
+export interface OpenToolResult {
+  workspacePath?: string;
+  tab?: ActivityTab;
+  file?: string;
+  state: PersistedState;
+}

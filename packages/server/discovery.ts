@@ -1,0 +1,354 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ProjectTabConfig, RepoInfo } from '@shared/types';
+import { execGit, execSafeBinary } from './security';
+
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  'out',
+  '.next',
+  '.nuxt',
+  '.output',
+  '.vite',
+  '.cache',
+  '.turbo',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  'target',
+  'vendor',
+  'coverage',
+  '.idea',
+  '.vscode',
+]);
+
+export const REPO_PALETTE = [
+  '#38BDF8', // sky
+  '#34D399', // emerald
+  '#A78BFA', // violet
+  '#FB923C', // orange
+  '#F472B6', // pink
+  '#FACC15', // amber
+  '#2DD4BF', // teal
+  '#818CF8', // indigo
+];
+
+export function pickRepoColor(repoPath: string): string {
+  const hash = crypto.createHash('sha1').update(repoPath).digest();
+  return REPO_PALETTE[hash[0] % REPO_PALETTE.length];
+}
+
+export interface DiscoveredRepo {
+  path: string;
+  rootPath: string;
+  relFromRoot: string;
+  name: string;
+  color: string;
+  isWorktree: boolean;
+  isSubmodule: boolean;
+}
+
+/**
+ * Discover Git repositories inside a project's configured root directories.
+ * Supports:
+ * - Single repo (root itself contains .git)
+ * - Flat multi-repo workspace (parent dir containing multiple child repos)
+ * - Nested repos / submodules / worktrees (up to maxDepth = 4)
+ * - Multi-root projects (multiple arbitrary directories in one tab)
+ */
+export function discoverReposInProject(project: ProjectTabConfig, maxDepth = 4): {
+  repos: DiscoveredRepo[];
+  nonGitRoots: string[];
+} {
+  const seen = new Set<string>();
+  const repos: DiscoveredRepo[] = [];
+  const nonGitRoots: string[] = [];
+
+  for (const rootDir of project.roots) {
+    if (!fs.existsSync(rootDir)) continue;
+    const foundForRoot: DiscoveredRepo[] = [];
+    scanDirForGit(rootDir, rootDir, 0, maxDepth, seen, foundForRoot);
+    if (foundForRoot.length === 0) {
+      nonGitRoots.push(rootDir);
+    } else {
+      repos.push(...foundForRoot);
+    }
+  }
+
+  repos.sort((a, b) => a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
+  return { repos, nonGitRoots };
+}
+
+function scanDirForGit(
+  dir: string,
+  rootDir: string,
+  depth: number,
+  maxDepth: number,
+  seen: Set<string>,
+  out: DiscoveredRepo[],
+): void {
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(dir);
+  } catch {
+    return;
+  }
+
+  const gitMarker = path.join(realDir, '.git');
+  if (fs.existsSync(gitMarker) && !seen.has(realDir)) {
+    seen.add(realDir);
+    let isWorktree = false;
+    let isSubmodule = false;
+    try {
+      const stat = fs.lstatSync(gitMarker);
+      if (stat.isFile()) {
+        const content = fs.readFileSync(gitMarker, 'utf8').trim();
+        if (content.includes('/worktrees/') || content.includes('\\worktrees\\')) {
+          isWorktree = true;
+        } else if (content.includes('/modules/') || content.includes('\\modules\\')) {
+          isSubmodule = true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    const rel = path.relative(rootDir, realDir) || '.';
+    out.push({
+      path: realDir,
+      rootPath: rootDir,
+      relFromRoot: rel,
+      name: rel === '.' ? path.basename(realDir) : rel.replace(/\\/g, '/'),
+      color: pickRepoColor(realDir),
+      isWorktree,
+      isSubmodule,
+    });
+  }
+
+  if (depth >= maxDepth) return;
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(realDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (SKIP_DIRS.has(entry.name)) continue;
+    if (entry.name.startsWith('.') && entry.name !== '.github') continue;
+    scanDirForGit(path.join(realDir, entry.name), rootDir, depth + 1, maxDepth, seen, out);
+  }
+}
+
+/**
+ * Resolve the actual .git directory (handling worktrees/submodules where .git is a gitdir pointer file).
+ */
+export function resolveGitDir(repoPath: string): string | null {
+  const marker = path.join(repoPath, '.git');
+  try {
+    const stat = fs.lstatSync(marker);
+    if (stat.isDirectory()) return marker;
+    if (stat.isFile()) {
+      const content = fs.readFileSync(marker, 'utf8').trim();
+      const match = content.match(/^gitdir:\s*(.+)$/i);
+      if (match) {
+        return path.resolve(repoPath, match[1].trim());
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+/**
+ * Lightweight change revision fingerprint for active project polling.
+ * Avoids running expensive `git status` when neither `.git` metadata nor top-level mtimes changed.
+ */
+export function computeProjectRev(project: ProjectTabConfig): string {
+  const { repos, nonGitRoots } = discoverReposInProject(project);
+  const parts: string[] = [];
+
+  for (const repo of repos) {
+    const gitDir = resolveGitDir(repo.path);
+    const probes = [
+      repo.path,
+      gitDir ? path.join(gitDir, 'index') : '',
+      gitDir ? path.join(gitDir, 'HEAD') : '',
+      gitDir ? path.join(gitDir, 'MERGE_HEAD') : '',
+      gitDir ? path.join(gitDir, 'REBASE_HEAD') : '',
+      gitDir ? path.join(gitDir, 'CHERRY_PICK_HEAD') : '',
+      gitDir ? path.join(gitDir, 'refs', 'heads') : '',
+      gitDir ? path.join(gitDir, 'refs', 'remotes') : '',
+    ];
+
+    for (const p of probes) {
+      if (!p) continue;
+      try {
+        const st = fs.statSync(p);
+        parts.push(`${p}:${st.mtimeMs}:${st.size}`);
+      } catch {
+        parts.push(`${p}:0`);
+      }
+    }
+
+    // Also include HEAD ref target file mtime if symbolic ref
+    if (gitDir) {
+      try {
+        const headText = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+        parts.push(`head:${headText}`);
+        if (headText.startsWith('ref:')) {
+          const refPath = path.join(gitDir, headText.slice(4).trim());
+          if (fs.existsSync(refPath)) {
+            const st = fs.statSync(refPath);
+            parts.push(`ref:${st.mtimeMs}:${st.size}`);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Quick shallow scan of tracked worktree dir mtimes (depth 2, capped) to detect file edits
+    collectDirMtimes(repo.path, 0, 2, parts, { count: 0, max: 60 });
+  }
+
+  for (const r of nonGitRoots) {
+    collectDirMtimes(r, 0, 2, parts, { count: 0, max: 40 });
+  }
+
+  return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);
+}
+
+function collectDirMtimes(
+  dir: string,
+  depth: number,
+  maxDepth: number,
+  parts: string[],
+  budget: { count: number; max: number },
+): void {
+  if (budget.count >= budget.max) return;
+  try {
+    const st = fs.statSync(dir);
+    parts.push(`d:${dir}:${st.mtimeMs}`);
+    budget.count++;
+  } catch {
+    return;
+  }
+  if (depth >= maxDepth) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (budget.count >= budget.max) break;
+    if (SKIP_DIRS.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectDirMtimes(full, depth + 1, maxDepth, parts, budget);
+    } else if (depth === 0) {
+      try {
+        const st = fs.statSync(full);
+        parts.push(`f:${entry.name}:${st.mtimeMs}:${st.size}`);
+        budget.count++;
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Open native OS folder picker dialog (macOS Finder, Windows Explorer, Linux zenity/kdialog).
+ * Returns null if the user cancelled or no GUI dialog is available.
+ */
+export async function pickFolderNative(promptTitle = 'Select Project Folder'): Promise<{
+  path: string | null;
+  cancelled?: boolean;
+  error?: string;
+}> {
+  const platform = process.platform;
+  if (platform === 'darwin') {
+    const script = `POSIX path of (choose folder with prompt "${promptTitle.replace(/"/g, '\\"')}")`;
+    const res = await execSafeBinary('osascript', ['-e', script], process.cwd(), 120000);
+    if (res.code === 0 && res.stdout.trim()) {
+      return { path: res.stdout.trim().replace(/\/+$/, '') || '/' };
+    }
+    if (res.stderr.includes('-128') || res.stderr.toLowerCase().includes('canceled')) {
+      return { path: null, cancelled: true };
+    }
+    return { path: null, error: res.stderr.trim() || 'Could not open macOS folder picker' };
+  }
+
+  if (platform === 'win32') {
+    const ps = [
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$d = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      `$d.Description = '${promptTitle.replace(/'/g, "''")}';`,
+      'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
+    ].join(' ');
+    const res = await execSafeBinary('powershell', ['-NoProfile', '-STA', '-Command', ps], process.cwd(), 120000);
+    if (res.code === 0 && res.stdout.trim()) {
+      return { path: res.stdout.trim() };
+    }
+    return { path: null, cancelled: true };
+  }
+
+  // Linux: try zenity then kdialog
+  const zenity = await execSafeBinary(
+    'zenity',
+    ['--file-selection', '--directory', `--title=${promptTitle}`],
+    process.cwd(),
+    120000,
+  );
+  if (zenity.code === 0 && zenity.stdout.trim()) {
+    return { path: zenity.stdout.trim() };
+  }
+  const kdialog = await execSafeBinary(
+    'kdialog',
+    ['--getexistingdirectory', process.env.HOME || '/', '--title', promptTitle],
+    process.cwd(),
+    120000,
+  );
+  if (kdialog.code === 0 && kdialog.stdout.trim()) {
+    return { path: kdialog.stdout.trim() };
+  }
+  return { path: null, error: 'No native folder dialog found. Please paste the folder path.' };
+}
+
+export async function detectMergeState(repoPath: string): Promise<RepoInfo['mergeState']> {
+  const gitDir = resolveGitDir(repoPath);
+  if (!gitDir) return 'none';
+  if (fs.existsSync(path.join(gitDir, 'MERGE_HEAD'))) return 'merge';
+  if (
+    fs.existsSync(path.join(gitDir, 'rebase-merge')) ||
+    fs.existsSync(path.join(gitDir, 'rebase-apply'))
+  ) {
+    return 'rebase';
+  }
+  if (fs.existsSync(path.join(gitDir, 'CHERRY_PICK_HEAD'))) return 'cherry-pick';
+  if (fs.existsSync(path.join(gitDir, 'REVERT_HEAD'))) return 'revert';
+  return 'none';
+}
+
+export async function getDefaultCompareBranch(repoPath: string): Promise<string> {
+  const sym = await execGit({ cwd: repoPath, args: ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'] });
+  if (sym.code === 0 && sym.stdout.trim()) {
+    return sym.stdout.trim().replace(/^origin\//, '');
+  }
+  for (const candidate of ['main', 'master', 'develop']) {
+    const check = await execGit({ cwd: repoPath, args: ['rev-parse', '--verify', '--quiet', candidate] });
+    if (check.code === 0) return candidate;
+  }
+  return 'HEAD';
+}

@@ -1,0 +1,553 @@
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { bracketMatching, indentOnInput } from '@codemirror/language';
+import { MergeView, unifiedMergeView } from '@codemirror/merge';
+import { searchKeymap } from '@codemirror/search';
+import { EditorState } from '@codemirror/state';
+import {
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+} from '@codemirror/view';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { JSX } from 'preact';
+import type { DiffResult, EditorFeatureSettings, FileWriteResult, GitActionResult, Locale } from '@shared/types';
+import { bridge } from '../api';
+import { buildCursorExtras, getLanguageExtension } from '../extensions/cursorExtras';
+import { t } from '../i18n';
+import { createEditorTheme } from '../theme';
+
+interface Props {
+  locale: Locale;
+  repoPath: string;
+  relPath: string;
+  absPath: string;
+  mode: 'working' | 'staged' | 'branch';
+  compareRef?: string;
+  isDark: boolean;
+  settings: EditorFeatureSettings;
+  onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
+  onDirtyChange: (dirty: boolean) => void;
+  onMutated: () => void;
+  onOpenSource: () => void;
+  onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+}
+
+export function DiffEditor({
+  locale,
+  repoPath,
+  relPath,
+  absPath,
+  mode,
+  compareRef,
+  isDark,
+  settings,
+  onUpdateSettings,
+  onDirtyChange,
+  onMutated,
+  onOpenSource,
+  onToast,
+}: Props): JSX.Element {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const mergeRef = useRef<MergeView | null>(null);
+  const unifiedRef = useRef<EditorView | null>(null);
+  const shaRef = useRef<string>('');
+  const origModifiedRef = useRef<string>('');
+  const draftTimerRef = useRef<number | null>(null);
+
+  const [diff, setDiff] = useState<DiffResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [diskConflict, setDiskConflict] = useState<{ diskContent: string } | null>(null);
+
+  const fileName = relPath.split('/').pop() || relPath;
+
+  const getRightView = (): EditorView | null => {
+    if (mergeRef.current) return mergeRef.current.b;
+    return unifiedRef.current;
+  };
+
+  const loadDiff = async () => {
+    setLoading(true);
+    setDiskConflict(null);
+    try {
+      const res = await bridge.callTool<{ diff: DiffResult }>('agy_git_diff', {
+        repoPath,
+        relPath,
+        mode,
+        compareRef,
+        ignoreWhitespace: settings.diffIgnoreWhitespace,
+      });
+      setDiff(res.diff);
+      shaRef.current = res.diff.sha256;
+      origModifiedRef.current = res.diff.modifiedContent;
+      const hasDraft = Boolean(res.diff.draft && res.diff.draft.content !== res.diff.modifiedContent);
+      setDirty(hasDraft);
+      onDirtyChange(hasDraft);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadDiff();
+    return () => {
+      if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    };
+  }, [repoPath, relPath, mode, compareRef, settings.diffIgnoreWhitespace]);
+
+  const handleSave = async (force = false) => {
+    const view = getRightView();
+    if (!view || !diff || !diff.editable) return;
+    const content = view.state.doc.toString();
+    setSaving(true);
+    try {
+      const res = await bridge.callTool<FileWriteResult>('agy_fs_write_file', {
+        absPath,
+        content,
+        expectedSha256: force ? undefined : shaRef.current,
+        force,
+      });
+      if (res.conflict) {
+        setDiskConflict({ diskContent: res.diskContent ?? '' });
+        return;
+      }
+      if (!res.ok) throw new Error(res.error || 'Save failed');
+      shaRef.current = res.sha256 || shaRef.current;
+      origModifiedRef.current = content;
+      setDiskConflict(null);
+      setDirty(false);
+      onDirtyChange(false);
+      onMutated();
+      onToast(`${t(locale, 'saved')}: ${fileName}`, 'success');
+      await loadDiff();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleHunkAction = async (hunkIndex: number, action: 'stage' | 'unstage' | 'revert') => {
+    try {
+      const res = await bridge.callTool<GitActionResult>('agy_git_hunk_action', {
+        repoPath,
+        relPath,
+        hunkIndex,
+        action,
+      });
+      if (!res.ok) throw new Error(res.message || res.stderr || 'Hunk action failed');
+      onMutated();
+      await loadDiff();
+      onToast(`Hunk #${hunkIndex + 1} ${action}d`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleResolveConflict = async (blockIndex: number, choice: 'current' | 'incoming' | 'both') => {
+    try {
+      const res = await bridge.callTool<{ ok: boolean; remainingConflicts?: number; error?: string }>(
+        'agy_git_resolve_conflict',
+        { repoPath, relPath, blockIndex, choice },
+      );
+      if (!res.ok) throw new Error(res.error || 'Failed to resolve conflict');
+      onMutated();
+      await loadDiff();
+      onToast(`Resolved conflict block #${blockIndex + 1} (${res.remainingConflicts ?? 0} remaining)`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleAIReview = async (targetNew: boolean) => {
+    if (!diff) return;
+    const view = getRightView();
+    const curText = view ? view.state.doc.toString() : diff.modifiedContent;
+    const hunkSummary =
+      diff.hunks.length > 0
+        ? diff.hunks.map((h) => `${h.header}\n${h.lines.join('\n')}`).join('\n\n')
+        : curText.slice(0, 8000);
+
+    const prompt = diff.conflicted
+      ? `文件 ${absPath} 存在 Git 合并冲突，请分析冲突原因并给出推荐的最终合并代码：\n\`\`\`${diff.language}\n${curText.slice(0, 12000)}\n\`\`\``
+      : `请审查文件 ${absPath}（基准 ${diff.baseRef}）的改动，指出潜在 Bug、边界条件与可改进之处：\n\`\`\`diff\n${hunkSummary.slice(0, 14000)}\n\`\`\``;
+
+    const status = await bridge.sendMessageToAI(prompt, targetNew);
+    onToast(
+      status === 'sent'
+        ? (targetNew ? '已在新对话发起 Diff 审查（不污染主线缓存）' : '已发送 Diff 到当前对话')
+        : t(locale, 'copiedFallback'),
+      'success',
+    );
+  };
+
+  const handleQuoteRightSelection = async () => {
+    const view = getRightView();
+    if (!view || !diff) return;
+    const sel = view.state.selection.main;
+    const startLine = view.state.doc.lineAt(sel.from).number;
+    const endLine = view.state.doc.lineAt(sel.to).number;
+    const snippet =
+      sel.from !== sel.to ? view.state.sliceDoc(sel.from, sel.to) : view.state.doc.lineAt(sel.head).text;
+    const label = `${fileName}:${startLine}${endLine > startLine ? `-${endLine}` : ''}`;
+    const payload = `File: ${absPath} (lines ${startLine}-${endLine})\n\`\`\`${diff.language}\n${snippet}\n\`\`\``;
+    const status = await bridge.attachContextPill(label, payload);
+    onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
+  };
+
+  // Mount Split MergeView or Unified MergeView
+  useEffect(() => {
+    if (loading || !diff || !hostRef.current) return;
+    if (diff.isBinary || diff.tooLarge) return;
+
+    const initialModified =
+      diff.editable && diff.draft && diff.draft.content !== diff.modifiedContent
+        ? diff.draft.content
+        : diff.modifiedContent;
+
+    const sharedExtensions = [
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      highlightActiveLine(),
+      bracketMatching(),
+      EditorState.tabSize.of(settings.tabSize),
+      ...(settings.wordWrap ? [EditorView.lineWrapping] : []),
+      ...createEditorTheme(isDark, settings.fontSize),
+      ...getLanguageExtension(diff.language),
+    ];
+
+    const editableRightExtensions = [
+      ...sharedExtensions,
+      history(),
+      indentOnInput(),
+      ...buildCursorExtras({
+        settings,
+        language: diff.language,
+        absPath,
+        repoRoot: repoPath,
+      }),
+      keymap.of([
+        {
+          key: 'Mod-s',
+          run: () => {
+            void handleSave(false);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-l',
+          run: () => {
+            void handleQuoteRightSelection();
+            return true;
+          },
+        },
+        indentWithTab,
+        ...defaultKeymap,
+        ...historyKeymap,
+        ...searchKeymap,
+      ]),
+      EditorView.editable.of(diff.editable),
+      EditorState.readOnly.of(!diff.editable),
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged || !diff.editable) return;
+        const text = update.state.doc.toString();
+        const isDirty = text !== origModifiedRef.current;
+        setDirty(isDirty);
+        onDirtyChange(isDirty);
+
+        if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = window.setTimeout(() => {
+          if (text !== origModifiedRef.current) {
+            void bridge.callTool('agy_draft_save', {
+              absPath,
+              content: text,
+              baseSha256: shaRef.current,
+            }).catch(() => {});
+          } else {
+            void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
+          }
+        }, 800);
+      }),
+    ];
+
+    const collapseConfig = settings.diffCollapseUnchanged ? { margin: 3, minSize: 4 } : undefined;
+
+    if (settings.diffLayout === 'split') {
+      const mv = new MergeView({
+        parent: hostRef.current,
+        orientation: 'a-b',
+        gutter: true,
+        collapseUnchanged: collapseConfig,
+        a: {
+          doc: diff.baseContent,
+          extensions: [
+            ...sharedExtensions,
+            EditorView.editable.of(false),
+            EditorState.readOnly.of(true),
+          ],
+        },
+        b: {
+          doc: initialModified,
+          extensions: editableRightExtensions,
+        },
+      });
+      mergeRef.current = mv;
+      unifiedRef.current = null;
+      return () => {
+        mv.destroy();
+        mergeRef.current = null;
+      };
+    } else {
+      const view = new EditorView({
+        parent: hostRef.current,
+        state: EditorState.create({
+          doc: initialModified,
+          extensions: [
+            ...editableRightExtensions,
+            unifiedMergeView({
+              original: diff.baseContent,
+              mergeControls: false,
+              highlightChanges: true,
+              gutter: true,
+              collapseUnchanged: collapseConfig,
+            }),
+          ],
+        }),
+      });
+      unifiedRef.current = view;
+      mergeRef.current = null;
+      return () => {
+        view.destroy();
+        unifiedRef.current = null;
+      };
+    }
+  }, [
+    loading,
+    diff?.absPath,
+    diff?.sha256,
+    diff?.baseRef,
+    diff?.mode,
+    isDark,
+    settings.diffLayout,
+    settings.diffCollapseUnchanged,
+    settings.fontSize,
+    settings.wordWrap,
+    settings.indentRainbow,
+  ]);
+
+  if (loading) {
+    return <div class="empty-editor">Loading diff for {fileName}...</div>;
+  }
+
+  if (!diff) {
+    return <div class="empty-editor">Failed to load diff</div>;
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+      {/* Top Diff Toolbar */}
+      <div class="editor-toolbar">
+        <div class="breadcrumb" title={absPath}>
+          <span>{relPath}</span>
+          <span class="kbd">{diff.baseRef} ↔ {diff.editable ? 'Working Tree (Editable)' : diff.mode}</span>
+          {dirty && <span style={{ color: 'var(--warning)' }}>● {t(locale, 'unsaved')}</span>}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+          {diff.editable && (
+            <button
+              class="btn-primary"
+              style={{ height: '22px', fontSize: '11px' }}
+              disabled={!dirty || saving}
+              onClick={() => void handleSave(false)}
+            >
+              {saving ? t(locale, 'saving') : `${t(locale, 'save')} (⌘S)`}
+            </button>
+          )}
+          <button
+            class="btn-secondary"
+            style={{ height: '22px', fontSize: '11px' }}
+            onClick={() =>
+              onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' })
+            }
+          >
+            {settings.diffLayout === 'split' ? t(locale, 'unifiedDiff') : t(locale, 'splitDiff')}
+          </button>
+          <button
+            class={`btn-secondary ${settings.diffIgnoreWhitespace ? 'active' : ''}`}
+            style={{ height: '22px', fontSize: '11px' }}
+            onClick={() => onUpdateSettings({ diffIgnoreWhitespace: !settings.diffIgnoreWhitespace })}
+          >
+            {t(locale, 'ignoreWhitespace')}
+          </button>
+          <button
+            class={`btn-secondary ${settings.diffCollapseUnchanged ? 'active' : ''}`}
+            style={{ height: '22px', fontSize: '11px' }}
+            onClick={() => onUpdateSettings({ diffCollapseUnchanged: !settings.diffCollapseUnchanged })}
+          >
+            {t(locale, 'collapseUnchanged')}
+          </button>
+          <button
+            class="btn-secondary"
+            style={{ height: '22px', fontSize: '11px' }}
+            title={t(locale, 'aiReviewDiff')}
+            onClick={() => void handleAIReview(false)}
+          >
+            ✨ AI
+          </button>
+          <button
+            class="btn-secondary"
+            style={{ height: '22px', fontSize: '11px' }}
+            title={t(locale, 'aiReviewNewChat')}
+            onClick={() => void handleAIReview(true)}
+          >
+            ✨ New Chat
+          </button>
+          <button
+            class="btn-secondary"
+            style={{ height: '22px', fontSize: '11px' }}
+            onClick={onOpenSource}
+          >
+            {t(locale, 'viewSource')}
+          </button>
+        </div>
+      </div>
+
+      {/* Disk Conflict Banner */}
+      {diskConflict && (
+        <div class="inline-banner danger">
+          <span>⚠️ {t(locale, 'diskConflictTitle')}</span>
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <button class="btn-primary" onClick={() => void loadDiff()}>
+              {t(locale, 'reloadDisk')}
+            </button>
+            <button class="btn-danger" onClick={() => void handleSave(true)}>
+              {t(locale, 'overwriteDisk')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Visual Conflict Resolver Bar */}
+      {diff.conflicted && (
+        <div class="conflict-bar">
+          <strong>⚠️ {t(locale, 'mergeConflicts')} ({diff.conflicts.length})</strong>
+          {diff.conflicts.map((blk) => (
+            <div key={blk.index} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+              <span class="kbd">
+                #{blk.index + 1} L{blk.startLine}
+              </span>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px' }}
+                onClick={() => void handleResolveConflict(blk.index, 'current')}
+              >
+                {t(locale, 'acceptCurrent')}
+              </button>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px' }}
+                onClick={() => void handleResolveConflict(blk.index, 'incoming')}
+              >
+                {t(locale, 'acceptIncoming')}
+              </button>
+              <button
+                class="btn-secondary"
+                style={{ height: '21px', fontSize: '11px' }}
+                onClick={() => void handleResolveConflict(blk.index, 'both')}
+              >
+                {t(locale, 'acceptBoth')}
+              </button>
+            </div>
+          ))}
+          <button
+            class="btn-success"
+            style={{ height: '22px', fontSize: '11px', marginLeft: 'auto' }}
+            onClick={async () => {
+              await bridge.callTool('agy_git_stage', { repoPath, relPaths: [relPath] });
+              onMutated();
+              await loadDiff();
+              onToast('Marked conflict as resolved & staged', 'success');
+            }}
+          >
+            ✓ {t(locale, 'markResolved')}
+          </button>
+          <button
+            class="btn-primary"
+            style={{ height: '22px', fontSize: '11px' }}
+            onClick={() => void handleAIReview(false)}
+          >
+            {t(locale, 'aiResolveConflict')}
+          </button>
+        </div>
+      )}
+
+      {/* Hunk-Level Stage / Unstage / Revert Bar */}
+      {!diff.conflicted && diff.hunks.length > 0 && (mode === 'working' || mode === 'staged') && (
+        <div class="hunk-bar">
+          <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
+            Hunks ({diff.hunks.length}):
+          </span>
+          {diff.hunks.map((h) => (
+            <span
+              key={h.index}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '3px',
+                background: 'var(--bg-primary)',
+                border: '1px solid var(--border-primary)',
+                borderRadius: '5px',
+                padding: '1px 5px',
+              }}
+            >
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)' }}>
+                #{h.index + 1} L{h.newStart}
+              </span>
+              {mode === 'working' ? (
+                <>
+                  <button
+                    class="tab-icon-btn"
+                    title={t(locale, 'hunkStage')}
+                    onClick={() => void handleHunkAction(h.index, 'stage')}
+                  >
+                    +
+                  </button>
+                  <button
+                    class="tab-icon-btn"
+                    title={t(locale, 'hunkRevert')}
+                    onClick={() => void handleHunkAction(h.index, 'revert')}
+                  >
+                    ↺
+                  </button>
+                </>
+              ) : (
+                <button
+                  class="tab-icon-btn"
+                  title={t(locale, 'hunkUnstage')}
+                  onClick={() => void handleHunkAction(h.index, 'unstage')}
+                >
+                  −
+                </button>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Diff Editor Stage */}
+      {diff.isBinary ? (
+        <div class="empty-editor">{t(locale, 'readOnlyBinary')}</div>
+      ) : diff.tooLarge ? (
+        <div class="empty-editor">{t(locale, 'readOnlyTooLarge')}</div>
+      ) : (
+        <div ref={hostRef} class="editor-stage" />
+      )}
+    </div>
+  );
+}

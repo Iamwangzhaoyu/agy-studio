@@ -1,0 +1,144 @@
+import type { JSX } from 'preact';
+import type { EditorFeatureSettings, Locale, ProjectTabConfig, ThemeMode } from '@shared/types';
+import { t, type I18nKey } from '../i18n';
+
+interface Props {
+  locale: Locale;
+  settings: EditorFeatureSettings;
+  activeProject: ProjectTabConfig | null;
+  onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
+  onAddRoot: () => void;
+  onRemoveRoot: (dirPath: string) => void;
+  onClose: () => void;
+}
+
+const FEATURE_TOGGLES: Array<{ key: keyof EditorFeatureSettings; label: I18nKey }> = [
+  { key: 'indentRainbow', label: 'featIndentRainbow' },
+  { key: 'highlightMatchingTag', label: 'featHighlightTag' },
+  { key: 'autoRenameTag', label: 'featAutoRenameTag' },
+  { key: 'templateStringConverter', label: 'featTemplateStr' },
+  { key: 'turboConsoleLog', label: 'featTurboLog' },
+  { key: 'pathIntellisense', label: 'featPathIntellisense' },
+  { key: 'codeSnippets', label: 'featSnippets' },
+  { key: 'hygieneGuard', label: 'featHygieneGuard' },
+  { key: 'wordWrap', label: 'featWordWrap' },
+  { key: 'autoRevealFile', label: 'featAutoReveal' },
+];
+
+export function SettingsDrawer({
+  locale,
+  settings,
+  activeProject,
+  onUpdateSettings,
+  onAddRoot,
+  onRemoveRoot,
+  onClose,
+}: Props): JSX.Element {
+  return (
+    <div class="drawer-backdrop" onClick={onClose}>
+      <div class="drawer-panel" onClick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <span>⚙ {t(locale, 'settings')}</span>
+          <button class="icon-btn" onClick={onClose}>
+            ×
+          </button>
+        </div>
+
+        <div class="modal-body" style={{ flex: 1 }}>
+          <div class="toggle-row">
+            <span>{t(locale, 'language')}</span>
+            <select
+              class="sc-input"
+              style={{ width: '130px' }}
+              value={settings.locale}
+              onChange={(e) => onUpdateSettings({ locale: (e.target as HTMLSelectElement).value as Locale })}
+            >
+              <option value="zh-CN">简体中文</option>
+              <option value="en-US">English</option>
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <span>{t(locale, 'theme')}</span>
+            <select
+              class="sc-input"
+              style={{ width: '130px' }}
+              value={settings.theme}
+              onChange={(e) => onUpdateSettings({ theme: (e.target as HTMLSelectElement).value as ThemeMode })}
+            >
+              <option value="auto">{t(locale, 'themeAuto')}</option>
+              <option value="dark">{t(locale, 'themeDark')}</option>
+              <option value="light">{t(locale, 'themeLight')}</option>
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <span>Font Size</span>
+            <input
+              type="number"
+              class="sc-input"
+              style={{ width: '70px' }}
+              min={11}
+              max={20}
+              value={settings.fontSize}
+              onChange={(e) => onUpdateSettings({ fontSize: Number((e.target as HTMLInputElement).value) || 13 })}
+            />
+          </div>
+
+          <div style={{ marginTop: '10px', fontWeight: 600, color: 'var(--text-secondary)' }}>
+            {t(locale, 'cursorFeatures')}
+          </div>
+
+          {FEATURE_TOGGLES.map((item) => (
+            <label key={item.key} class="toggle-row" style={{ cursor: 'pointer' }}>
+              <span>{t(locale, item.label)}</span>
+              <input
+                type="checkbox"
+                checked={Boolean(settings[item.key])}
+                onChange={(e) => onUpdateSettings({ [item.key]: (e.target as HTMLInputElement).checked })}
+              />
+            </label>
+          ))}
+
+          {activeProject && (
+            <div style={{ marginTop: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' }}>
+                <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  {t(locale, 'projectRoots')} ({activeProject.name})
+                </span>
+                <button class="btn-secondary" onClick={onAddRoot}>
+                  + {t(locale, 'addFolderToProject')}
+                </button>
+              </div>
+              {activeProject.roots.map((root) => (
+                <div
+                  key={root}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '6px',
+                    padding: '4px 6px',
+                    background: 'var(--bg-secondary)',
+                    borderRadius: '5px',
+                    marginBottom: '4px',
+                    fontSize: '11.5px',
+                  }}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={root}>
+                    {root}
+                  </span>
+                  {activeProject.roots.length > 1 && (
+                    <button class="tab-icon-btn" onClick={() => onRemoveRoot(root)}>
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

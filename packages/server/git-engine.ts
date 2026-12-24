@@ -1,0 +1,1093 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  BranchInfo,
+  ConflictBlock,
+  DiffHunk,
+  DiffResult,
+  GitActionResult,
+  GitChangedFile,
+  GitFileStatusCode,
+  HygieneIssue,
+  ProjectSnapshot,
+  ProjectTabConfig,
+  RepoInfo,
+  RepoStatusResult,
+} from '@shared/types';
+import {
+  computeProjectRev,
+  detectMergeState,
+  discoverReposInProject,
+  type DiscoveredRepo,
+} from './discovery';
+import { detectLanguage, isBinaryBuffer, MAX_EDITABLE_BYTES } from './fs-engine';
+import { RepoWriteQueue } from './queue';
+import { assertWithinAllowedRoots, execGit } from './security';
+import type { StateStore } from './state';
+
+export class GitEngine {
+  constructor(
+    private readonly state: StateStore,
+    private readonly queue: RepoWriteQueue,
+  ) {}
+
+  private ensureRepoAllowed(repoPath: string): string {
+    return assertWithinAllowedRoots(repoPath, this.state.getAllAllowedRoots());
+  }
+
+  private ensureFileInRepo(repoPath: string, relPath: string): { realRepo: string; absPath: string } {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const absPath = assertWithinAllowedRoots(path.resolve(realRepo, relPath), [realRepo]);
+    return { realRepo, absPath };
+  }
+
+  async getProjectSnapshot(project: ProjectTabConfig): Promise<ProjectSnapshot> {
+    const { repos, nonGitRoots } = discoverReposInProject(project);
+    const results = await Promise.all(repos.map((r) => this.getRepoStatus(r)));
+    return {
+      project,
+      repos: results,
+      nonGitRoots,
+      rev: computeProjectRev(project),
+      timestamp: Date.now(),
+    };
+  }
+
+  async getRepoStatus(discovered: DiscoveredRepo): Promise<RepoStatusResult> {
+    const [statusRes, mergeState] = await Promise.all([
+      execGit({
+        cwd: discovered.path,
+        args: ['status', '--porcelain=v2', '-b', '-z', '-uall'],
+      }),
+      detectMergeState(discovered.path),
+    ]);
+
+    let branch = 'HEAD';
+    let upstream: string | null = null;
+    let ahead = 0;
+    let behind = 0;
+    let detached = false;
+
+    const staged: GitChangedFile[] = [];
+    const changes: GitChangedFile[] = [];
+    const conflicts: GitChangedFile[] = [];
+
+    if (statusRes.code === 0) {
+      const tokens = statusRes.stdout.split('\0');
+      for (let i = 0; i < tokens.length; i++) {
+        const entry = tokens[i];
+        if (!entry) continue;
+
+        if (entry.startsWith('# branch.head ')) {
+          const head = entry.slice('# branch.head '.length).trim();
+          if (head === '(detached)') {
+            detached = true;
+            branch = 'HEAD (detached)';
+          } else {
+            branch = head;
+          }
+          continue;
+        }
+        if (entry.startsWith('# branch.upstream ')) {
+          upstream = entry.slice('# branch.upstream '.length).trim() || null;
+          continue;
+        }
+        if (entry.startsWith('# branch.ab ')) {
+          const m = entry.match(/\+(\d+)\s+-(\d+)/);
+          if (m) {
+            ahead = Number(m[1]);
+            behind = Number(m[2]);
+          }
+          continue;
+        }
+        if (entry.startsWith('# ')) continue;
+
+        if (entry.startsWith('1 ') || entry.startsWith('2 ') || entry.startsWith('u ')) {
+          const type = entry[0];
+          const xy = entry.slice(2, 4);
+          const x = (xy[0] === '.' ? ' ' : xy[0]) as GitFileStatusCode | ' ';
+          const y = (xy[1] === '.' ? ' ' : xy[1]) as GitFileStatusCode | ' ';
+
+          let relPath = '';
+          let origPath: string | undefined;
+
+          if (type === '1') {
+            // 1 XY sub mH mI mW hH hI path
+            const parts = entry.split(' ');
+            relPath = parts.slice(8).join(' ');
+          } else if (type === '2') {
+            // 2 XY sub mH mI mW hH hI Xscore path\0origPath
+            const parts = entry.split(' ');
+            relPath = parts.slice(9).join(' ');
+            origPath = tokens[i + 1];
+            i++;
+          } else if (type === 'u') {
+            // u XY sub m1 m2 m3 mW h1 h2 h3 path
+            const parts = entry.split(' ');
+            relPath = parts.slice(10).join(' ');
+          }
+
+          if (!relPath) continue;
+          const absPath = path.join(discovered.path, relPath);
+          const mtimeMs = safeMtime(absPath);
+
+          const isConflicted = type === 'u' || x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D');
+          const fileItem: GitChangedFile = {
+            repoPath: discovered.path,
+            repoName: discovered.name,
+            repoColor: discovered.color,
+            relPath,
+            absPath,
+            origPath,
+            indexStatus: x,
+            worktreeStatus: y,
+            staged: x !== ' ' && !isConflicted,
+            unstaged: y !== ' ' && !isConflicted,
+            untracked: false,
+            conflicted: isConflicted,
+            mtimeMs,
+          };
+
+          if (isConflicted) {
+            conflicts.push(fileItem);
+          } else {
+            if (fileItem.staged) staged.push(fileItem);
+            if (fileItem.unstaged) changes.push(fileItem);
+          }
+          continue;
+        }
+
+        if (entry.startsWith('? ')) {
+          const relPath = entry.slice(2);
+          if (!relPath) continue;
+          const absPath = path.join(discovered.path, relPath);
+          changes.push({
+            repoPath: discovered.path,
+            repoName: discovered.name,
+            repoColor: discovered.color,
+            relPath,
+            absPath,
+            indexStatus: ' ',
+            worktreeStatus: '?',
+            staged: false,
+            unstaged: true,
+            untracked: true,
+            conflicted: false,
+            mtimeMs: safeMtime(absPath),
+          });
+        }
+      }
+    }
+
+    const repo: RepoInfo = {
+      id: discovered.path,
+      name: discovered.name,
+      path: discovered.path,
+      rootPath: discovered.rootPath,
+      relFromRoot: discovered.relFromRoot,
+      color: discovered.color,
+      branch,
+      upstream,
+      ahead,
+      behind,
+      detached,
+      isWorktree: discovered.isWorktree,
+      isSubmodule: discovered.isSubmodule,
+      mergeState,
+      stagedCount: staged.length,
+      unstagedCount: changes.filter((c) => !c.untracked).length,
+      untrackedCount: changes.filter((c) => c.untracked).length,
+      conflictCount: conflicts.length,
+    };
+
+    return { repo, staged, changes, conflicts };
+  }
+
+  async getFileDiff(params: {
+    repoPath: string;
+    relPath: string;
+    mode: 'working' | 'staged' | 'branch';
+    compareRef?: string;
+    twoDot?: boolean;
+    ignoreWhitespace?: boolean;
+  }): Promise<DiffResult> {
+    const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
+    const gitRel = params.relPath.replace(/\\/g, '/');
+
+    let isUntracked = false;
+    let isDeleted = false;
+    let conflicted = false;
+
+    const statusCheck = await execGit({
+      cwd: realRepo,
+      args: ['status', '--porcelain=v1', '--', gitRel],
+    });
+    const statusLine = statusCheck.stdout.split('\n')[0] || '';
+    if (statusLine.startsWith('??')) isUntracked = true;
+    if (statusLine.length >= 2) {
+      const xy = statusLine.slice(0, 2);
+      if (xy.includes('U') || xy === 'AA' || xy === 'DD') conflicted = true;
+    }
+
+    let baseRef = 'HEAD';
+    let baseContent = '';
+    let modifiedContent = '';
+    let sha256 = '';
+    let mtimeMs = 0;
+    let isBinary = false;
+    let tooLarge = false;
+    let editable = params.mode === 'working';
+
+    if (params.mode === 'working') {
+      baseRef = ':0 (Index)';
+      if (!isUntracked) {
+        const indexRes = await execGit({ cwd: realRepo, args: ['show', `:${gitRel}`] });
+        if (indexRes.code === 0) {
+          baseContent = indexRes.stdout;
+        } else {
+          const headRes = await execGit({ cwd: realRepo, args: ['show', `HEAD:${gitRel}`] });
+          baseContent = headRes.code === 0 ? headRes.stdout : '';
+          baseRef = 'HEAD';
+        }
+      } else {
+        baseRef = '(New File)';
+      }
+
+      if (fs.existsSync(absPath)) {
+        const st = fs.statSync(absPath);
+        mtimeMs = st.mtimeMs;
+        if (st.size > MAX_EDITABLE_BYTES) {
+          tooLarge = true;
+          editable = false;
+        } else {
+          const buf = fs.readFileSync(absPath);
+          if (isBinaryBuffer(buf)) {
+            isBinary = true;
+            editable = false;
+          } else {
+            modifiedContent = buf.toString('utf8');
+            sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+          }
+        }
+      } else {
+        isDeleted = true;
+        editable = false;
+      }
+    } else if (params.mode === 'staged') {
+      baseRef = 'HEAD';
+      const headRes = await execGit({ cwd: realRepo, args: ['show', `HEAD:${gitRel}`] });
+      baseContent = headRes.code === 0 ? headRes.stdout : '';
+      const idxRes = await execGit({ cwd: realRepo, args: ['show', `:${gitRel}`] });
+      modifiedContent = idxRes.code === 0 ? idxRes.stdout : '';
+      isDeleted = idxRes.code !== 0;
+      editable = false;
+      sha256 = crypto.createHash('sha256').update(modifiedContent).digest('hex');
+    } else {
+      // Compare against another branch/ref (e.g. main)
+      const ref = params.compareRef || 'main';
+      if (params.twoDot) {
+        baseRef = ref;
+      } else {
+        const mb = await execGit({ cwd: realRepo, args: ['merge-base', ref, 'HEAD'] });
+        baseRef = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : ref;
+      }
+      const baseRes = await execGit({ cwd: realRepo, args: ['show', `${baseRef}:${gitRel}`] });
+      baseContent = baseRes.code === 0 ? baseRes.stdout : '';
+
+      if (fs.existsSync(absPath)) {
+        const st = fs.statSync(absPath);
+        mtimeMs = st.mtimeMs;
+        if (st.size > MAX_EDITABLE_BYTES) {
+          tooLarge = true;
+        } else {
+          const buf = fs.readFileSync(absPath);
+          if (isBinaryBuffer(buf)) {
+            isBinary = true;
+          } else {
+            modifiedContent = buf.toString('utf8');
+            sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            editable = true;
+          }
+        }
+      } else {
+        isDeleted = true;
+      }
+    }
+
+    // Parse hunks for hunk-level stage/unstage/revert
+    let hunks: DiffHunk[] = [];
+    if (!isBinary && !tooLarge && !isUntracked) {
+      const diffArgs = ['diff', '--unified=3', '--no-color'];
+      if (params.ignoreWhitespace) diffArgs.push('-w');
+      if (params.mode === 'staged') {
+        diffArgs.push('--cached');
+      } else if (params.mode === 'branch') {
+        diffArgs.push(baseRef);
+      }
+      diffArgs.push('--', gitRel);
+      const diffOut = await execGit({ cwd: realRepo, args: diffArgs });
+      if (diffOut.code === 0 && diffOut.stdout) {
+        hunks = parseUnifiedDiffHunks(diffOut.stdout);
+      }
+    }
+
+    const conflicts = conflicted ? parseConflictBlocks(modifiedContent) : [];
+    const draft = editable ? this.state.getDraft(absPath) : null;
+
+    return {
+      repoPath: realRepo,
+      relPath: gitRel,
+      absPath,
+      mode: params.mode,
+      baseRef,
+      baseContent,
+      modifiedContent,
+      sha256,
+      mtimeMs,
+      language: detectLanguage(gitRel),
+      isBinary,
+      tooLarge,
+      isUntracked,
+      isDeleted,
+      conflicted,
+      conflicts,
+      hunks,
+      editable,
+      draft,
+    };
+  }
+
+  async compareBranchFiles(params: {
+    repoPath: string;
+    targetRef: string;
+    includeWorkingTree?: boolean;
+    twoDot?: boolean;
+  }): Promise<{ files: GitChangedFile[]; baseRef: string }> {
+    const realRepo = this.ensureRepoAllowed(params.repoPath);
+    const repoName = path.basename(realRepo);
+    let baseRef = params.targetRef;
+
+    if (!params.twoDot) {
+      const mb = await execGit({ cwd: realRepo, args: ['merge-base', params.targetRef, 'HEAD'] });
+      if (mb.code === 0 && mb.stdout.trim()) {
+        baseRef = mb.stdout.trim();
+      }
+    }
+
+    const args = params.includeWorkingTree
+      ? ['diff', '--name-status', '-z', baseRef]
+      : ['diff', '--name-status', '-z', baseRef, 'HEAD'];
+
+    const res = await execGit({ cwd: realRepo, args });
+    const files: GitChangedFile[] = [];
+    if (res.code === 0 && res.stdout) {
+      const tokens = res.stdout.split('\0').filter(Boolean);
+      for (let i = 0; i < tokens.length; i++) {
+        const statusTok = tokens[i];
+        const code = (statusTok[0] || 'M') as GitFileStatusCode;
+        if (code === 'R' || code === 'C') {
+          const origPath = tokens[i + 1];
+          const relPath = tokens[i + 2];
+          i += 2;
+          if (!relPath) continue;
+          const absPath = path.join(realRepo, relPath);
+          files.push({
+            repoPath: realRepo,
+            repoName,
+            repoColor: '#38BDF8',
+            relPath,
+            absPath,
+            origPath,
+            indexStatus: code,
+            worktreeStatus: ' ',
+            staged: false,
+            unstaged: false,
+            untracked: false,
+            conflicted: false,
+            mtimeMs: safeMtime(absPath),
+          });
+        } else {
+          const relPath = tokens[i + 1];
+          i += 1;
+          if (!relPath) continue;
+          const absPath = path.join(realRepo, relPath);
+          files.push({
+            repoPath: realRepo,
+            repoName,
+            repoColor: '#38BDF8',
+            relPath,
+            absPath,
+            indexStatus: code,
+            worktreeStatus: ' ',
+            staged: false,
+            unstaged: false,
+            untracked: false,
+            conflicted: false,
+            mtimeMs: safeMtime(absPath),
+          });
+        }
+      }
+    }
+
+    return { files, baseRef };
+  }
+
+  async stageFiles(repoPath: string, relPaths: string[]): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const args = relPaths.length === 0 ? ['add', '-A'] : ['add', '-A', '--', ...relPaths];
+      const res = await execGit({ cwd: realRepo, args });
+      return toActionResult(res);
+    });
+  }
+
+  async unstageFiles(repoPath: string, relPaths: string[]): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      // Handle repositories with no commits yet gracefully
+      const hasHead = (await execGit({ cwd: realRepo, args: ['rev-parse', '--verify', '--quiet', 'HEAD'] })).code === 0;
+      const args = hasHead
+        ? (relPaths.length === 0 ? ['reset', 'HEAD', '--'] : ['reset', 'HEAD', '--', ...relPaths])
+        : (relPaths.length === 0 ? ['rm', '--cached', '-r', '.'] : ['rm', '--cached', '--', ...relPaths]);
+      const res = await execGit({ cwd: realRepo, args });
+      return toActionResult(res);
+    });
+  }
+
+  async discardFiles(repoPath: string, relPaths: string[]): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const untracked: string[] = [];
+      const tracked: string[] = [];
+
+      const status = await execGit({ cwd: realRepo, args: ['status', '--porcelain=v1', '-z'] });
+      const untrackedSet = new Set<string>();
+      for (const tok of status.stdout.split('\0')) {
+        if (tok.startsWith('?? ')) untrackedSet.add(tok.slice(3));
+      }
+
+      if (relPaths.length === 0) {
+        const res1 = await execGit({ cwd: realRepo, args: ['checkout', '--', '.'] });
+        const res2 = await execGit({ cwd: realRepo, args: ['clean', '-fd'] });
+        return res1.code === 0 ? toActionResult(res2) : toActionResult(res1);
+      }
+
+      for (const rel of relPaths) {
+        const norm = rel.replace(/\\/g, '/');
+        if (untrackedSet.has(norm)) untracked.push(norm);
+        else tracked.push(norm);
+      }
+
+      if (tracked.length > 0) {
+        const res = await execGit({ cwd: realRepo, args: ['checkout', '--', ...tracked] });
+        if (res.code !== 0) return toActionResult(res);
+      }
+      for (const rel of untracked) {
+        const { absPath } = this.ensureFileInRepo(realRepo, rel);
+        fs.rmSync(absPath, { recursive: true, force: true });
+      }
+      return { ok: true };
+    });
+  }
+
+  /**
+   * Hunk-level stage, unstage, or revert via `git apply`.
+   */
+  async applyHunkAction(params: {
+    repoPath: string;
+    relPath: string;
+    hunkIndex: number;
+    action: 'stage' | 'unstage' | 'revert';
+  }): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(params.repoPath);
+    const gitRel = params.relPath.replace(/\\/g, '/');
+
+    return this.queue.enqueue(realRepo, async () => {
+      const diffArgs = ['diff', '--unified=3', '--no-color'];
+      if (params.action === 'unstage') diffArgs.push('--cached');
+      diffArgs.push('--', gitRel);
+
+      const diffRes = await execGit({ cwd: realRepo, args: diffArgs });
+      if (diffRes.code !== 0 || !diffRes.stdout) {
+        return { ok: false, message: 'No diff hunks available for this file.' };
+      }
+
+      const patch = buildSingleHunkPatch(diffRes.stdout, params.hunkIndex);
+      if (!patch) {
+        return { ok: false, message: `Hunk #${params.hunkIndex} not found.` };
+      }
+
+      const applyArgs = ['apply', '--unidiff-zero', '--recount'];
+      if (params.action === 'stage') {
+        applyArgs.push('--cached');
+      } else if (params.action === 'unstage') {
+        applyArgs.push('--cached', '--reverse');
+      } else {
+        applyArgs.push('--reverse');
+      }
+
+      const applyRes = await execGit({ cwd: realRepo, args: applyArgs, input: patch });
+      return toActionResult(applyRes);
+    });
+  }
+
+  async resolveConflictBlock(params: {
+    repoPath: string;
+    relPath: string;
+    blockIndex: number;
+    choice: 'current' | 'incoming' | 'both';
+  }): Promise<{ ok: boolean; content?: string; remainingConflicts?: number; error?: string }> {
+    const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const content = fs.readFileSync(absPath, 'utf8');
+      const blocks = parseConflictBlocks(content);
+      const target = blocks[params.blockIndex];
+      if (!target) {
+        return { ok: false, error: `Conflict block #${params.blockIndex} not found.` };
+      }
+
+      const lines = content.split('\n');
+      let replacement = '';
+      if (params.choice === 'current') replacement = target.currentContent;
+      else if (params.choice === 'incoming') replacement = target.incomingContent;
+      else {
+        replacement = [target.currentContent, target.incomingContent].filter((s) => s.length > 0).join('\n');
+      }
+
+      const replacementLines = replacement === '' ? [] : replacement.split('\n');
+      lines.splice(target.startLine - 1, target.endLine - target.startLine + 1, ...replacementLines);
+      const nextContent = lines.join('\n');
+      fs.writeFileSync(absPath, nextContent, 'utf8');
+      this.state.clearDraft(absPath);
+
+      const remaining = parseConflictBlocks(nextContent).length;
+      return { ok: true, content: nextContent, remainingConflicts: remaining };
+    });
+  }
+
+  async continueOrAbortMerge(
+    repoPath: string,
+    operation: 'continue' | 'abort',
+  ): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const state = await detectMergeState(realRepo);
+      if (state === 'none') return { ok: false, message: 'No active merge/rebase/cherry-pick in progress.' };
+
+      const cmdMap: Record<Exclude<RepoInfo['mergeState'], 'none'>, string[]> = {
+        merge: operation === 'continue' ? ['commit', '--no-edit'] : ['merge', '--abort'],
+        rebase: ['rebase', `--${operation}`],
+        'cherry-pick': ['cherry-pick', `--${operation}`],
+        revert: ['revert', `--${operation}`],
+      };
+
+      const res = await execGit({ cwd: realRepo, args: cmdMap[state] });
+      return toActionResult(res);
+    });
+  }
+
+  async scanCommitHygiene(repoPath: string): Promise<HygieneIssue[]> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const issues: HygieneIssue[] = [];
+
+    // Check staged files list
+    const stagedList = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--name-only', '-z'] });
+    const stagedFiles = stagedList.stdout.split('\0').filter(Boolean);
+
+    // 1. Large file check (> 5MB)
+    for (const rel of stagedFiles) {
+      const abs = path.join(realRepo, rel);
+      try {
+        const st = fs.statSync(abs);
+        if (st.size > 5 * 1024 * 1024) {
+          issues.push({
+            severity: 'warning',
+            kind: 'large-file',
+            file: rel,
+            message: `Large staged file (${(st.size / (1024 * 1024)).toFixed(1)} MB > 5 MB)`,
+          });
+        }
+      } catch {
+        // file may be deleted
+      }
+    }
+
+    // 2. Scan added lines in staged diff
+    const diffRes = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--unified=0', '--no-color'] });
+    if (diffRes.code === 0 && diffRes.stdout) {
+      let currentFile = '';
+      let currentLine = 0;
+
+      const secretPatterns: Array<{ label: string; regex: RegExp }> = [
+        { label: 'Private Key', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+        { label: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
+        { label: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9_]{24,}\b/ },
+        { label: 'OpenAI/Anthropic Key', regex: /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b/ },
+        { label: 'Google API Key', regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+        { label: 'Generic Secret Assignment', regex: /(?:api[_-]?key|secret[_-]?key|access[_-]?token|password)\s*[:=]\s*['"][A-Za-z0-9_/+=-]{16,}['"]/i },
+      ];
+
+      const debugPattern = /\b(debugger;|console\.log\(|pdb\.set_trace\(|breakpoint\(\))/;
+      const conflictPattern = /^(<{7}\s|={7}$|>{7}\s)/;
+
+      for (const rawLine of diffRes.stdout.split('\n')) {
+        if (rawLine.startsWith('+++ b/')) {
+          currentFile = rawLine.slice(6);
+          continue;
+        }
+        const hunkMatch = rawLine.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
+        if (hunkMatch) {
+          currentLine = Number(hunkMatch[1]) - 1;
+          continue;
+        }
+        if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
+          currentLine++;
+          const text = rawLine.slice(1);
+
+          if (conflictPattern.test(text)) {
+            issues.push({
+              severity: 'error',
+              kind: 'conflict-marker',
+              file: currentFile,
+              line: currentLine,
+              message: 'Unresolved Git conflict marker detected',
+              snippet: text.trim().slice(0, 80),
+            });
+            continue;
+          }
+
+          for (const pat of secretPatterns) {
+            if (pat.regex.test(text)) {
+              issues.push({
+                severity: 'error',
+                kind: 'secret',
+                file: currentFile,
+                line: currentLine,
+                message: `Possible ${pat.label} in staged changes`,
+                snippet: text.trim().slice(0, 60) + '…',
+              });
+              break;
+            }
+          }
+
+          if (debugPattern.test(text) && !currentFile.includes('.test.') && !currentFile.includes('.spec.')) {
+            issues.push({
+              severity: 'warning',
+              kind: 'debug-statement',
+              file: currentFile,
+              line: currentLine,
+              message: 'Debug statement detected (console.log / debugger / breakpoint)',
+              snippet: text.trim().slice(0, 80),
+            });
+          }
+        }
+      }
+    }
+
+    return issues.slice(0, 50);
+  }
+
+  async commit(params: {
+    repoPath: string;
+    message: string;
+    amend?: boolean;
+    noVerify?: boolean;
+    stageAllIfEmpty?: boolean;
+  }): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(params.repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      if (!params.message.trim() && !params.amend) {
+        return { ok: false, message: 'Commit message cannot be empty.' };
+      }
+
+      if (params.stageAllIfEmpty) {
+        const cached = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--quiet'] });
+        if (cached.code === 0) {
+          await execGit({ cwd: realRepo, args: ['add', '-A'] });
+        }
+      }
+
+      const args = ['commit'];
+      if (params.amend) args.push('--amend');
+      if (params.noVerify) args.push('--no-verify');
+      if (params.message.trim()) {
+        args.push('-m', params.message);
+      } else if (params.amend) {
+        args.push('--no-edit');
+      }
+
+      const res = await execGit({ cwd: realRepo, args });
+      if (res.code === 0) {
+        const hash = await execGit({ cwd: realRepo, args: ['rev-parse', '--short', 'HEAD'] });
+        return { ok: true, stdout: res.stdout, commitHash: hash.stdout.trim() };
+      }
+      return classifyGitError(res);
+    });
+  }
+
+  async undoLastCommit(repoPath: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const parentCheck = await execGit({ cwd: realRepo, args: ['rev-parse', '--verify', '--quiet', 'HEAD~1'] });
+      if (parentCheck.code !== 0) {
+        return { ok: false, message: 'Cannot undo the initial commit.' };
+      }
+      const res = await execGit({ cwd: realRepo, args: ['reset', '--soft', 'HEAD~1'] });
+      return toActionResult(res);
+    });
+  }
+
+  async listBranches(repoPath: string): Promise<BranchInfo[]> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const fmt = '%(HEAD)%09%(refname:short)%09%(refname)%09%(upstream:short)%09%(objectname:short)%09%(contents:subject)';
+    const res = await execGit({
+      cwd: realRepo,
+      args: ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes'],
+    });
+    if (res.code !== 0) return [];
+
+    const branches: BranchInfo[] = [];
+    for (const line of res.stdout.split('\n')) {
+      if (!line.trim()) continue;
+      const [head, shortName, fullRef, upstream, hash, subject] = line.split('\t');
+      if (shortName.endsWith('/HEAD')) continue;
+      branches.push({
+        name: shortName,
+        current: head === '*',
+        isRemote: fullRef.startsWith('refs/remotes/'),
+        upstream: upstream || undefined,
+        commitHash: hash || undefined,
+        subject: subject || undefined,
+      });
+    }
+    return branches;
+  }
+
+  async checkoutBranch(params: {
+    repoPath: string;
+    branch: string;
+    create?: boolean;
+    startPoint?: string;
+  }): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(params.repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const args = params.create
+        ? (params.startPoint ? ['checkout', '-b', params.branch, params.startPoint] : ['checkout', '-b', params.branch])
+        : ['checkout', params.branch];
+      const res = await execGit({ cwd: realRepo, args });
+      return res.code === 0 ? { ok: true, stdout: res.stdout, branch: params.branch } : classifyGitError(res);
+    });
+  }
+
+  async deleteBranch(repoPath: string, branch: string, force = false): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const res = await execGit({ cwd: realRepo, args: ['branch', force ? '-D' : '-d', branch] });
+      return toActionResult(res);
+    });
+  }
+
+  async fetchRepo(repoPath: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const res = await execGit({ cwd: realRepo, args: ['fetch', '--all', '--prune'], timeoutMs: 45000 });
+      return res.code === 0 ? { ok: true, stdout: res.stdout } : classifyGitError(res);
+    });
+  }
+
+  async pullRepo(repoPath: string, rebase = false): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const args = rebase ? ['pull', '--rebase'] : ['pull'];
+      const res = await execGit({ cwd: realRepo, args, timeoutMs: 60000 });
+      return res.code === 0 ? { ok: true, stdout: res.stdout } : classifyGitError(res);
+    });
+  }
+
+  async pushRepo(repoPath: string, setUpstream = false): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const curBranchRes = await execGit({ cwd: realRepo, args: ['rev-parse', '--abbrev-ref', 'HEAD'] });
+      const curBranch = curBranchRes.stdout.trim();
+      const args = setUpstream && curBranch && curBranch !== 'HEAD'
+        ? ['push', '-u', 'origin', curBranch]
+        : ['push'];
+      const res = await execGit({ cwd: realRepo, args, timeoutMs: 60000 });
+      if (res.code === 0) return { ok: true, stdout: res.stdout, branch: curBranch };
+      const classified = classifyGitError(res);
+      classified.branch = curBranch;
+      return classified;
+    });
+  }
+
+  async batchAction(params: {
+    repoPaths: string[];
+    action: 'fetch' | 'pull' | 'push' | 'checkout';
+    branch?: string;
+    createBranch?: boolean;
+  }): Promise<Array<{ repoPath: string; repoName: string; result: GitActionResult }>> {
+    const out: Array<{ repoPath: string; repoName: string; result: GitActionResult }> = [];
+    await Promise.all(
+      params.repoPaths.map(async (rp) => {
+        const name = path.basename(rp);
+        try {
+          let result: GitActionResult;
+          if (params.action === 'fetch') result = await this.fetchRepo(rp);
+          else if (params.action === 'pull') result = await this.pullRepo(rp);
+          else if (params.action === 'push') result = await this.pushRepo(rp);
+          else if (params.action === 'checkout' && params.branch) {
+            result = await this.checkoutBranch({ repoPath: rp, branch: params.branch, create: params.createBranch });
+          } else {
+            result = { ok: false, message: 'Invalid batch action' };
+          }
+          out.push({ repoPath: rp, repoName: name, result });
+        } catch (err) {
+          out.push({
+            repoPath: rp,
+            repoName: name,
+            result: { ok: false, message: err instanceof Error ? err.message : String(err) },
+          });
+        }
+      }),
+    );
+    return out;
+  }
+
+  async addToGitignore(repoPath: string, pattern: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    return this.queue.enqueue(realRepo, async () => {
+      const gitignorePath = path.join(realRepo, '.gitignore');
+      const clean = pattern.replace(/\\/g, '/').trim();
+      if (!clean) return { ok: false, message: 'Empty pattern' };
+
+      let existing = '';
+      if (fs.existsSync(gitignorePath)) {
+        existing = fs.readFileSync(gitignorePath, 'utf8');
+      }
+      const lines = existing.split(/\r?\n/);
+      if (lines.includes(clean)) {
+        return { ok: true, message: 'Pattern already exists in .gitignore' };
+      }
+      const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+      fs.writeFileSync(gitignorePath, `${existing}${prefix}${clean}\n`, 'utf8');
+      return { ok: true };
+    });
+  }
+
+  async getStagedSummaryForAI(repoPath: string): Promise<{ diff: string; files: string[]; truncated: boolean }> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    let diffRes = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--no-color'] });
+    if (!diffRes.stdout.trim()) {
+      diffRes = await execGit({ cwd: realRepo, args: ['diff', '--no-color'] });
+    }
+    const statRes = await execGit({ cwd: realRepo, args: ['status', '--short'] });
+    const files = statRes.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const MAX = 16000;
+    const raw = diffRes.stdout || '';
+    const truncated = raw.length > MAX;
+    return {
+      diff: truncated ? `${raw.slice(0, MAX)}\n\n... [diff truncated for prompt budget]` : raw,
+      files,
+      truncated,
+    };
+  }
+}
+
+export function parseUnifiedDiffHunks(diffText: string): DiffHunk[] {
+  const lines = diffText.split('\n');
+  const hunks: DiffHunk[] = [];
+  let current: DiffHunk | null = null;
+
+  for (const line of lines) {
+    const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/);
+    if (match) {
+      if (current) hunks.push(current);
+      current = {
+        index: hunks.length,
+        header: line,
+        oldStart: Number(match[1]),
+        oldLines: match[2] !== undefined ? Number(match[2]) : 1,
+        newStart: Number(match[3]),
+        newLines: match[4] !== undefined ? Number(match[4]) : 1,
+        lines: [],
+      };
+      continue;
+    }
+    if (current) {
+      if (line.startsWith('diff --git ')) {
+        hunks.push(current);
+        current = null;
+      } else if (
+        line.startsWith('+') ||
+        line.startsWith('-') ||
+        line.startsWith(' ') ||
+        line.startsWith('\\')
+      ) {
+        current.lines.push(line);
+      }
+    }
+  }
+  if (current) hunks.push(current);
+  return hunks;
+}
+
+export function buildSingleHunkPatch(fullDiff: string, hunkIndex: number): string | null {
+  const lines = fullDiff.split('\n');
+  const headerLines: string[] = [];
+  const hunkStarts: number[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith('@@ ')) {
+      hunkStarts.push(i);
+    } else if (hunkStarts.length === 0) {
+      headerLines.push(lines[i]);
+    }
+  }
+
+  if (hunkIndex < 0 || hunkIndex >= hunkStarts.length) return null;
+  const start = hunkStarts[hunkIndex];
+  const end = hunkIndex + 1 < hunkStarts.length ? hunkStarts[hunkIndex + 1] : lines.length;
+  const hunkLines = lines.slice(start, end);
+  while (hunkLines.length > 0 && hunkLines[hunkLines.length - 1] === '') {
+    hunkLines.pop();
+  }
+  return `${headerLines.join('\n')}\n${hunkLines.join('\n')}\n`;
+}
+
+export function parseConflictBlocks(content: string): ConflictBlock[] {
+  const lines = content.split('\n');
+  const blocks: ConflictBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    if (lines[i].startsWith('<<<<<<<')) {
+      const startLine = i + 1;
+      const currentLabel = lines[i].slice(7).trim() || 'HEAD';
+      let midIdx = -1;
+      let endIdx = -1;
+
+      for (let j = i + 1; j < lines.length; j++) {
+        if (midIdx === -1 && lines[j].startsWith('=======')) {
+          midIdx = j;
+        } else if (midIdx !== -1 && lines[j].startsWith('>>>>>>>')) {
+          endIdx = j;
+          break;
+        }
+      }
+
+      if (midIdx !== -1 && endIdx !== -1) {
+        blocks.push({
+          index: blocks.length,
+          startLine,
+          midLine: midIdx + 1,
+          endLine: endIdx + 1,
+          currentLabel,
+          incomingLabel: lines[endIdx].slice(7).trim() || 'Incoming',
+          currentContent: lines.slice(i + 1, midIdx).join('\n'),
+          incomingContent: lines.slice(midIdx + 1, endIdx).join('\n'),
+        });
+        i = endIdx + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+
+  return blocks;
+}
+
+function classifyGitError(res: { code: number; stdout: string; stderr: string }): GitActionResult {
+  const combined = `${res.stderr}\n${res.stdout}`;
+  const lower = combined.toLowerCase();
+
+  if (lower.includes('no upstream branch') || lower.includes('has no upstream')) {
+    return {
+      ok: false,
+      errorCode: 'NO_UPSTREAM',
+      stdout: res.stdout,
+      stderr: res.stderr,
+      message: 'Current branch has no upstream branch yet.',
+    };
+  }
+  if (
+    lower.includes('non-fast-forward') ||
+    lower.includes('fetch first') ||
+    lower.includes('updates were rejected')
+  ) {
+    return {
+      ok: false,
+      errorCode: 'NON_FAST_FORWARD',
+      stdout: res.stdout,
+      stderr: res.stderr,
+      message: 'Remote contains commits you do not have locally.',
+    };
+  }
+  if (
+    lower.includes('husky') ||
+    lower.includes('pre-commit') ||
+    lower.includes('commit-msg') ||
+    lower.includes('lint-staged') ||
+    lower.includes('hook')
+  ) {
+    return {
+      ok: false,
+      errorCode: 'HOOK_FAILED',
+      stdout: res.stdout,
+      stderr: res.stderr,
+      message: 'Git hook rejected the commit.',
+    };
+  }
+  if (lower.includes('nothing to commit')) {
+    return {
+      ok: false,
+      errorCode: 'NOTHING_TO_COMMIT',
+      stdout: res.stdout,
+      stderr: res.stderr,
+      message: 'Nothing to commit.',
+    };
+  }
+  if (lower.includes('conflict') || lower.includes('unmerged')) {
+    return {
+      ok: false,
+      errorCode: 'CONFLICT',
+      stdout: res.stdout,
+      stderr: res.stderr,
+      message: 'Merge/Rebase conflict occurred.',
+    };
+  }
+  if (lower.includes('index.lock')) {
+    return {
+      ok: false,
+      errorCode: 'LOCK_FAILED',
+      stdout: res.stdout,
+      stderr: res.stderr,
+      message: 'Repository is currently locked (.git/index.lock).',
+    };
+  }
+
+  return {
+    ok: false,
+    errorCode: 'UNKNOWN',
+    stdout: res.stdout,
+    stderr: res.stderr,
+    message: res.stderr.trim() || res.stdout.trim() || 'Git command failed.',
+  };
+}
+
+function toActionResult(res: { code: number; stdout: string; stderr: string }): GitActionResult {
+  if (res.code === 0) return { ok: true, stdout: res.stdout, stderr: res.stderr };
+  return classifyGitError(res);
+}
+
+function safeMtime(absPath: string): number {
+  try {
+    return fs.statSync(absPath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
