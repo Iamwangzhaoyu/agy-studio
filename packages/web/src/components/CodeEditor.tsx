@@ -20,6 +20,9 @@ import type {
   FormatFileResult,
   GitBlameLineInfo,
   Locale,
+  LspHoverResult,
+  LspRenameResult,
+  LspSyncResult,
 } from '@shared/types';
 import { bridge, copyToClipboard } from '../api';
 import {
@@ -55,6 +58,7 @@ import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon } from './Icons';
 
 const editorViewStateMap = new Map<string, { scrollTop: number; anchor: number; head: number }>();
+const LSP_SUPPORTED_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python']);
 
 interface Props {
   locale: Locale;
@@ -84,6 +88,8 @@ interface Props {
   onNavForward?: () => void;
   onGotoDefinition?: (line: number, col: number, anchor?: { x: number; y: number }) => void;
   onFindReferences?: (line: number, col: number, word: string, anchor?: { x: number; y: number }) => void;
+  onLspStatusChange?: (status: { active: boolean; langGroup?: string }) => void;
+  onRenameFilesMutated?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -116,6 +122,8 @@ export function CodeEditor({
   onNavForward,
   onGotoDefinition,
   onFindReferences,
+  onLspStatusChange,
+  onRenameFilesMutated,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
@@ -125,6 +133,16 @@ export function CodeEditor({
   const diskContentRef = useRef<string>('');
   const draftTimerRef = useRef<number | null>(null);
   const lintTimerRef = useRef<number | null>(null);
+  const lspActiveRef = useRef(false);
+  const lspVersionRef = useRef(1);
+  const lspSyncSeqRef = useRef(0);
+  const hoverSeqRef = useRef(0);
+  const lspSyncTimerRef = useRef<number | null>(null);
+  const lspDiagPollRef = useRef<number | null>(null);
+  const onLspStatusChangeRef = useRef(onLspStatusChange);
+  onLspStatusChangeRef.current = onLspStatusChange;
+  const onRenameFilesMutatedRef = useRef(onRenameFilesMutated);
+  onRenameFilesMutatedRef.current = onRenameFilesMutated;
   const loadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
   const lastAbsPathRef = useRef(absPath);
@@ -205,7 +223,18 @@ export function CodeEditor({
     srcLine: number;
     srcCol: number;
     symbol?: string;
-    loc: import('@shared/types').DefinitionLocation;
+    loc?: import('@shared/types').DefinitionLocation;
+    lspContents?: string;
+    isLsp?: boolean;
+  } | null>(null);
+  const [renameBox, setRenameBox] = useState<{
+    x: number;
+    y: number;
+    line: number;
+    col: number;
+    oldName: string;
+    value: string;
+    busy?: boolean;
   } | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const onGotoDefRef = useRef(onGotoDefinition);
@@ -336,7 +365,25 @@ export function CodeEditor({
     };
   }, [absPath, reloadNonce]);
 
+  const applyDiagnostics = (list: EditorDiagnostic[]) => {
+    const view = viewRef.current;
+    if (!settingsRef.current.errorLens) {
+      if (view) view.dispatch({ effects: setDiagnosticsEffect.of([]) });
+      setDiagCount({ errors: 0, warnings: 0 });
+      return;
+    }
+    if (view) view.dispatch({ effects: setDiagnosticsEffect.of(list) });
+    let errors = 0;
+    let warnings = 0;
+    for (const d of list) {
+      if (d.severity === 'error') errors++;
+      else warnings++;
+    }
+    setDiagCount({ errors, warnings });
+  };
+
   const runDiagnostics = async (content: string) => {
+    if (lspActiveRef.current) return;
     const view = viewRef.current;
     if (!view || !settingsRef.current.errorLens) {
       if (view) view.dispatch({ effects: setDiagnosticsEffect.of([]) });
@@ -348,19 +395,90 @@ export function CodeEditor({
         absPath,
         content,
       });
-      const list = res.diagnostics || [];
-      if (viewRef.current) {
-        viewRef.current.dispatch({ effects: setDiagnosticsEffect.of(list) });
+      if (!lspActiveRef.current) {
+        applyDiagnostics(res.diagnostics || []);
       }
-      let errors = 0;
-      let warnings = 0;
-      for (const d of list) {
-        if (d.severity === 'error') errors++;
-        else warnings++;
-      }
-      setDiagCount({ errors, warnings });
     } catch {
       // ignore non-fatal lint errors
+    }
+  };
+
+  const openRenameAtCursor = (v: EditorView) => {
+    if (settingsRef.current.lspEnabled === false || !fileInfo || !LSP_SUPPORTED_LANGS.has(fileInfo.language)) {
+      onToast('符号重命名需要启用 LSP（支持 TS/JS/Vue/Python）', 'info');
+      return;
+    }
+    if (dirtyRef.current) {
+      onToast('当前文件存在未保存修改，请先按 ⌘S 保存后再执行跨文件符号重命名', 'info');
+      return;
+    }
+    const head = v.state.selection.main.head;
+    const ln = v.state.doc.lineAt(head);
+    const word = v.state.wordAt(head);
+    const oldName = word ? v.state.sliceDoc(word.from, word.to).trim() : '';
+    if (!oldName) {
+      onToast('请将光标放在需要重命名的符号上', 'info');
+      return;
+    }
+    const coords = v.coordsAtPos(head);
+    const vw = window.innerWidth || 960;
+    const x = Math.max(10, Math.min(coords ? coords.left : 120, vw - 290));
+    const y = Math.max(40, (coords ? coords.bottom : 120) + 6);
+    setRenameBox({ x, y, line: ln.number, col: head - ln.from + 1, oldName, value: oldName });
+  };
+
+  const submitRename = async () => {
+    if (!renameBox || renameBox.busy) return;
+    const newName = renameBox.value.trim();
+    if (!newName || newName === renameBox.oldName) {
+      setRenameBox(null);
+      return;
+    }
+    const target = renameBox;
+    setRenameBox((prev) => (prev ? { ...prev, busy: true } : null));
+    try {
+      const preview = await bridge.callTool<LspRenameResult>('agy_lsp_rename', {
+        absPath,
+        line: target.line,
+        col: target.col,
+        newName,
+        workspaceRoot: repoPath,
+        dryRun: true,
+      });
+      setRenameBox(null);
+      if (!preview.ok || preview.totalEdits === 0) {
+        onToast(preview.error || '当前位置无法执行符号重命名（请确认对应 LSP 已安装）', 'info');
+        return;
+      }
+      const filesSummary = preview.files.slice(0, 8).map((c) => `${c.relPath} (${c.editCount} 处)`).join('\n');
+      onRequestConfirm({
+        title: `确认重命名符号：${target.oldName} → ${newName}`,
+        message: `即将修改 ${preview.totalFiles} 个文件，共 ${preview.totalEdits} 处引用。是否继续？`,
+        detail: preview.files.length > 8 ? `${filesSummary}\n...等共 ${preview.files.length} 个文件` : filesSummary,
+        confirmLabel: '应用重命名',
+        danger: false,
+        onConfirm: async () => {
+          const applied = await bridge.callTool<LspRenameResult>('agy_lsp_rename', {
+            absPath,
+            line: target.line,
+            col: target.col,
+            newName,
+            workspaceRoot: repoPath,
+            dryRun: false,
+          });
+          if (!applied.ok) {
+            onToast(applied.error || '重命名失败', 'error');
+            return;
+          }
+          await loadFile(false);
+          onSaved();
+          onRenameFilesMutatedRef.current?.();
+          onToast(`已重命名 ${applied.totalFiles} 个文件共 ${applied.totalEdits} 处`, 'success');
+        },
+      });
+    } catch (err) {
+      setRenameBox(null);
+      onToast(err instanceof Error ? err.message : String(err), 'error');
     }
   };
 
@@ -443,6 +561,19 @@ export function CodeEditor({
       setDirty(false);
       onDirtyChange(false);
       onSaved();
+      if (lspActiveRef.current) {
+        void bridge
+          .callTool<LspSyncResult>('agy_lsp_sync', {
+            action: 'save',
+            absPath,
+            workspaceRoot: repoPath,
+            text: view.state.doc.toString(),
+          })
+          .then((syncRes) => {
+            if (syncRes.lspActive) applyDiagnostics(syncRes.diagnostics || []);
+          })
+          .catch(() => {});
+      }
       onToast(`${t(locale, 'saved')}: ${fileName}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -521,14 +652,15 @@ export function CodeEditor({
   handleSaveRef.current = handleSave;
   handleFormatRef.current = handleFormat;
 
-  // Close editor context menu, more menu, breadcrumb & symbol menus on outside click / Escape
+  // Close editor context menu, more menu, breadcrumb, symbol & rename popovers on outside click / Escape
   useEffect(() => {
-    if (!editorCtxMenu && !moreMenuPos && !crumbMenu && !symbolMenu) return;
+    if (!editorCtxMenu && !moreMenuPos && !crumbMenu && !symbolMenu && !renameBox) return;
     const close = () => {
       setEditorCtxMenu(null);
       setMoreMenuPos(null);
       setCrumbMenu(null);
       setSymbolMenu(null);
+      setRenameBox(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
@@ -539,7 +671,7 @@ export function CodeEditor({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [editorCtxMenu, moreMenuPos, crumbMenu, symbolMenu]);
+  }, [editorCtxMenu, moreMenuPos, crumbMenu, symbolMenu, renameBox]);
 
   useEffect(() => {
     if (lineEndingToggleNonce === lastEolToggleRef.current) return;
@@ -597,6 +729,7 @@ export function CodeEditor({
       case 'sortLines': sortSelectedLines(v); break;
       case 'dedupLines': dedupSelectedLines(v); break;
       case 'joinLines': joinSelectedLines(v); break;
+      case 'rename': openRenameAtCursor(v); break;
       default: break;
     }
     v.focus();
@@ -609,6 +742,7 @@ export function CodeEditor({
     setMoreMenuPos(null);
     setCrumbMenu(null);
     setSymbolMenu(null);
+    setRenameBox(null);
     setSearchRulerMarks([]);
     setStickyScopes([]);
   }, [absPath]);
@@ -699,6 +833,13 @@ export function CodeEditor({
               return true;
             }
             return false;
+          },
+        },
+        {
+          key: 'F2',
+          run: (v) => {
+            openRenameAtCursor(v);
+            return true;
           },
         },
         {
@@ -870,30 +1011,66 @@ export function CodeEditor({
           const pos = v.posAtCoords({ x: cx, y: cy });
           if (pos === null) return;
           const ln = v.state.doc.lineAt(pos);
-          void bridge
-            .callTool<import('@shared/types').DefinitionResult>('agy_fs_goto_definition', {
-              absPath,
-              line: ln.number,
-              col: pos - ln.from + 1,
-              repoPath,
-            })
-            .then((res) => {
-              const first = res.locations?.[0];
-              if (first) {
-                const vw = window.innerWidth || 960;
-                setHoverDef({
-                  x: Math.max(10, Math.min(cx, vw - 340)),
-                  y: Math.max(40, cy + 16),
-                  srcLine: ln.number,
-                  srcCol: pos - ln.from + 1,
-                  symbol: res.symbol,
-                  loc: first,
-                });
-              } else {
-                setHoverDef(null);
-              }
-            })
-            .catch(() => {});
+          const col = pos - ln.from + 1;
+          const hoverSeq = ++hoverSeqRef.current;
+          const vw = window.innerWidth || 960;
+          const cardX = Math.max(10, Math.min(cx, vw - 340));
+          const cardY = Math.max(40, cy + 16);
+          const fallbackDefHover = () => {
+            void bridge
+              .callTool<import('@shared/types').DefinitionResult>('agy_fs_goto_definition', {
+                absPath,
+                line: ln.number,
+                col,
+                repoPath,
+              })
+              .then((res) => {
+                if (hoverSeq !== hoverSeqRef.current) return;
+                const first = res.locations?.[0];
+                if (first) {
+                  setHoverDef({
+                    x: cardX,
+                    y: cardY,
+                    srcLine: ln.number,
+                    srcCol: col,
+                    symbol: res.symbol,
+                    loc: first,
+                  });
+                } else {
+                  setHoverDef(null);
+                }
+              })
+              .catch(() => {});
+          };
+          if (settingsRef.current.lspEnabled !== false && LSP_SUPPORTED_LANGS.has(fileInfo.language)) {
+            void bridge
+              .callTool<LspHoverResult>('agy_lsp_hover', {
+                absPath,
+                line: ln.number,
+                col,
+                workspaceRoot: repoPath,
+              })
+              .then((hRes) => {
+                if (hoverSeq !== hoverSeqRef.current) return;
+                if (hRes?.found && hRes.contents) {
+                  setHoverDef({
+                    x: cardX,
+                    y: cardY,
+                    srcLine: ln.number,
+                    srcCol: col,
+                    lspContents: hRes.contents,
+                    isLsp: true,
+                  });
+                } else {
+                  fallbackDefHover();
+                }
+              })
+              .catch(() => {
+                if (hoverSeq === hoverSeqRef.current) fallbackDefHover();
+              });
+          } else {
+            fallbackDefHover();
+          }
         }, 420);
         return false;
       },
@@ -1015,8 +1192,55 @@ export function CodeEditor({
                 }
               }, settingsRef.current.autoSave ? 1200 : 800);
 
-              // 900ms debounced ErrorLens lint
-              if (settingsRef.current.errorLens) {
+              // 300ms debounced LSP didChange sync (replaces agy_fs_lint when LSP is active)
+              const useLspSync =
+                settingsRef.current.lspEnabled !== false &&
+                LSP_SUPPORTED_LANGS.has(fileInfo.language) &&
+                !fileInfo.largeFileMode &&
+                text.length <= 1024 * 1024;
+              if (useLspSync) {
+                if (lspSyncTimerRef.current) window.clearTimeout(lspSyncTimerRef.current);
+                lspSyncTimerRef.current = window.setTimeout(() => {
+                  const nextVer = ++lspVersionRef.current;
+                  const syncSeq = ++lspSyncSeqRef.current;
+                  void bridge
+                    .callTool<LspSyncResult>('agy_lsp_sync', {
+                      action: 'change',
+                      absPath,
+                      workspaceRoot: repoPath,
+                      text,
+                      version: nextVer,
+                    })
+                    .then((syncRes) => {
+                      if (syncSeq !== lspSyncSeqRef.current || !viewRef.current) return;
+                      if (syncRes.lspActive) {
+                        lspActiveRef.current = true;
+                        onLspStatusChangeRef.current?.({ active: true, langGroup: syncRes.langGroup });
+                        applyDiagnostics(syncRes.diagnostics || []);
+                        if (lspDiagPollRef.current) window.clearTimeout(lspDiagPollRef.current);
+                        lspDiagPollRef.current = window.setTimeout(() => {
+                          void bridge
+                            .callTool<LspSyncResult>('agy_lsp_sync', {
+                              action: 'diagnostics',
+                              absPath,
+                              workspaceRoot: repoPath,
+                            })
+                            .then((dRes) => {
+                              if (syncSeq === lspSyncSeqRef.current && viewRef.current && dRes.lspActive) {
+                                applyDiagnostics(dRes.diagnostics || []);
+                              }
+                            })
+                            .catch(() => {});
+                        }, 400);
+                      } else {
+                        lspActiveRef.current = false;
+                        onLspStatusChangeRef.current?.({ active: false });
+                        if (settingsRef.current.errorLens) void runDiagnostics(text);
+                      }
+                    })
+                    .catch(() => {});
+                }, 300);
+              } else if (settingsRef.current.errorLens && !lspActiveRef.current) {
                 if (lintTimerRef.current) window.clearTimeout(lintTimerRef.current);
                 lintTimerRef.current = window.setTimeout(() => {
                   void runDiagnostics(text);
@@ -1138,11 +1362,67 @@ export function CodeEditor({
       requestAnimationFrame(() => recomputeSearchRuler(viewRef.current, searchHighlightRef.current));
     }
 
-    // Async non-blocking initial ErrorLens check (skipped in largeFileMode)
-    if (curSettings.errorLens && !fileInfo.largeFileMode) {
-      lintTimerRef.current = window.setTimeout(() => {
-        void runDiagnostics(initialDoc);
-      }, 350);
+    // On-demand LSP didOpen sync (with automatic fallback to agy_fs_lint when LSP is unavailable)
+    const canInitLsp =
+      curSettings.lspEnabled !== false &&
+      LSP_SUPPORTED_LANGS.has(fileInfo.language) &&
+      !fileInfo.largeFileMode &&
+      fileInfo.size <= 1024 * 1024;
+    lspActiveRef.current = false;
+    lspVersionRef.current = 1;
+    const openSyncSeq = ++lspSyncSeqRef.current;
+    if (canInitLsp) {
+      void bridge
+        .callTool<LspSyncResult>('agy_lsp_sync', {
+          action: 'open',
+          absPath,
+          workspaceRoot: repoPath,
+          text: initialDoc,
+          version: 1,
+        })
+        .then((syncRes) => {
+          if (openSyncSeq !== lspSyncSeqRef.current || !viewRef.current) return;
+          if (syncRes.lspActive) {
+            lspActiveRef.current = true;
+            onLspStatusChangeRef.current?.({ active: true, langGroup: syncRes.langGroup });
+            applyDiagnostics(syncRes.diagnostics || []);
+            lspDiagPollRef.current = window.setTimeout(() => {
+              void bridge
+                .callTool<LspSyncResult>('agy_lsp_sync', {
+                  action: 'diagnostics',
+                  absPath,
+                  workspaceRoot: repoPath,
+                })
+                .then((dRes) => {
+                  if (openSyncSeq === lspSyncSeqRef.current && viewRef.current && dRes.lspActive) {
+                    applyDiagnostics(dRes.diagnostics || []);
+                  }
+                })
+                .catch(() => {});
+            }, 500);
+          } else {
+            lspActiveRef.current = false;
+            onLspStatusChangeRef.current?.({ active: false });
+            if (settingsRef.current.errorLens) {
+              lintTimerRef.current = window.setTimeout(() => void runDiagnostics(initialDoc), 250);
+            }
+          }
+        })
+        .catch(() => {
+          if (openSyncSeq !== lspSyncSeqRef.current) return;
+          lspActiveRef.current = false;
+          onLspStatusChangeRef.current?.({ active: false });
+          if (settingsRef.current.errorLens) {
+            lintTimerRef.current = window.setTimeout(() => void runDiagnostics(initialDoc), 250);
+          }
+        });
+    } else {
+      onLspStatusChangeRef.current?.({ active: false });
+      if (curSettings.errorLens && !fileInfo.largeFileMode) {
+        lintTimerRef.current = window.setTimeout(() => {
+          void runDiagnostics(initialDoc);
+        }, 350);
+      }
     }
     if (repoPath && !fileInfo.largeFileMode) {
       void bridge
@@ -1178,6 +1458,23 @@ export function CodeEditor({
       if (lintTimerRef.current) {
         window.clearTimeout(lintTimerRef.current);
         lintTimerRef.current = null;
+      }
+      lspSyncSeqRef.current++;
+      hoverSeqRef.current++;
+      if (lspSyncTimerRef.current) {
+        window.clearTimeout(lspSyncTimerRef.current);
+        lspSyncTimerRef.current = null;
+      }
+      if (lspDiagPollRef.current) {
+        window.clearTimeout(lspDiagPollRef.current);
+        lspDiagPollRef.current = null;
+      }
+      if (lspActiveRef.current) {
+        lspActiveRef.current = false;
+        onLspStatusChangeRef.current?.({ active: false });
+        void bridge
+          .callTool('agy_lsp_sync', { action: 'close', absPath, workspaceRoot: repoPath })
+          .catch(() => {});
       }
       view.destroy();
       viewRef.current = null;
@@ -1223,6 +1520,7 @@ export function CodeEditor({
     settings.pathIntellisense,
     settings.npmIntellisense,
     settings.codeSnippets,
+    settings.lspEnabled,
   ]);
 
   // Async GitLens Blame loader (only when enabled, file belongs to a Git repo, and not largeFileMode)
@@ -1907,6 +2205,18 @@ export function CodeEditor({
                 <span>查找所有引用 (⇧F12)</span>
               </button>
             )}
+            {settings.lspEnabled !== false && fileInfo && LSP_SUPPORTED_LANGS.has(fileInfo.language) && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  setEditorCtxMenu(null);
+                  if (viewRef.current) openRenameAtCursor(viewRef.current);
+                }}
+              >
+                <span style={{ width: '13px', textAlign: 'center' }}>✎</span>
+                <span>重命名符号 (F2)</span>
+              </button>
+            )}
             {(onGotoDefinition || onFindReferences) && <div class="context-menu-sep" />}
             <button
               class="context-menu-item"
@@ -2016,9 +2326,55 @@ export function CodeEditor({
               }
             }}
           >
-            <div class="def-hover-path">{hoverDef.loc.relPath}:{hoverDef.loc.line}</div>
-            <div class="def-hover-code">{hoverDef.loc.preview}</div>
-            {hoverDef.loc.docComment && <div class="def-hover-doc">{hoverDef.loc.docComment}</div>}
+            {hoverDef.isLsp && hoverDef.lspContents ? (
+              <>
+                <div class="def-hover-path" style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                  <span class="lsp-badge">LSP</span>
+                  <span>类型与文档（点击跳转定义）</span>
+                </div>
+                <div class="def-hover-code">{hoverDef.lspContents.slice(0, 600)}</div>
+              </>
+            ) : hoverDef.loc ? (
+              <>
+                <div class="def-hover-path">{hoverDef.loc.relPath}:{hoverDef.loc.line}</div>
+                <div class="def-hover-code">{hoverDef.loc.preview}</div>
+                {hoverDef.loc.docComment && <div class="def-hover-doc">{hoverDef.loc.docComment}</div>}
+              </>
+            ) : null}
+          </div>,
+          document.body,
+        )}
+
+      {renameBox &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="lsp-rename-box"
+            style={{ left: `${renameBox.x}px`, top: `${renameBox.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              autoFocus
+              disabled={renameBox.busy}
+              value={renameBox.value}
+              onInput={(e) => setRenameBox((prev) => (prev ? { ...prev, value: (e.target as HTMLInputElement).value } : null))}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setRenameBox(null);
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void submitRename();
+                }
+              }}
+              placeholder="输入新符号名..."
+            />
+            <button class="btn-primary" style={{ height: '24px', fontSize: '11px', padding: '0 8px' }} disabled={renameBox.busy} onClick={() => void submitRename()}>
+              {renameBox.busy ? '...' : '确认'}
+            </button>
+            <button class="icon-btn" style={{ width: '22px', height: '22px' }} onClick={() => setRenameBox(null)}>
+              ×
+            </button>
           </div>,
           document.body,
         )}

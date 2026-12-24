@@ -14,6 +14,7 @@ import {
 } from './discovery';
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
+import type { LspEngine } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots } from './security';
 import { StateStore } from './state';
@@ -46,6 +47,7 @@ export interface ServerServices {
   git: GitEngine;
   fs: FsEngine;
   terminal: TerminalEngine;
+  lsp: LspEngine;
 }
 
 function okResult<T extends Record<string, unknown>>(data: T) {
@@ -162,7 +164,26 @@ export function registerAgyStudioCapabilities(
   services: ServerServices,
   htmlPathOverride?: string,
 ): void {
-  const { state, git, fs: fsEngine, terminal } = services;
+  const { state, git, fs: fsEngine, terminal, lsp } = services;
+
+  const extractWordAt = (absPath: string, line1: number, col1: number): string | undefined => {
+    try {
+      const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
+      const lineText = lines[line1 - 1] ?? '';
+      let idx = Math.max(0, Math.min(lineText.length - 1, col1 - 1));
+      if (!/[A-Za-z0-9_$]/.test(lineText[idx] ?? '') && idx > 0 && /[A-Za-z0-9_$]/.test(lineText[idx - 1] ?? '')) {
+        idx--;
+      }
+      if (!/[A-Za-z0-9_$]/.test(lineText[idx] ?? '')) return undefined;
+      let start = idx;
+      let end = idx;
+      while (start > 0 && /[A-Za-z0-9_$]/.test(lineText[start - 1])) start--;
+      while (end < lineText.length && /[A-Za-z0-9_$]/.test(lineText[end])) end++;
+      return lineText.slice(start, end) || undefined;
+    } catch {
+      return undefined;
+    }
+  };
 
   let htmlCache: { path: string; mtimeMs: number; html: string } | null = null;
   const warmCache = new Map<
@@ -597,6 +618,7 @@ export function registerAgyStudioCapabilities(
             autoSave: z.boolean().optional(),
             trimTrailingWhitespace: z.boolean().optional(),
             stickyScroll: z.boolean().optional(),
+            lspEnabled: z.boolean().optional(),
           })
           .strict(),
       },
@@ -1635,7 +1657,7 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_fs_goto_definition',
     {
-      description: '4-tier go to definition for JS/TS/Vue/Python files',
+      description: 'Single-pipeline go to definition (LSP-first with automatic 4-tier heuristic fallback)',
       inputSchema: {
         absPath: z.string().min(1),
         line: z.number().int().min(1),
@@ -1647,8 +1669,35 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
+        const workspaceRoot = args.repoPath || (args.projectId ? state.getProject(args.projectId)?.roots[0] : undefined);
+        const lspDef = await lsp.gotoDefinition(args.absPath, args.line, args.col, workspaceRoot, 1500);
+        if (lspDef.lspActive && lspDef.locations.length > 0) {
+          const symbol = extractWordAt(args.absPath, args.line, args.col);
+          const resolvedSrc = path.resolve(args.absPath);
+          if (
+            lspDef.locations.length === 1 &&
+            path.resolve(lspDef.locations[0].absPath) === resolvedSrc &&
+            lspDef.locations[0].line === args.line
+          ) {
+            const lspRefs = await lsp.findReferences(args.absPath, args.line, args.col, workspaceRoot, false, 1500);
+            if (lspRefs.lspActive && lspRefs.locations.length > 0) {
+              return okResult({
+                locations: lspRefs.locations,
+                symbol,
+                mode: 'references',
+                engine: 'lsp',
+              });
+            }
+          }
+          return okResult({
+            locations: lspDef.locations,
+            symbol,
+            mode: 'definition',
+            engine: 'lsp',
+          });
+        }
         const res = await fsEngine.gotoDefinition(args);
-        return okResult(res as unknown as Record<string, unknown>);
+        return okResult({ ...res, engine: 'heuristic' } as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }
@@ -1999,7 +2048,7 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_fs_find_references',
     {
-      description: 'Find all source-code references for symbol at (line, col)',
+      description: 'Single-pipeline find references (LSP-first with automatic heuristic fallback)',
       inputSchema: {
         absPath: z.string().min(1),
         line: z.number().int().min(1),
@@ -2011,8 +2060,19 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
+        const workspaceRoot = args.repoPath || (args.projectId ? state.getProject(args.projectId)?.roots[0] : undefined);
+        const lspRefs = await lsp.findReferences(args.absPath, args.line, args.col, workspaceRoot, false, 1500);
+        if (lspRefs.lspActive && lspRefs.locations.length > 0) {
+          const symbol = extractWordAt(args.absPath, args.line, args.col);
+          return okResult({
+            locations: lspRefs.locations,
+            symbol,
+            mode: 'references',
+            engine: 'lsp',
+          });
+        }
         const res = await fsEngine.findReferences(args);
-        return okResult(res as unknown as Record<string, unknown>);
+        return okResult({ ...res, engine: 'heuristic' } as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
       }
@@ -2129,5 +2189,133 @@ export function registerAgyStudioCapabilities(
       _meta: APP_ONLY_META,
     },
     async () => okResult({ state: state.resetSettings() }),
+  );
+
+  // --- Batch 5: Lightweight On-Demand LSP Tools (APP_ONLY_META) ---
+
+  mcp.registerTool(
+    'agy_lsp_status',
+    {
+      description: 'Detect available language servers, inspect running instances, restart, or stop all',
+      inputSchema: {
+        action: z.enum(['status', 'restart', 'stop_all']).default('status'),
+        langGroup: z.enum(['ts', 'vue', 'python']).optional(),
+        repoPath: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        if (args.action === 'restart') {
+          await lsp.restart(args.langGroup);
+        } else if (args.action === 'stop_all') {
+          await lsp.stopAll();
+        }
+        const status = lsp.detectAvailableServers(args.repoPath);
+        return okResult(status as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_sync',
+    {
+      description: 'Sync open/change/save/close document state with LSP and pull latest diagnostics',
+      inputSchema: {
+        action: z.enum(['open', 'change', 'save', 'close', 'diagnostics']),
+        absPath: z.string().min(1),
+        workspaceRoot: z.string().optional(),
+        text: z.string().optional(),
+        version: z.number().int().min(1).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.syncDocument(args);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_hover',
+    {
+      description: 'Get LSP type signature and JSDoc hover information at (line, col)',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.hover(args.absPath, args.line, args.col, args.workspaceRoot, 1500);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_complete',
+    {
+      description: 'Get semantic LSP code completion items at (line, col)',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.complete(args.absPath, args.line, args.col, args.workspaceRoot, 1500);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_rename',
+    {
+      description: 'Cross-file semantic symbol rename via LSP with dryRun preview and allowed-root guard',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        newName: z.string().min(1),
+        workspaceRoot: z.string().optional(),
+        dryRun: z.boolean().default(true),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.rename(
+          args.absPath,
+          args.line,
+          args.col,
+          args.newName,
+          args.workspaceRoot,
+          args.dryRun,
+          4000,
+        );
+        if (res.applied) invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
   );
 }

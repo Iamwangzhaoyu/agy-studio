@@ -52,6 +52,7 @@ import type {
   GitBlameLineInfo,
   GitGutterChange,
   Locale,
+  LspCompleteResult,
   NpmDepItem,
   PathCompletionItem,
 } from '@shared/types';
@@ -732,34 +733,62 @@ export function buildErrorLensExtension(): Extension {
           const diags = e.value;
           if (!diags || diags.length === 0) return Decoration.none;
           // Group by line, keeping highest severity per line
+          const doc = tr.state.doc;
           const byLine = new Map<number, EditorDiagnostic>();
+          const items: Array<{ from: number; to: number; order: number; deco: Decoration }> = [];
           for (const d of diags) {
-            if (d.line < 1 || d.line > tr.state.doc.lines) continue;
+            if (d.line < 1 || d.line > doc.lines) continue;
             const prev = byLine.get(d.line);
             if (!prev || (prev.severity !== 'error' && d.severity === 'error')) {
               byLine.set(d.line, d);
             }
+            if (d.col && d.col >= 1) {
+              const sLine = doc.line(d.line);
+              const from = Math.min(sLine.to, sLine.from + Math.max(0, d.col - 1));
+              let to = from;
+              if (d.endLine && d.endLine >= d.line && d.endLine <= doc.lines && d.endCol && d.endCol >= 1) {
+                const eLine = doc.line(d.endLine);
+                to = Math.min(eLine.to, eLine.from + Math.max(0, d.endCol - 1));
+              } else if (from < sLine.to) {
+                const rest = sLine.text.slice(from - sLine.from);
+                const wm = rest.match(/^[\w$]+/);
+                to = Math.min(sLine.to, from + (wm ? wm[0].length : 1));
+              }
+              if (from < to) {
+                items.push({
+                  from,
+                  to,
+                  order: 1,
+                  deco: Decoration.mark({
+                    class: d.severity === 'error' ? 'cm-lsp-underline-error' : 'cm-lsp-underline-warning',
+                  }),
+                });
+              }
+            }
           }
-          const sortedLines = [...byLine.entries()].sort((a, b) => a[0] - b[0]);
-          const builder = new RangeSetBuilder<Decoration>();
-          for (const [lineNum, diag] of sortedLines) {
-            const line = tr.state.doc.line(lineNum);
-            builder.add(
-              line.from,
-              line.from,
-              Decoration.line({
+          for (const [lineNum, diag] of byLine.entries()) {
+            const line = doc.line(lineNum);
+            items.push({
+              from: line.from,
+              to: line.from,
+              order: 0,
+              deco: Decoration.line({
                 class: diag.severity === 'error' ? 'cm-errorlens-line-error' : 'cm-errorlens-line-warning',
               }),
-            );
-            builder.add(
-              line.to,
-              line.to,
-              Decoration.widget({
+            });
+            items.push({
+              from: line.to,
+              to: line.to,
+              order: 2,
+              deco: Decoration.widget({
                 widget: new ErrorLensWidget(diag.severity, diag.message.slice(0, 120)),
                 side: 1,
               }),
-            );
+            });
           }
+          items.sort((a, b) => a.from - b.from || a.order - b.order || a.to - b.to);
+          const builder = new RangeSetBuilder<Decoration>();
+          for (const it of items) builder.add(it.from, it.to, it.deco);
           return builder.finish();
         }
       }
@@ -1032,22 +1061,72 @@ function buildCompletions(
     });
   }
 
-  if (settings.codeSnippets) {
-    const snippets =
-      language === 'python'
-        ? PYTHON_SNIPPETS
-        : language === 'vue'
-          ? [...VUE3_SNIPPETS, ...REACT_JS_SNIPPETS]
-          : ['typescript', 'tsx', 'javascript', 'jsx'].includes(language)
-            ? [...REACT_JS_SNIPPETS, ...VUE3_SNIPPETS]
-            : [];
-    if (snippets.length > 0) {
-      sources.push((ctx) => {
-        const word = ctx.matchBefore(/\w+/);
-        if (!word || (word.from === word.to && !ctx.explicit)) return null;
-        return { from: word.from, options: snippets };
-      });
-    }
+  const lspSupported = ['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python'].includes(language);
+  const enableLspComplete = settings.lspEnabled !== false && Boolean(absPath) && lspSupported;
+  const snippets = settings.codeSnippets
+    ? language === 'python'
+      ? PYTHON_SNIPPETS
+      : language === 'vue'
+        ? [...VUE3_SNIPPETS, ...REACT_JS_SNIPPETS]
+        : ['typescript', 'tsx', 'javascript', 'jsx'].includes(language)
+          ? [...REACT_JS_SNIPPETS, ...VUE3_SNIPPETS]
+          : []
+    : [];
+
+  if (enableLspComplete || snippets.length > 0) {
+    sources.push(async (ctx) => {
+      const word = ctx.matchBefore(/[\w$]+/);
+      const charBefore = ctx.pos > 0 ? ctx.state.sliceDoc(ctx.pos - 1, ctx.pos) : '';
+      const isTrigger = charBefore === '.' || charBefore === ':';
+      if (!word && !isTrigger && !ctx.explicit) return null;
+      if (word && word.from === word.to && !isTrigger && !ctx.explicit) return null;
+      const from = word ? word.from : ctx.pos;
+      const options: Completion[] = [];
+      const seen = new Set<string>();
+
+      if (enableLspComplete && absPath) {
+        await new Promise<void>((r) => setTimeout(r, 150));
+        if (ctx.aborted) return null;
+        try {
+          const lineObj = ctx.state.doc.lineAt(ctx.pos);
+          const res = await Promise.race<LspCompleteResult | null>([
+            bridge.callTool<LspCompleteResult>('agy_lsp_complete', {
+              absPath,
+              line: lineObj.number,
+              col: ctx.pos - lineObj.from + 1,
+              workspaceRoot: repoRoot,
+            }),
+            new Promise<null>((r) => setTimeout(() => r(null), 800)),
+          ]);
+          if (ctx.aborted) return null;
+          if (res?.items?.length) {
+            for (const item of res.items) {
+              if (!item.label || seen.has(item.label)) continue;
+              seen.add(item.label);
+              options.push({
+                label: item.label,
+                type: item.kind || 'variable',
+                detail: item.detail,
+                info: item.documentation,
+                apply: item.insertText && item.insertText !== item.label ? item.insertText : undefined,
+                boost: 10,
+              });
+            }
+          }
+        } catch {
+          // fallback to snippets seamlessly
+        }
+      }
+
+      for (const sn of snippets) {
+        if (!seen.has(sn.label)) {
+          seen.add(sn.label);
+          options.push(sn);
+        }
+      }
+      if (options.length === 0) return null;
+      return { from, options };
+    });
   }
 
   if (sources.length === 0) return [];

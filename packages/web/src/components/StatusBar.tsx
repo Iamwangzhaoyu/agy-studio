@@ -13,6 +13,7 @@ interface Props {
   lineEnding?: 'LF' | 'CRLF';
   language: string;
   connected: boolean;
+  lspStatus?: { active: boolean; langGroup?: string };
   tabSize?: number;
   wordWrap?: boolean;
   contextPills?: Array<{ label: string; text: string }>;
@@ -20,6 +21,7 @@ interface Props {
   onToggleTabSize?: () => void;
   onToggleWrap?: () => void;
   onToggleLineEnding?: () => void;
+  onOpenSettings?: () => void;
   onRemovePill?: (label: string) => void;
   onClearPills?: () => void;
 }
@@ -34,6 +36,7 @@ export function StatusBar({
   lineEnding = 'LF',
   language,
   connected,
+  lspStatus,
   tabSize = 2,
   wordWrap = false,
   contextPills = [],
@@ -41,6 +44,7 @@ export function StatusBar({
   onToggleTabSize,
   onToggleWrap,
   onToggleLineEnding,
+  onOpenSettings,
   onRemovePill,
   onClearPills,
 }: Props): JSX.Element {
@@ -127,6 +131,15 @@ export function StatusBar({
         <span class="status-btn status-secondary" onClick={onToggleWrap} data-tip="切换自动换行">
           {wordWrap ? 'Wrap: On' : 'Wrap: Off'}
         </span>
+        {lspStatus?.active && (
+          <span
+            class="status-btn lsp-badge"
+            onClick={onOpenSettings}
+            data-tip={`LSP 语言服务已激活 (${lspStatus.langGroup || 'active'})，点击打开设置`}
+          >
+            LSP
+          </span>
+        )}
         <span
           style={{ color: connected ? 'var(--success)' : 'var(--warning)' }}
           data-tip={connected ? 'MCP App 原生连接' : '独立预览模式'}

@@ -2858,3 +2858,16 @@ button:disabled {
 .peek-code-line.target { background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
 .peek-code-ln { min-width: 28px; text-align: right; color: var(--text-muted); user-select: none; }
 
+/* Batch 5: Lightweight On-Demand LSP */
+.cm-lsp-underline-error { text-decoration: wavy underline var(--danger); text-underline-offset: 2px; }
+.cm-lsp-underline-warning { text-decoration: wavy underline var(--warning); text-underline-offset: 2px; }
+.lsp-badge { font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); letter-spacing: 0.03em; }
+.lsp-status-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border-subtle); gap: 8px; }
+.lsp-status-row:last-child { border-bottom: none; }
+.lsp-pill { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; font-family: var(--font-mono); }
+.lsp-pill.running { background: var(--success-bg); color: var(--success); }
+.lsp-pill.ready { background: var(--accent-soft); color: var(--accent); }
+.lsp-pill.missing { background: var(--bg-tertiary); color: var(--text-muted); }
+.lsp-rename-box { position: fixed; z-index: 9660; display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 8px; background: var(--bg-elevated); border: 1px solid var(--accent); box-shadow: var(--shadow-float); animation: agy-modal-in 0.1s ease; }
+.lsp-rename-box input { width: 190px; height: 24px; padding: 0 7px; border-radius: 5px; background: var(--bg-primary); border: 1px solid var(--border-primary); font-family: var(--font-mono); font-size: 12px; outline: none; }
+.lsp-rename-box input:focus { border-color: var(--accent); }

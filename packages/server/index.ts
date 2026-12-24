@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { FsEngine } from './fs-engine';
 import { GitEngine } from './git-engine';
+import { LspEngine, type LspEngineOptions } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
 import { registerAgyStudioCapabilities, type ServerServices } from './register-tools';
 import { StateStore } from './state';
@@ -10,6 +11,7 @@ import { TerminalEngine } from './terminal-engine';
 export interface CreateServerOptions {
   dataDir?: string;
   htmlPath?: string;
+  lspOptions?: LspEngineOptions;
 }
 
 export function createAgyStudioServer(options: CreateServerOptions = {}): {
@@ -21,6 +23,7 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
   const git = new GitEngine(state, queue);
   const fs = new FsEngine(state);
   const terminal = new TerminalEngine(state);
+  const lsp = new LspEngine(state, options.lspOptions);
 
   const mcp = new McpServer(
     {
@@ -35,7 +38,7 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
     },
   );
 
-  const services: ServerServices = { state, queue, git, fs, terminal };
+  const services: ServerServices = { state, queue, git, fs, terminal, lsp };
   registerAgyStudioCapabilities(mcp, services, options.htmlPath);
   return { mcp, services };
 }
@@ -57,11 +60,16 @@ const isDirectRun =
 if (isDirectRun) {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const { mcp, services } = createAgyStudioServer({ dataDir });
-  const cleanup = () => services.terminal.disposeAll();
+  const cleanup = () => {
+    services.terminal.disposeAll();
+    services.lsp.disposeAll();
+  };
+  process.on('beforeExit', cleanup);
   process.on('exit', cleanup);
   process.on('SIGINT', () => { cleanup(); process.exit(0); });
   process.on('SIGTERM', () => { cleanup(); process.exit(0); });
   const transport = new StdioServerTransport();
+  transport.onclose = cleanup;
   mcp.connect(transport).catch((err) => {
     process.stderr.write(`[agy-studio] Fatal startup error: ${err instanceof Error ? err.stack : String(err)}\n`);
     process.exit(1);

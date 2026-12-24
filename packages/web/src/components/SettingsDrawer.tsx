@@ -3,10 +3,12 @@ import type { JSX } from 'preact';
 import type {
   EditorFeatureSettings,
   Locale,
+  LspStatusResult,
   ProjectTabConfig,
   SyntaxThemeId,
   ThemeMode,
 } from '@shared/types';
+import { bridge, copyToClipboard } from '../api';
 import { t, type I18nKey } from '../i18n';
 import { SYNTAX_THEME_LIST } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
@@ -19,6 +21,7 @@ interface Props {
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
   onResetSettings?: () => Promise<void>;
   onRequestConfirm?: (req: ConfirmDialogRequest) => void;
+  onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
   onAddRoot: () => void;
   onRemoveRoot: (dirPath: string) => void;
   onClose: () => void;
@@ -53,12 +56,37 @@ export function SettingsDrawer({
   onUpdateSettings,
   onResetSettings,
   onRequestConfirm,
+  onToast,
   onAddRoot,
   onRemoveRoot,
   onClose,
 }: Props): JSX.Element {
   const [filterText, setFilterText] = useState('');
+  const [lspStatus, setLspStatus] = useState<LspStatusResult | null>(null);
+  const [lspBusy, setLspBusy] = useState(false);
   const q = filterText.trim().toLowerCase();
+
+  const fetchLspStatus = async (action: 'status' | 'stop_all' = 'status') => {
+    setLspBusy(true);
+    try {
+      const res = await bridge.callTool<LspStatusResult>('agy_lsp_status', {
+        action,
+        repoPath: activeProject?.roots[0],
+      });
+      setLspStatus(res);
+      if (action === 'stop_all') {
+        onToast?.('已停止全部 LSP 进程并释放内存', 'success');
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLspBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchLspStatus('status');
+  }, [activeProject?.id]);
   const filteredToggles = q
     ? FEATURE_TOGGLES.filter((item) => t(locale, item.label).toLowerCase().includes(q) || String(item.key).toLowerCase().includes(q))
     : FEATURE_TOGGLES;
@@ -162,6 +190,62 @@ export function SettingsDrawer({
                 }}
               />
             </div>
+          </div>
+
+          <div class="settings-section-title">
+            {locale === 'zh-CN' ? '语言服务 (LSP)' : 'Language Servers (LSP)'}
+          </div>
+          <div class="settings-card">
+            <label class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
+              <span>{locale === 'zh-CN' ? '启用按需 LSP 引擎' : 'Enable On-Demand LSP'}</span>
+              <span class={`mac-switch ${settings.lspEnabled !== false ? 'on' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={settings.lspEnabled !== false}
+                  onChange={(e) => onUpdateSettings({ lspEnabled: (e.target as HTMLInputElement).checked })}
+                />
+                <span class="mac-switch-thumb" />
+              </span>
+            </label>
+            <div class="toggle-row" style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
+              <span>
+                {locale === 'zh-CN' ? '活跃进程' : 'Active'}: {lspStatus ? `${lspStatus.activeCount}/${lspStatus.maxProcesses}` : '...'}
+              </span>
+              <div style={{ display: 'flex', gap: '5px' }}>
+                <button class="btn-secondary" disabled={lspBusy} onClick={() => void fetchLspStatus('status')}>
+                  {locale === 'zh-CN' ? '重新检测' : 'Detect'}
+                </button>
+                <button class="btn-secondary" disabled={lspBusy || !lspStatus?.activeCount} onClick={() => void fetchLspStatus('stop_all')}>
+                  {locale === 'zh-CN' ? '释放内存' : 'Stop All'}
+                </button>
+              </div>
+            </div>
+            {(lspStatus?.servers || []).map((srv) => {
+              const title = srv.langGroup === 'ts' ? 'TypeScript / JS' : srv.langGroup === 'vue' ? 'Vue SFC' : 'Python';
+              const stateCls = srv.running ? 'running' : srv.available ? 'ready' : 'missing';
+              const stateText = srv.running ? '运行中' : srv.available ? (srv.binaryName || '已安装') : '未安装';
+              return (
+                <div key={srv.langGroup} class="lsp-status-row">
+                  <span style={{ fontSize: '12px' }}>{title}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                    <span class={`lsp-pill ${stateCls}`}>{stateText}</span>
+                    {!srv.available && srv.installHint && (
+                      <button
+                        class="btn-secondary"
+                        style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
+                        data-tip={srv.installHint}
+                        onClick={async () => {
+                          await copyToClipboard(srv.installHint);
+                          onToast?.(`已复制安装命令：${srv.installHint}`, 'success');
+                        }}
+                      >
+                        复制安装
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div class="settings-section-title">{t(locale, 'cursorFeatures')}</div>

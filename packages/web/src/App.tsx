@@ -103,6 +103,7 @@ export function App(): JSX.Element {
   const [editorAction, setEditorAction] = useState<{ type: string; nonce: number } | null>(null);
   const [revealSignal, setRevealSignal] = useState(0);
   const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
+  const [lspStatus, setLspStatus] = useState<{ active: boolean; langGroup?: string }>({ active: false });
   const [selectionStats, setSelectionStats] = useState({ chars: 0, count: 1 });
   const [lineEnding, setLineEnding] = useState<'LF' | 'CRLF'>('LF');
   const [lineEndingToggleNonce, setLineEndingToggleNonce] = useState(0);
@@ -2073,6 +2074,11 @@ export function App(): JSX.Element {
               onFindReferences={(line, col, word, anchor) =>
                 void handleFindReferences(activeTab.absPath, line, col, word, activeTab.repoPath, anchor)
               }
+              onLspStatusChange={setLspStatus}
+              onRenameFilesMutated={() => {
+                void refreshProjectSnapshot(activeProject.id);
+                triggerReloadOpenEditors();
+              }}
               onOpenDiff={
                 activeTab.repoPath
                   ? () =>
@@ -2565,6 +2571,7 @@ export function App(): JSX.Element {
         lineEnding={lineEnding}
         language={cursorInfo.lang}
         connected={connected}
+        lspStatus={focusedTab?.kind === 'edit' ? lspStatus : undefined}
         tabSize={settings.tabSize}
         wordWrap={settings.wordWrap}
         contextPills={contextPills}
@@ -2577,6 +2584,7 @@ export function App(): JSX.Element {
         onToggleLineEnding={() => setLineEndingToggleNonce((n) => n + 1)}
         onToggleTabSize={() => void handleUpdateSettings({ tabSize: settings.tabSize === 4 ? 2 : 4 })}
         onToggleWrap={() => void handleUpdateSettings({ wordWrap: !settings.wordWrap })}
+        onOpenSettings={() => setSettingsOpen(true)}
         onRemovePill={(label) => {
           void bridge.removeContextPill(label);
           setContextPills(bridge.getContextPills());
@@ -2651,6 +2659,7 @@ export function App(): JSX.Element {
           commands={[
             { id: 'save-all', label: '全部保存 (Save All)', shortcut: '⌥⌘S', run: () => { setSaveAllNonce((n) => n + 1); showToast('已触发全部保存', 'success'); } },
             { id: 'format', label: '格式化当前文档 (Format Document)', shortcut: '⇧⌥F', run: () => setEditorAction({ type: 'format', nonce: Date.now() }) },
+            { id: 'rename', label: '重命名符号 (Rename Symbol)', shortcut: 'F2', run: () => setEditorAction({ type: 'rename', nonce: Date.now() }) },
             { id: 'files', label: '显示文件资源管理器', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'files' })); } },
             { id: 'search', label: '全局搜索 (Search)', shortcut: '⌘⇧F', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
             { id: 'changes', label: '源代码管理 (Git)', shortcut: '⌘⇧G', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
@@ -2708,6 +2717,7 @@ export function App(): JSX.Element {
               }
             }}
             onRequestConfirm={setConfirmRequest}
+            onToast={showToast}
             onAddRoot={() => {
               setSettingsOpen(false);
               setAddModalMode('append-root');

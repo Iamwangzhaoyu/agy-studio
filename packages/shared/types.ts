@@ -52,6 +52,7 @@ export interface EditorFeatureSettings {
   autoRevealFile: boolean;
   autoSave: boolean;
   stickyScroll: boolean;
+  lspEnabled: boolean;
 }
 
 export const DEFAULT_SETTINGS: EditorFeatureSettings = {
@@ -83,6 +84,7 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   autoRevealFile: true,
   autoSave: false,
   stickyScroll: true,
+  lspEnabled: true,
 };
 
 export interface RecentProjectEntry {
@@ -334,9 +336,78 @@ export interface GitBlameLineInfo {
 export interface EditorDiagnostic {
   line: number;
   col: number;
+  endLine?: number;
+  endCol?: number;
   severity: 'error' | 'warning';
   message: string;
   source: string;
+}
+
+export type LspLangGroup = 'ts' | 'vue' | 'python';
+
+export interface LspServerStatusInfo {
+  langGroup: LspLangGroup;
+  label: string;
+  available: boolean;
+  binaryName?: string;
+  binaryPath?: string;
+  installHint: string;
+  running: boolean;
+  workspaceRoot?: string;
+  lastUsedAt?: number;
+  cooldownUntil?: number;
+}
+
+export interface LspStatusResult {
+  enabled: boolean;
+  activeCount: number;
+  maxProcesses: number;
+  servers: LspServerStatusInfo[];
+}
+
+export interface LspSyncResult {
+  ok: boolean;
+  lspActive: boolean;
+  langGroup?: LspLangGroup;
+  diagnostics: EditorDiagnostic[];
+}
+
+export interface LspHoverResult {
+  found: boolean;
+  engine: 'lsp' | 'none';
+  contents: string;
+  range?: { startLine: number; startCol: number; endLine: number; endCol: number };
+}
+
+export interface LspCompletionItem {
+  label: string;
+  kind: string;
+  detail?: string;
+  documentation?: string;
+  insertText?: string;
+  sortText?: string;
+}
+
+export interface LspCompleteResult {
+  lspActive: boolean;
+  items: LspCompletionItem[];
+}
+
+export interface LspRenameFileChange {
+  absPath: string;
+  relPath: string;
+  editCount: number;
+  previewLines?: Array<{ line: number; before: string; after: string }>;
+}
+
+export interface LspRenameResult {
+  ok: boolean;
+  dryRun: boolean;
+  applied: boolean;
+  totalFiles: number;
+  totalEdits: number;
+  files: LspRenameFileChange[];
+  error?: string;
 }
 
 export interface FormatFileResult {
@@ -386,6 +457,7 @@ export interface DefinitionResult {
   locations: DefinitionLocation[];
   symbol?: string;
   mode?: 'definition' | 'references';
+  engine?: 'lsp' | 'heuristic';
 }
 
 export interface SymbolItem {
