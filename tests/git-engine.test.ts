@@ -199,4 +199,33 @@ describe('GitEngine multi-repo integration', () => {
     expect(blame[0].author).toBeTruthy();
     expect(blame[0].summary).toContain('init');
   });
+
+  it('checks out remote branch (origin/...) as a local tracking branch instead of detached HEAD', async () => {
+    const bareDir = path.join(tmpDir, 'remote.git');
+    fs.mkdirSync(bareDir, { recursive: true });
+    execFileSync('git', ['init', '--bare', bareDir]);
+    execFileSync('git', ['remote', 'add', 'origin', bareDir], { cwd: backendDir });
+    execFileSync('git', ['push', 'origin', 'HEAD:master'], { cwd: backendDir });
+    execFileSync('git', ['checkout', '-b', 'feature/work'], { cwd: backendDir });
+    execFileSync('git', ['fetch', 'origin'], { cwd: backendDir });
+
+    // Case 1: local "master" does not exist yet -> creates local tracking branch "master"
+    const res = await engine.checkoutBranch({ repoPath: backendDir, branch: 'origin/master', create: false });
+    expect(res.ok).toBe(true);
+    expect(res.branch).toBe('master');
+
+    const headRef = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: backendDir, encoding: 'utf8' }).trim();
+    expect(headRef).toBe('master');
+
+    const pullRes = await engine.pullRepo(backendDir);
+    expect(pullRes.ok).toBe(true);
+
+    // Case 2: local "master" already exists -> clicking "origin/master" switches to local "master" (never detached HEAD!)
+    execFileSync('git', ['checkout', 'feature/work'], { cwd: backendDir });
+    const res2 = await engine.checkoutBranch({ repoPath: backendDir, branch: 'origin/master', create: false });
+    expect(res2.ok).toBe(true);
+    expect(res2.branch).toBe('master');
+    const headRef2 = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: backendDir, encoding: 'utf8' }).trim();
+    expect(headRef2).toBe('master');
+  });
 });

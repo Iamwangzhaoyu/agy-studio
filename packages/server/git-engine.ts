@@ -773,11 +773,55 @@ export class GitEngine {
   }): Promise<GitActionResult> {
     const realRepo = this.ensureRepoAllowed(params.repoPath);
     return this.queue.enqueue(realRepo, async () => {
-      const args = params.create
-        ? (params.startPoint ? ['checkout', '-b', params.branch, params.startPoint] : ['checkout', '-b', params.branch])
-        : ['checkout', params.branch];
-      const res = await execGit({ cwd: realRepo, args });
-      return res.code === 0 ? { ok: true, stdout: res.stdout, branch: params.branch } : classifyGitError(res);
+      if (params.create) {
+        const args = params.startPoint
+          ? ['checkout', '-b', params.branch, params.startPoint]
+          : ['checkout', '-b', params.branch];
+        const res = await execGit({ cwd: realRepo, args });
+        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: params.branch } : classifyGitError(res);
+      }
+
+      const target = params.branch.trim();
+      // 1. If local branch exists, switch to it directly
+      const isLocal = (await execGit({ cwd: realRepo, args: ['show-ref', '--verify', '--quiet', `refs/heads/${target}`] })).code === 0;
+      if (isLocal) {
+        const res = await execGit({ cwd: realRepo, args: ['checkout', target] });
+        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: target } : classifyGitError(res);
+      }
+
+      // 2. If target is a remote-tracking ref (e.g. "origin/master" or "origin/feat/foo"),
+      // NEVER run plain `git checkout origin/master` (which causes Detached HEAD!).
+      // Instead, switch to the matching local branch or create a local tracking branch (`checkout -b <local> --track <remote>`).
+      const isRemoteRef = (await execGit({ cwd: realRepo, args: ['show-ref', '--verify', '--quiet', `refs/remotes/${target}`] })).code === 0;
+      if (isRemoteRef) {
+        const remotesRes = await execGit({ cwd: realRepo, args: ['remote'] });
+        const remotes = remotesRes.stdout
+          .split('\n')
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .sort((a, b) => b.length - a.length);
+        let localName = target;
+        for (const r of remotes) {
+          if (target.startsWith(`${r}/`)) {
+            localName = target.slice(r.length + 1);
+            break;
+          }
+        }
+        if (localName === target && target.includes('/')) {
+          localName = target.slice(target.indexOf('/') + 1);
+        }
+
+        const localExists = (await execGit({ cwd: realRepo, args: ['show-ref', '--verify', '--quiet', `refs/heads/${localName}`] })).code === 0;
+        const args = localExists
+          ? ['checkout', localName]
+          : ['checkout', '-b', localName, '--track', target];
+        const res = await execGit({ cwd: realRepo, args });
+        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: localName } : classifyGitError(res);
+      }
+
+      // 3. Fallback (e.g. DWIM branch name that exists on a single remote, or tag/commit)
+      const res = await execGit({ cwd: realRepo, args: ['checkout', target] });
+      return res.code === 0 ? { ok: true, stdout: res.stdout, branch: target } : classifyGitError(res);
     });
   }
 

@@ -138,9 +138,10 @@ export function SourceControl({
       const res = await bridge.callTool<GitActionResult>('agy_git_checkout', { repoPath, branch, create });
       if (!res.ok) throw new Error(res.message || res.stderr || 'Checkout failed');
       setBranchModalRepo(null);
+      setNewBranchName('');
       await onRefresh();
       onFilesMutated();
-      onToast(`已切换到分支 ${branch}`, 'success');
+      onToast(`已切换到分支 ${res.branch || branch}`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -1097,11 +1098,17 @@ export function SourceControl({
                     key={b.name}
                     class={`tree-row ${b.current ? 'selected' : ''}`}
                     style={{ padding: '0 8px', height: '28px' }}
+                    data-tip={
+                      b.isRemote
+                        ? `切换到远程分支 ${b.name}（将自动切换或创建对应的本地跟踪分支，不进入 Detached HEAD）`
+                        : `切换到本地分支 ${b.name}`
+                    }
                     onClick={() => void handleCheckout(branchModalRepo, b.name, false)}
                   >
                     <GitBranchIcon size={12} />
                     <span class="tree-row-label">
                       {b.name} {b.current ? '✓' : ''}
+                      {b.isRemote && <span class="kbd" style={{ marginLeft: '6px' }}>远程</span>}
                       {b.subject && <span class="tree-row-sub">{b.subject}</span>}
                     </span>
                     {!b.current && !b.isRemote && (
