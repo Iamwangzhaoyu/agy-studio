@@ -2220,6 +2220,26 @@ export function registerAgyStudioCapabilities(
   );
 
   mcp.registerTool(
+    'agy_lsp_install',
+    {
+      description: 'Install a whitelisted language server (ts, vue, or python) globally after explicit user confirmation',
+      inputSchema: {
+        langGroup: z.enum(['ts', 'vue', 'python']),
+        repoPath: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.installServer(args.langGroup, args.repoPath);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
     'agy_lsp_sync',
     {
       description: 'Sync open/change/save/close document state with LSP and pull latest diagnostics',

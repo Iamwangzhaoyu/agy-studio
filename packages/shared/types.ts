@@ -365,6 +365,15 @@ export interface LspStatusResult {
   servers: LspServerStatusInfo[];
 }
 
+export interface LspInstallResult {
+  ok: boolean;
+  langGroup: LspLangGroup;
+  command: string;
+  output?: string;
+  error?: string;
+  status: LspStatusResult;
+}
+
 export interface LspSyncResult {
   ok: boolean;
   lspActive: boolean;

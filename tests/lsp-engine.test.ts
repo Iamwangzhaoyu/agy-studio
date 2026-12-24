@@ -371,4 +371,41 @@ describe('LspEngine protocol framing, mock LSP E2E, LRU eviction, security & heu
       await client.close();
     }
   });
+
+  it('supports whitelisted one-click LSP installation with concurrency guard and post-install detection', async () => {
+    let installed = false;
+    const gate = { release: () => {} };
+
+    const installEngine = new LspEngine(state, {
+      customServerResolvers: {
+        ts: () => (installed ? { bin: process.execPath, args: [mockScriptPath], name: 'vtsls' } : null),
+        vue: () => null,
+        python: () => null,
+      },
+      customInstaller: async (_langGroup) => {
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        installed = true;
+        return { ok: true, output: 'added 42 packages' };
+      },
+    });
+
+    try {
+      expect(installEngine.detectAvailableServers().servers.find((s) => s.langGroup === 'ts')?.available).toBe(false);
+
+      const firstPromise = installEngine.installServer('ts');
+      // Concurrent install on same langGroup must be rejected cleanly
+      const secondRes = await installEngine.installServer('ts');
+      expect(secondRes.ok).toBe(false);
+      expect(secondRes.error).toContain('正在安装中');
+
+      gate.release();
+      const firstRes = await firstPromise;
+      expect(firstRes.ok).toBe(true);
+      expect(firstRes.status.servers.find((s) => s.langGroup === 'ts')?.available).toBe(true);
+    } finally {
+      await installEngine.disposeAll();
+    }
+  });
 });

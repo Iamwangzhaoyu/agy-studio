@@ -9,6 +9,7 @@ import type {
   LspCompleteResult,
   LspCompletionItem,
   LspHoverResult,
+  LspInstallResult,
   LspLangGroup,
   LspRenameFileChange,
   LspRenameResult,
@@ -36,10 +37,20 @@ export interface LspServerCandidate {
   initOptions?: Record<string, unknown>;
 }
 
+export interface LspInstallerSpec {
+  bin: string;
+  args: string[];
+  commandDisplay: string;
+}
+
 export interface LspEngineOptions {
   maxProcesses?: number;
   idleTimeoutMs?: number;
   customServerResolvers?: Partial<Record<LspLangGroup, (workspaceRoot: string) => LspServerCandidate | null>>;
+  customInstaller?: (
+    langGroup: LspLangGroup,
+    spec: LspInstallerSpec,
+  ) => Promise<{ ok: boolean; output?: string; error?: string }>;
 }
 
 interface LspPosition {
@@ -260,14 +271,56 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
+function getNpmGlobalPrefix(): string | null {
+  try {
+    const npmrc = path.join(os.homedir(), '.npmrc');
+    if (!fs.existsSync(npmrc)) return null;
+    const raw = fs.readFileSync(npmrc, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+      const m = /^prefix\s*=\s*(.+)$/i.exec(trimmed);
+      if (m) {
+        let p = m[1].trim().replace(/^["']|["']$/g, '');
+        if (p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
+        if (p) return path.resolve(p);
+      }
+    }
+  } catch {
+    // ignore malformed .npmrc
+  }
+  return null;
+}
+
+function getMacPythonUserBins(home: string): string[] {
+  if (process.platform !== 'darwin') return [];
+  const base = path.join(home, 'Library', 'Python');
+  try {
+    if (!fs.existsSync(base)) return [];
+    return fs
+      .readdirSync(base)
+      .sort()
+      .reverse()
+      .map((ver) => path.join(base, ver, 'bin'));
+  } catch {
+    return [];
+  }
+}
+
 function getSearchPathDirs(): string[] {
   const home = os.homedir();
   const envDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const npmPrefix = getNpmGlobalPrefix();
   const extraDirs = [
+    ...(npmPrefix ? [path.join(npmPrefix, 'bin')] : []),
     '/opt/homebrew/bin',
     '/usr/local/bin',
     path.join(home, '.local', 'bin'),
     path.join(home, '.npm-global', 'bin'),
+    path.join(home, 'Library', 'pnpm'),
+    path.join(home, '.volta', 'bin'),
+    path.join(home, '.bun', 'bin'),
+    ...getMacPythonUserBins(home),
   ];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -318,7 +371,9 @@ function resolveTypeScriptSdk(repoRoot?: string): string | undefined {
     }
   }
   const home = os.homedir();
+  const npmPrefix = getNpmGlobalPrefix();
   const globalCandidates = [
+    ...(npmPrefix ? [path.join(npmPrefix, 'lib', 'node_modules', 'typescript', 'lib')] : []),
     '/opt/homebrew/lib/node_modules/typescript/lib',
     '/usr/local/lib/node_modules/typescript/lib',
     path.join(home, '.npm-global', 'lib', 'node_modules', 'typescript', 'lib'),
@@ -780,6 +835,8 @@ export class LspEngine {
   private maxProcesses: number;
   private idleTimeoutMs: number;
   private customResolvers: Partial<Record<LspLangGroup, (workspaceRoot: string) => LspServerCandidate | null>>;
+  private customInstaller?: LspEngineOptions['customInstaller'];
+  private installingGroups = new Set<LspLangGroup>();
   private sweepTimer: ReturnType<typeof setInterval>;
 
   constructor(
@@ -789,6 +846,7 @@ export class LspEngine {
     this.maxProcesses = options.maxProcesses ?? DEFAULT_MAX_PROCESSES;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.customResolvers = options.customServerResolvers ?? {};
+    this.customInstaller = options.customInstaller;
 
     this.sweepTimer = setInterval(() => {
       this.sweepIdleClients();
@@ -877,6 +935,196 @@ export class LspEngine {
       maxProcesses: this.maxProcesses,
       servers,
     };
+  }
+
+  private resolveInstallerSpec(langGroup: LspLangGroup, repoRoot?: string): LspInstallerSpec | null {
+    if (langGroup === 'ts') {
+      const npmBin = resolveBinary('npm', repoRoot);
+      if (!npmBin) return null;
+      return {
+        bin: npmBin,
+        args: ['install', '-g', '@vtsls/language-server', 'typescript'],
+        commandDisplay: 'npm install -g @vtsls/language-server typescript',
+      };
+    }
+    if (langGroup === 'vue') {
+      const npmBin = resolveBinary('npm', repoRoot);
+      if (!npmBin) return null;
+      return {
+        bin: npmBin,
+        args: ['install', '-g', '@vue/language-server', 'typescript'],
+        commandDisplay: 'npm install -g @vue/language-server typescript',
+      };
+    }
+    // python: prefer isolated tool managers (uv / pipx) to avoid PEP 668 externally-managed errors
+    const uvBin = resolveBinary('uv', repoRoot);
+    if (uvBin) {
+      return {
+        bin: uvBin,
+        args: ['tool', 'install', 'basedpyright'],
+        commandDisplay: 'uv tool install basedpyright',
+      };
+    }
+    const pipxBin = resolveBinary('pipx', repoRoot);
+    if (pipxBin) {
+      return {
+        bin: pipxBin,
+        args: ['install', 'basedpyright'],
+        commandDisplay: 'pipx install basedpyright',
+      };
+    }
+    const pip3Bin = resolveBinary('pip3', repoRoot) || resolveBinary('pip', repoRoot);
+    if (pip3Bin) {
+      return {
+        bin: pip3Bin,
+        args: ['install', '--user', 'basedpyright'],
+        commandDisplay: `${path.basename(pip3Bin)} install --user basedpyright`,
+      };
+    }
+    const py3Bin = resolveBinary('python3', repoRoot);
+    if (py3Bin) {
+      return {
+        bin: py3Bin,
+        args: ['-m', 'pip', 'install', '--user', 'basedpyright'],
+        commandDisplay: 'python3 -m pip install --user basedpyright',
+      };
+    }
+    return null;
+  }
+
+  async installServer(langGroup: LspLangGroup, repoRoot?: string): Promise<LspInstallResult> {
+    const meta = LANG_META[langGroup];
+    if (this.installingGroups.has(langGroup)) {
+      return {
+        ok: false,
+        langGroup,
+        command: meta.installHint,
+        error: `${meta.label} 正在安装中，请稍候...`,
+        status: this.detectAvailableServers(repoRoot),
+      };
+    }
+
+    const spec =
+      this.resolveInstallerSpec(langGroup, repoRoot) ??
+      (this.customInstaller
+        ? { bin: 'mock-installer', args: [langGroup], commandDisplay: meta.installHint }
+        : null);
+    if (!spec) {
+      const missingTool = langGroup === 'python' ? 'uv / pipx / pip3 / python3' : 'npm (Node.js)';
+      return {
+        ok: false,
+        langGroup,
+        command: meta.installHint,
+        error: `未检测到 ${missingTool}，请先安装对应运行环境后再试`,
+        status: this.detectAvailableServers(repoRoot),
+      };
+    }
+
+    this.installingGroups.add(langGroup);
+    try {
+      let execRes: { ok: boolean; output?: string; error?: string };
+      if (this.customInstaller) {
+        execRes = await this.customInstaller(langGroup, spec);
+      } else {
+        execRes = await new Promise<{ ok: boolean; output?: string; error?: string }>((resolve) => {
+          const mergedPath = getSearchPathDirs().join(path.delimiter);
+          const child = spawn(spec.bin, spec.args, {
+            env: { ...process.env, PATH: mergedPath },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          });
+          let stdout = '';
+          let stderr = '';
+          let settled = false;
+          const appendLimited = (cur: string, chunk: Buffer) => {
+            const next = cur + chunk.toString('utf8');
+            return next.length > 4000 ? next.slice(-4000) : next;
+          };
+          child.stdout?.on('data', (c: Buffer) => {
+            stdout = appendLimited(stdout, c);
+          });
+          child.stderr?.on('data', (c: Buffer) => {
+            stderr = appendLimited(stderr, c);
+          });
+          const timeoutTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
+            setTimeout(() => {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }, 2000).unref();
+            resolve({
+              ok: false,
+              output: stdout.trim().slice(-1200),
+              error: `安装超时（>55s），建议复制命令在终端手动执行：${spec.commandDisplay}`,
+            });
+          }, 55_000);
+          timeoutTimer.unref();
+
+          child.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeoutTimer);
+            resolve({ ok: false, error: err.message });
+          });
+          child.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeoutTimer);
+            const tailErr = stderr.trim().split(/\r?\n/).slice(-6).join('\n').trim();
+            const tailOut = stdout.trim().split(/\r?\n/).slice(-6).join('\n').trim();
+            if (code === 0) {
+              resolve({ ok: true, output: tailOut || tailErr || 'Installed successfully' });
+            } else {
+              resolve({
+                ok: false,
+                output: tailOut,
+                error: tailErr || tailOut || `安装命令退出码 ${code ?? 'unknown'}`,
+              });
+            }
+          });
+        });
+      }
+
+      if (execRes.ok) {
+        // Clear any prior crash cooldown so newly installed binary activates immediately
+        for (const k of [...this.cooldownUntil.keys()]) {
+          if (k.startsWith(`${langGroup}::`)) this.cooldownUntil.delete(k);
+        }
+      }
+
+      const status = this.detectAvailableServers(repoRoot);
+      const serverInfo = status.servers.find((s) => s.langGroup === langGroup);
+      if (execRes.ok && !serverInfo?.available) {
+        return {
+          ok: false,
+          langGroup,
+          command: spec.commandDisplay,
+          output: execRes.output,
+          error: `命令已执行完成，但未在 PATH 中探测到 ${meta.bins.map((b) => b.name).join(' / ')}，请检查全局 bin 路径配置`,
+          status,
+        };
+      }
+
+      return {
+        ok: execRes.ok,
+        langGroup,
+        command: spec.commandDisplay,
+        output: execRes.output,
+        error: execRes.error,
+        status,
+      };
+    } finally {
+      this.installingGroups.delete(langGroup);
+    }
   }
 
   private isFileEligible(absPath: string, text?: string): boolean {

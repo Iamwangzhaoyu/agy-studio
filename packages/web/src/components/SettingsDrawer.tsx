@@ -3,6 +3,9 @@ import type { JSX } from 'preact';
 import type {
   EditorFeatureSettings,
   Locale,
+  LspInstallResult,
+  LspLangGroup,
+  LspServerStatusInfo,
   LspStatusResult,
   ProjectTabConfig,
   SyntaxThemeId,
@@ -64,6 +67,7 @@ export function SettingsDrawer({
   const [filterText, setFilterText] = useState('');
   const [lspStatus, setLspStatus] = useState<LspStatusResult | null>(null);
   const [lspBusy, setLspBusy] = useState(false);
+  const [installingGroup, setInstallingGroup] = useState<LspLangGroup | null>(null);
   const q = filterText.trim().toLowerCase();
 
   const fetchLspStatus = async (action: 'status' | 'stop_all' = 'status') => {
@@ -75,12 +79,59 @@ export function SettingsDrawer({
       });
       setLspStatus(res);
       if (action === 'stop_all') {
-        onToast?.('已停止全部 LSP 进程并释放内存', 'success');
+        onToast?.(
+          locale === 'zh-CN' ? '已停止全部 LSP 进程并释放内存' : 'Stopped all LSP processes',
+          'success',
+        );
       }
     } catch {
       // ignore
     } finally {
       setLspBusy(false);
+    }
+  };
+
+  const runInstallServer = async (srv: LspServerStatusInfo) => {
+    setInstallingGroup(srv.langGroup);
+    try {
+      const res = await bridge.callTool<LspInstallResult>('agy_lsp_install', {
+        langGroup: srv.langGroup,
+        repoPath: activeProject?.roots[0],
+      });
+      if (res.status) setLspStatus(res.status);
+      if (res.ok) {
+        onToast?.(
+          locale === 'zh-CN'
+            ? `${srv.label} 语言服务安装成功，已自动就绪`
+            : `${srv.label} language server installed and ready`,
+          'success',
+        );
+      } else {
+        onToast?.(res.error || (locale === 'zh-CN' ? '安装失败' : 'Install failed'), 'error');
+      }
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setInstallingGroup(null);
+    }
+  };
+
+  const handleInstallServer = (srv: LspServerStatusInfo) => {
+    if (installingGroup) return;
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title: locale === 'zh-CN' ? `一键安装 ${srv.label} 语言服务` : `Install ${srv.label} Language Server`,
+        message:
+          locale === 'zh-CN'
+            ? `将在本机后台执行全局安装命令：\n${srv.installHint}\n\n安装完成后所有项目共享使用，不打开对应文件时不占用 CPU/内存。确认继续吗？`
+            : `Run global install command:\n${srv.installHint}\n\nShared across all projects with zero idle CPU/memory overhead. Proceed?`,
+        confirmLabel: locale === 'zh-CN' ? '确认安装' : 'Install',
+        onConfirm: () => {
+          void runInstallServer(srv);
+        },
+      });
+    } else {
+      void runInstallServer(srv);
     }
   };
 
@@ -149,8 +200,8 @@ export function SettingsDrawer({
                 }
               >
                 <option value="auto">{t(locale, 'themeAuto')}</option>
-                <option value="dark">深色毛玻璃 (Dark)</option>
-                <option value="light">浅色毛玻璃 (Light)</option>
+                <option value="dark">{locale === 'zh-CN' ? '深色 (Dark)' : 'Dark'}</option>
+                <option value="light">{locale === 'zh-CN' ? '浅色 (Light)' : 'Light'}</option>
               </select>
             </div>
 
@@ -222,25 +273,53 @@ export function SettingsDrawer({
             </div>
             {(lspStatus?.servers || []).map((srv) => {
               const title = srv.langGroup === 'ts' ? 'TypeScript / JS' : srv.langGroup === 'vue' ? 'Vue SFC' : 'Python';
+              const isInstalling = installingGroup === srv.langGroup;
               const stateCls = srv.running ? 'running' : srv.available ? 'ready' : 'missing';
-              const stateText = srv.running ? '运行中' : srv.available ? (srv.binaryName || '已安装') : '未安装';
+              const stateText = isInstalling
+                ? (locale === 'zh-CN' ? '安装中...' : 'Installing...')
+                : srv.running
+                  ? (locale === 'zh-CN' ? '运行中' : 'Running')
+                  : srv.available
+                    ? (srv.binaryName || (locale === 'zh-CN' ? '已安装' : 'Ready'))
+                    : (locale === 'zh-CN' ? '未安装' : 'Missing');
               return (
                 <div key={srv.langGroup} class="lsp-status-row">
                   <span style={{ fontSize: '12px' }}>{title}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                    <span class={`lsp-pill ${stateCls}`}>{stateText}</span>
+                    <span class={`lsp-pill ${stateCls}`} data-tip={srv.binaryPath || srv.installHint}>
+                      {stateText}
+                    </span>
                     {!srv.available && srv.installHint && (
-                      <button
-                        class="btn-secondary"
-                        style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
-                        data-tip={srv.installHint}
-                        onClick={async () => {
-                          await copyToClipboard(srv.installHint);
-                          onToast?.(`已复制安装命令：${srv.installHint}`, 'success');
-                        }}
-                      >
-                        复制安装
-                      </button>
+                      <>
+                        <button
+                          class="btn-primary"
+                          style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+                          disabled={Boolean(installingGroup) || lspBusy}
+                          data-tip={locale === 'zh-CN' ? `一键执行：${srv.installHint}` : `Run: ${srv.installHint}`}
+                          onClick={() => handleInstallServer(srv)}
+                        >
+                          {isInstalling
+                            ? (locale === 'zh-CN' ? '安装中...' : 'Installing...')
+                            : (locale === 'zh-CN' ? '一键安装' : 'Install')}
+                        </button>
+                        <button
+                          class="btn-secondary"
+                          style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
+                          disabled={isInstalling}
+                          data-tip={srv.installHint}
+                          onClick={async () => {
+                            await copyToClipboard(srv.installHint);
+                            onToast?.(
+                              locale === 'zh-CN'
+                                ? `已复制安装命令：${srv.installHint}`
+                                : `Copied: ${srv.installHint}`,
+                              'success',
+                            );
+                          }}
+                        >
+                          {locale === 'zh-CN' ? '复制' : 'Copy'}
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
