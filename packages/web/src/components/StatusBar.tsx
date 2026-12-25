@@ -3,13 +3,44 @@ import type { JSX } from 'preact';
 import type { RepoInfo } from '@shared/types';
 import { GitBranchIcon, XIcon } from './Icons';
 
+export interface EditorCursorState {
+  line: number;
+  col: number;
+  selectionChars: number;
+  selectionCount: number;
+}
+
+let currentCursorState: EditorCursorState = { line: 1, col: 1, selectionChars: 0, selectionCount: 1 };
+const cursorListeners = new Set<(s: EditorCursorState) => void>();
+
+export function publishEditorCursor(next: Partial<EditorCursorState>): void {
+  const merged: EditorCursorState = {
+    line: next.line ?? currentCursorState.line,
+    col: next.col ?? currentCursorState.col,
+    selectionChars: next.selectionChars ?? currentCursorState.selectionChars,
+    selectionCount: next.selectionCount ?? currentCursorState.selectionCount,
+  };
+  if (
+    merged.line === currentCursorState.line &&
+    merged.col === currentCursorState.col &&
+    merged.selectionChars === currentCursorState.selectionChars &&
+    merged.selectionCount === currentCursorState.selectionCount
+  ) {
+    return;
+  }
+  currentCursorState = merged;
+  for (const fn of cursorListeners) fn(merged);
+}
+
 interface Props {
   activeRepo?: RepoInfo;
   totalRepos: number;
-  cursorLine: number;
-  cursorCol: number;
+  cursorLine?: number;
+  cursorCol?: number;
   selectionChars?: number;
   selectionCount?: number;
+  errorCount?: number;
+  warningCount?: number;
   lineEnding?: 'LF' | 'CRLF';
   language: string;
   connected: boolean;
@@ -17,6 +48,7 @@ interface Props {
   tabSize?: number;
   wordWrap?: boolean;
   contextPills?: Array<{ label: string; text: string }>;
+  onToggleProblems?: () => void;
   onJumpLine?: () => void;
   onToggleTabSize?: () => void;
   onToggleWrap?: () => void;
@@ -31,8 +63,10 @@ export function StatusBar({
   totalRepos,
   cursorLine,
   cursorCol,
-  selectionChars = 0,
-  selectionCount = 1,
+  selectionChars,
+  selectionCount,
+  errorCount = 0,
+  warningCount = 0,
   lineEnding = 'LF',
   language,
   connected,
@@ -40,6 +74,7 @@ export function StatusBar({
   tabSize = 2,
   wordWrap = false,
   contextPills = [],
+  onToggleProblems,
   onJumpLine,
   onToggleTabSize,
   onToggleWrap,
@@ -49,12 +84,29 @@ export function StatusBar({
   onClearPills,
 }: Props): JSX.Element {
   const [pillsOpen, setPillsOpen] = useState(false);
+  const [liveCursor, setLiveCursor] = useState<EditorCursorState>(currentCursorState);
+
+  useEffect(() => {
+    const handler = (s: EditorCursorState) => setLiveCursor(s);
+    cursorListeners.add(handler);
+    return () => {
+      cursorListeners.delete(handler);
+    };
+  }, []);
+
+  const displayLine = cursorLine ?? liveCursor.line;
+  const displayCol = cursorCol ?? liveCursor.col;
+  const displaySelChars = selectionChars ?? liveCursor.selectionChars;
+  const displaySelCount = selectionCount ?? liveCursor.selectionCount;
 
   useEffect(() => {
     if (!pillsOpen) return;
     const close = () => setPillsOpen(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPillsOpen(false);
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setPillsOpen(false);
+      }
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -82,6 +134,22 @@ export function StatusBar({
           </span>
         ) : (
           <span>{totalRepos > 0 ? `${totalRepos} repos` : 'AGY Studio'}</span>
+        )}
+        {onToggleProblems && (
+          <span
+            class="status-btn"
+            onClick={onToggleProblems}
+            data-tip="打开/切换问题面板 (⌘⇧M)"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              color: errorCount > 0 ? 'var(--danger)' : warningCount > 0 ? 'var(--warning)' : 'var(--text-secondary)',
+            }}
+          >
+            <span>⊗ {errorCount}</span>
+            <span>⚠ {warningCount}</span>
+          </span>
         )}
         {contextPills.length > 0 && (
           <span
@@ -116,9 +184,9 @@ export function StatusBar({
       <div class="status-group">
         {language && <span class="status-secondary" style={{ textTransform: 'uppercase' }}>{language}</span>}
         <span class="status-btn" onClick={onJumpLine} data-tip="点击跳行 (⌃G)">
-          Ln {cursorLine}, Col {cursorCol}
-          {selectionChars > 0 ? ` (${selectionChars} 选中)` : ''}
-          {selectionCount > 1 ? ` · ${selectionCount} 光标` : ''}
+          Ln {displayLine}, Col {displayCol}
+          {displaySelChars > 0 ? ` (${displaySelChars} 选中)` : ''}
+          {displaySelCount > 1 ? ` · ${displaySelCount} 光标` : ''}
         </span>
         {onToggleLineEnding && (
           <span class="status-btn status-secondary" onClick={onToggleLineEnding} data-tip="切换换行符 LF / CRLF">

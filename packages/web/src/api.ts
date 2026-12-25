@@ -52,6 +52,16 @@ const PASSTHROUGH_SCHEMA = {
 
 const MAX_CONCURRENT_TOOL_CALLS = 8; // Regular tool calls cap
 const MAX_CONCURRENT_TERM_POLLS = 4; // Separate cap for terminal long-polls so typing/UI NEVER queues behind polls (8+4=12 << host cap 24)
+const DEFAULT_TOOL_TIMEOUT_MS = 25_000;
+const LONG_TOOL_TIMEOUT_MS = 90_000;
+const LONG_OP_TOOLS = new Set([
+  'agy_lsp_install',
+  'agy_git_push',
+  'agy_git_pull',
+  'agy_git_fetch',
+  'agy_fs_search',
+  'agy_fs_replace',
+]);
 const DEDUPE_READ_TOOLS = new Set([
   'agy_poll_rev',
   'agy_project_snapshot',
@@ -60,6 +70,17 @@ const DEDUPE_READ_TOOLS = new Set([
   'agy_git_blame',
   'agy_fs_npm_deps',
 ]);
+
+export function isImeComposing(
+  e: { isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number } },
+): boolean {
+  return Boolean(
+    e.isComposing ||
+    e.keyCode === 229 ||
+    e.nativeEvent?.isComposing ||
+    e.nativeEvent?.keyCode === 229,
+  );
+}
 
 class AgyBridge {
   private app: App | null = null;
@@ -271,10 +292,19 @@ class AgyBridge {
     }
 
     const isTermPoll = name === 'agy_term_poll';
+    const timeoutMs = LONG_OP_TOOLS.has(name) ? LONG_TOOL_TIMEOUT_MS : DEFAULT_TOOL_TIMEOUT_MS;
     const task = (async (): Promise<T> => {
       await this.acquireSlot(isTermPoll);
+      let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const res = await this.app!.callServerTool({ name, arguments: args });
+        const res = await Promise.race([
+          this.app!.callServerTool({ name, arguments: args }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`工具 ${name} 响应超时（${Math.round(timeoutMs / 1000)}s），请重试`));
+            }, timeoutMs);
+          }),
+        ]);
         const data = extractStructured<T & { error?: string }>(res);
         if (res.isError || data?.error) {
           const msg = data?.error || `Tool ${name} failed`;
@@ -297,6 +327,7 @@ class AgyBridge {
         }
         throw err;
       } finally {
+        if (timer) clearTimeout(timer);
         this.releaseSlot(isTermPoll);
         if (dedupeKey) this.dedupeMap.delete(dedupeKey);
       }

@@ -18,7 +18,7 @@ import {
   type SplitDirection,
   type TerminalSessionInfo,
 } from '@shared/types';
-import { bridge, copyToClipboard, type BootStageInfo } from './api';
+import { bridge, copyToClipboard, isImeComposing, type BootStageInfo } from './api';
 import {
   BottomPanelTabs,
   OutputPanel,
@@ -113,9 +113,8 @@ export function App(): JSX.Element {
   const [saveAllNonce, setSaveAllNonce] = useState(0);
   const [editorAction, setEditorAction] = useState<{ type: string; nonce: number } | null>(null);
   const [revealSignal, setRevealSignal] = useState(0);
-  const [cursorInfo, setCursorInfo] = useState({ line: 1, col: 1, lang: '' });
+  const [activeLang, setActiveLang] = useState('');
   const [lspStatus, setLspStatus] = useState<{ active: boolean; langGroup?: string }>({ active: false });
-  const [selectionStats, setSelectionStats] = useState({ chars: 0, count: 1 });
   const [lineEnding, setLineEnding] = useState<'LF' | 'CRLF'>('LF');
   const [lineEndingToggleNonce, setLineEndingToggleNonce] = useState(0);
   const [searchHighlight, setSearchHighlight] = useState<{ absPath: string; spec: GlobalSearchHighlightSpec } | null>(null);
@@ -199,52 +198,44 @@ export function App(): JSX.Element {
     async () => {},
   );
 
-  useEffect(() => {
-    if (!connected) return;
-    const poll = () => {
-      if (document.hidden) return;
-      void bridge
-        .callTool<{ items: import('@shared/types').AgentActivityItem[]; latestTs: number }>('agy_agent_activity', {
-          sinceTs: lastAiTsRef.current || undefined,
-        })
-        .then((res) => {
-          if (res.latestTs && res.latestTs > lastAiTsRef.current) {
-            const firstRun = lastAiTsRef.current === 0;
-            lastAiTsRef.current = res.latestTs;
-            if (res.items?.length) {
-              setAiItems((prev) => {
-                const seen = new Set<string>();
-                const merged: import('@shared/types').AgentActivityItem[] = [];
-                for (const it of [...res.items, ...prev]) {
-                  if (!it?.absPath || seen.has(it.absPath)) continue;
-                  seen.add(it.absPath);
-                  merged.push(it);
-                  if (merged.length >= 25) break;
-                }
-                return merged;
-              });
-              if (!firstRun && followAi) {
-                const latestEdit = res.items.find((x) => x.action !== 'read');
-                if (latestEdit) {
-                  void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true);
-                }
-              }
-            }
-          }
-          setContextPills(bridge.getContextPills());
-        })
-        .catch(() => {});
-    };
-    const timer = window.setInterval(poll, 2500);
-    return () => window.clearInterval(timer);
-  }, [connected, followAi]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'info' | 'success' | 'error' } | null>(null);
+
+  const uiStateRef = useRef({
+    zenMode,
+    quickOpenVisible,
+    settingsOpen,
+    confirmRequest,
+    historyModal,
+    searchExportModal,
+    addModalOpen,
+    defPicker,
+    followAi,
+    bottomTab,
+    terminalOpen,
+  });
+  uiStateRef.current = {
+    zenMode,
+    quickOpenVisible,
+    settingsOpen,
+    confirmRequest,
+    historyModal,
+    searchExportModal,
+    addModalOpen,
+    defPicker,
+    followAi,
+    bottomTab,
+    terminalOpen,
+  };
 
   useEffect(() => {
     if (!addModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAddModalOpen(false);
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setAddModalOpen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -667,7 +658,7 @@ export function App(): JSX.Element {
 
     const scheduleNext = () => {
       if (cancelled) return;
-      const delay = unchangedStreak >= 4 ? 8000 : 4000;
+      const delay = unchangedStreak >= 4 ? 4000 : 1500;
       timer = window.setTimeout(() => void poll(), delay);
     };
 
@@ -678,7 +669,7 @@ export function App(): JSX.Element {
         return;
       }
       try {
-        const res = await bridge.callTool<{ rev: string; exists: boolean }>('agy_poll_rev', {
+        const res = await bridge.callTool<{ rev: string; exists: boolean; agentActivityLatestTs?: number }>('agy_poll_rev', {
           projectId,
         });
         if (res.exists && res.rev && res.rev !== revByProjectRef.current[projectId]) {
@@ -688,6 +679,41 @@ export function App(): JSX.Element {
         } else {
           unchangedStreak = Math.min(unchangedStreak + 1, 10);
         }
+        if (res.agentActivityLatestTs && res.agentActivityLatestTs > lastAiTsRef.current) {
+          const prevTs = lastAiTsRef.current;
+          const firstRun = prevTs === 0;
+          lastAiTsRef.current = res.agentActivityLatestTs;
+          void bridge
+            .callTool<{ items: import('@shared/types').AgentActivityItem[]; latestTs: number }>('agy_agent_activity', {
+              sinceTs: prevTs || undefined,
+            })
+            .then((aiRes) => {
+              if (aiRes.latestTs && aiRes.latestTs > lastAiTsRef.current) {
+                lastAiTsRef.current = aiRes.latestTs;
+              }
+              if (aiRes.items?.length) {
+                setAiItems((prev) => {
+                  const seen = new Set<string>();
+                  const merged: import('@shared/types').AgentActivityItem[] = [];
+                  for (const it of [...aiRes.items, ...prev]) {
+                    if (!it?.absPath || seen.has(it.absPath)) continue;
+                    seen.add(it.absPath);
+                    merged.push(it);
+                    if (merged.length >= 25) break;
+                  }
+                  return merged;
+                });
+                if (!firstRun && uiStateRef.current.followAi) {
+                  const latestEdit = aiRes.items.find((x) => x.action !== 'read');
+                  if (latestEdit) {
+                    void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true);
+                  }
+                }
+              }
+            })
+            .catch(() => {});
+        }
+        setContextPills(bridge.getContextPills());
       } catch {
         unchangedStreak = Math.min(unchangedStreak + 1, 10);
       } finally {
@@ -747,6 +773,7 @@ export function App(): JSX.Element {
   // Global keyboard shortcuts in CAPTURE phase (intercepts Cmd+W so it closes current tab instead of closing Antigravity!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       const keyLower = e.key.toLowerCase();
       const isW = keyLower === 'w' || e.code === 'KeyW';
@@ -772,6 +799,7 @@ export function App(): JSX.Element {
       if (defPicker) {
         if (e.key === 'Escape') {
           e.preventDefault();
+          e.stopImmediatePropagation();
           setDefPicker(null);
           return;
         }
@@ -807,6 +835,39 @@ export function App(): JSX.Element {
             handleOpenFile(loc.absPath, matchedRepo?.path, matchedRepo?.color, loc.line, undefined, undefined, undefined, loc.col);
           }
           return;
+        }
+      }
+
+      if (e.key === 'Escape') {
+        const ui = uiStateRef.current;
+        if (ui.historyModal) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setHistoryModal(null);
+          return;
+        }
+        if (ui.searchExportModal) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setSearchExportModal(null);
+          return;
+        }
+        if (
+          ui.zenMode &&
+          !ui.quickOpenVisible &&
+          !ui.settingsOpen &&
+          !ui.confirmRequest &&
+          !ui.addModalOpen &&
+          !ui.defPicker
+        ) {
+          const now = Date.now();
+          if (now - escPressRef.current < 500) {
+            e.preventDefault();
+            setZenMode(false);
+            escPressRef.current = 0;
+            return;
+          }
+          escPressRef.current = now;
         }
       }
 
@@ -857,22 +918,24 @@ export function App(): JSX.Element {
         return;
       }
 
-      if (e.key === 'Escape' && zenMode && !quickOpenVisible && !settingsOpen && !confirmRequest && !historyModal) {
-        const now = Date.now();
-        if (now - escPressRef.current < 500) {
-          setZenMode(false);
-          escPressRef.current = 0;
-          return;
-        }
-        escPressRef.current = now;
-      }
-
       if (mod && !e.shiftKey && !e.altKey && (keyLower === 'k' || e.code === 'KeyK')) {
         zenChordRef.current = Date.now();
       } else if (!mod && !e.shiftKey && !e.altKey && (keyLower === 'z' || e.code === 'KeyZ') && Date.now() - zenChordRef.current < 1200) {
         e.preventDefault();
         zenChordRef.current = 0;
         setZenMode((v) => !v);
+        return;
+      }
+
+      if (mod && e.shiftKey && (keyLower === 'm' || e.code === 'KeyM')) {
+        e.preventDefault();
+        openBottomTab('problems');
+        return;
+      }
+
+      if (mod && e.shiftKey && (keyLower === 'u' || e.code === 'KeyU')) {
+        e.preventDefault();
+        openBottomTab('output');
         return;
       }
 
@@ -1792,13 +1855,27 @@ export function App(): JSX.Element {
     );
   };
 
+  const openBottomTab = (tab: BottomTab) => {
+    const ui = uiStateRef.current;
+    if (ui.terminalOpen && ui.bottomTab === tab) {
+      setTerminalOpen(false);
+      return;
+    }
+    setBottomTab(tab);
+    setTerminalOpen(true);
+    if (tab === 'terminal' && terminalGroupsRef.current.length === 0 && !creatingTerminal) {
+      void handleOpenTerminal(activeProject?.roots[0]);
+    }
+  };
+
   const handleToggleTerminalPanel = async () => {
-    if (terminalOpen) {
+    const ui = uiStateRef.current;
+    if (ui.terminalOpen) {
       setTerminalOpen(false);
       return;
     }
     setTerminalOpen(true);
-    if (terminalGroupsRef.current.length === 0 && !creatingTerminal) {
+    if (ui.bottomTab === 'terminal' && terminalGroupsRef.current.length === 0 && !creatingTerminal) {
       await handleOpenTerminal(activeProject?.roots[0]);
     }
   };
@@ -2210,8 +2287,7 @@ export function App(): JSX.Element {
               settings={settings}
               onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
               onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
-              onCursorChange={(line, col, lang) => setCursorInfo({ line, col, lang })}
-              onSelectionStats={(chars, count) => setSelectionStats({ chars, count })}
+              onCursorChange={(_line, _col, lang) => setActiveLang(lang)}
               onLineEndingChange={(eol) => setLineEnding(eol)}
               onOpenSiblingFile={(siblingAbs) =>
                 handleOpenFile(siblingAbs, activeTab.repoPath, activeTab.repoColor, undefined, pane)
@@ -2574,6 +2650,17 @@ export function App(): JSX.Element {
                     onEntryRenamed={handleEntryRenamed}
                     onOpenLocalHistory={openLocalHistoryModal}
                     onOpenGitFileHistory={openGitFileHistoryModal}
+                    onJumpToLine={(line) => {
+                      if (focusedTab && focusedTab.kind === 'edit') {
+                        handleOpenFile(
+                          focusedTab.absPath,
+                          focusedTab.repoPath,
+                          focusedTab.repoColor,
+                          line,
+                          currentRuntime.focusedPane,
+                        );
+                      }
+                    }}
                     onRequestConfirm={setConfirmRequest}
                     onToast={showToast}
                   />
@@ -2707,7 +2794,12 @@ export function App(): JSX.Element {
                   headerTabs={
                     <BottomPanelTabs
                       activeTab={bottomTab}
-                      onSelectTab={setBottomTab}
+                      onSelectTab={(tab) => {
+                        setBottomTab(tab);
+                        if (tab === 'terminal' && terminalGroupsRef.current.length === 0 && !creatingTerminal) {
+                          void handleOpenTerminal(activeProject?.roots[0]);
+                        }
+                      }}
                       diagnosticsByFile={diagnosticsByFile}
                       onJumpToProblem={(absPath, line, col) => {
                         const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
@@ -2771,17 +2863,16 @@ export function App(): JSX.Element {
       <StatusBar
         activeRepo={activeRepoInfo}
         totalRepos={currentRuntime.snapshot?.repos.length ?? 0}
-        cursorLine={cursorInfo.line}
-        cursorCol={cursorInfo.col}
-        selectionChars={selectionStats.chars}
-        selectionCount={selectionStats.count}
+        errorCount={Object.values(diagnosticsByFile).reduce((sum, g) => sum + g.diagnostics.filter((d) => d.severity === 'error').length, 0)}
+        warningCount={Object.values(diagnosticsByFile).reduce((sum, g) => sum + g.diagnostics.filter((d) => d.severity !== 'error').length, 0)}
         lineEnding={lineEnding}
-        language={cursorInfo.lang}
+        language={activeLang}
         connected={connected}
         lspStatus={focusedTab?.kind === 'edit' ? lspStatus : undefined}
         tabSize={settings.tabSize}
         wordWrap={settings.wordWrap}
         contextPills={contextPills}
+        onToggleProblems={() => openBottomTab('problems')}
         onJumpLine={() => {
           if (activeProject) {
             setQuickOpenPrefix(':');
@@ -2872,6 +2963,8 @@ export function App(): JSX.Element {
             { id: 'changes', label: '源代码管理 (Git)', shortcut: '⌘⇧G', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
             { id: 'sidebar', label: '折叠/展开侧边栏', shortcut: '⌘B', run: () => setSidebarCollapsed((v) => !v) },
             { id: 'term', label: '切换底部终端', shortcut: '⌘`', run: () => void handleToggleTerminalPanel() },
+            { id: 'problems-panel', label: '切换问题面板 (Problems)', shortcut: '⌘⇧M', run: () => openBottomTab('problems') },
+            { id: 'output-panel', label: '切换输出日志面板 (Output)', shortcut: '⌘⇧U', run: () => openBottomTab('output') },
             { id: 'term-new', label: '新建集成终端', run: () => void handleOpenTerminal(activeProject.roots[0]) },
             { id: 'term-max', label: terminalMaximized ? '还原底部终端高度' : '最大化底部终端', run: () => { setTerminalOpen(true); setTerminalMaximized((v) => !v); } },
             { id: 'term-ext', label: '在外部终端 (iTerm2) 打开项目', run: () => void handleOpenExternalTerminal(activeProject.roots[0]) },
@@ -3085,14 +3178,43 @@ export function App(): JSX.Element {
                     ← 返回列表
                   </button>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, flex: 1, minHeight: 0, overflow: 'auto', fontSize: '11.5px', fontFamily: 'var(--font-mono)' }}>
-                  <pre style={{ margin: 0, padding: 8, border: '1px solid var(--border)', borderRadius: 6, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
-                    {historyModal.compareDiff.leftText || '(空)'}
-                  </pre>
-                  <pre style={{ margin: 0, padding: 8, border: '1px solid var(--border)', borderRadius: 6, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
-                    {historyModal.compareDiff.rightText || '(当前内容为空)'}
-                  </pre>
-                </div>
+                {(() => {
+                  const leftLines = (historyModal.compareDiff.leftText || '').split('\n');
+                  const rightLines = (historyModal.compareDiff.rightText || '').split('\n');
+                  const maxLen = Math.max(leftLines.length, rightLines.length);
+                  return (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, flex: 1, minHeight: 0, overflow: 'auto', fontSize: '11.5px', fontFamily: 'var(--font-mono)' }}>
+                      <div style={{ border: '1px solid var(--border)', borderRadius: 6, overflow: 'auto', padding: '4px 0' }}>
+                        {Array.from({ length: maxLen }, (_, idx) => {
+                          const l = leftLines[idx];
+                          const r = rightLines[idx];
+                          const changed = l !== r;
+                          const bg = changed && l !== undefined ? 'rgba(248, 81, 73, 0.16)' : undefined;
+                          return (
+                            <div key={idx} style={{ display: 'flex', gap: 8, padding: '0 8px', background: bg, whiteSpace: 'pre-wrap', wordBreak: 'break-all', minHeight: '1.4em' }}>
+                              <span style={{ opacity: 0.45, minWidth: 28, textAlign: 'right', userSelect: 'none' }}>{l !== undefined ? idx + 1 : ''}</span>
+                              <span>{l ?? ''}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div style={{ border: '1px solid var(--border)', borderRadius: 6, overflow: 'auto', padding: '4px 0' }}>
+                        {Array.from({ length: maxLen }, (_, idx) => {
+                          const l = leftLines[idx];
+                          const r = rightLines[idx];
+                          const changed = l !== r;
+                          const bg = changed && r !== undefined ? 'rgba(46, 160, 67, 0.18)' : undefined;
+                          return (
+                            <div key={idx} style={{ display: 'flex', gap: 8, padding: '0 8px', background: bg, whiteSpace: 'pre-wrap', wordBreak: 'break-all', minHeight: '1.4em' }}>
+                              <span style={{ opacity: 0.45, minWidth: 28, textAlign: 'right', userSelect: 'none' }}>{r !== undefined ? idx + 1 : ''}</span>
+                              <span>{r ?? ''}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             ) : historyModal.loading ? (
               <div style={{ padding: 20, fontSize: '12.5px', opacity: 0.7 }}>正在加载历史记录…</div>
@@ -3130,9 +3252,9 @@ export function App(): JSX.Element {
                                   absPath: historyModal.absPath,
                                   id: entry.id,
                                 }),
-                                bridge.callTool<{ content: string }>('agy_fs_read', {
+                                bridge.callTool<{ file?: { content?: string } }>('agy_fs_read_file', {
                                   absPath: historyModal.absPath,
-                                }).catch(() => ({ content: '' })),
+                                }).catch(() => ({ file: { content: '' } })),
                               ]);
                               setHistoryModal((m) =>
                                 m
@@ -3141,7 +3263,7 @@ export function App(): JSX.Element {
                                       compareDiff: {
                                         title: `左侧：${new Date(entry.timestamp).toLocaleString()}  vs  右侧：当前磁盘版本`,
                                         leftText: snapRes.content ?? '',
-                                        rightText: curRes.content ?? '',
+                                        rightText: curRes.file?.content ?? '',
                                       },
                                     }
                                   : null,
@@ -3189,54 +3311,58 @@ export function App(): JSX.Element {
               <div style={{ padding: 20, fontSize: '12.5px', opacity: 0.7 }}>暂无 Git 提交历史。</div>
             ) : (
               <div style={{ overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {historyModal.gitCommits.map((c) => (
-                  <div
-                    key={c.hash}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '8px 10px',
-                      border: '1px solid var(--border)',
-                      borderRadius: 6,
-                      fontSize: '12px',
-                    }}
-                  >
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                      <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        <code style={{ marginRight: 6 }}>{c.shortHash}</code>
-                        {c.subject}
-                      </span>
-                      <span style={{ fontSize: '11px', opacity: 0.65 }}>
-                        {c.author} · {c.date}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      class="btn-ghost"
-                      onClick={() => {
-                        if (!activeProject || !historyModal.repoPath) return;
-                        const matchedRepo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === historyModal.repoPath)?.repo;
-                        openEditorTab(activeProject.id, {
-                          key: `diff:commit:${c.hash}:${historyModal.absPath}`,
-                          kind: 'diff',
-                          absPath: historyModal.absPath,
-                          relPath: historyModal.relPath,
-                          fileName: historyModal.relPath.split('/').pop() || historyModal.relPath,
-                          repoPath: historyModal.repoPath,
-                          repoName: matchedRepo?.name,
-                          repoColor: matchedRepo?.color,
-                          diffMode: 'branch',
-                          commitHash: c.hash,
-                        });
-                        setHistoryModal(null);
+                {historyModal.gitCommits.map((c) => {
+                  const histRelPath = c.filePath || historyModal.relPath;
+                  return (
+                    <div
+                      key={c.hash}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '8px 10px',
+                        border: '1px solid var(--border)',
+                        borderRadius: 6,
+                        fontSize: '12px',
                       }}
                     >
-                      Diff 对比
-                    </button>
-                  </div>
-                ))}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                        <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          <code style={{ marginRight: 6 }}>{c.shortHash}</code>
+                          {c.subject}
+                        </span>
+                        <span style={{ fontSize: '11px', opacity: 0.65 }}>
+                          {c.author} · {c.date}
+                          {c.filePath && c.filePath !== historyModal.relPath ? ` · ${c.filePath}` : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn-ghost"
+                        onClick={() => {
+                          if (!activeProject || !historyModal.repoPath) return;
+                          const matchedRepo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === historyModal.repoPath)?.repo;
+                          openEditorTab(activeProject.id, {
+                            key: `diff:commit:${c.hash}:${historyModal.absPath}`,
+                            kind: 'diff',
+                            absPath: historyModal.absPath,
+                            relPath: histRelPath,
+                            fileName: histRelPath.split('/').pop() || histRelPath,
+                            repoPath: historyModal.repoPath,
+                            repoName: matchedRepo?.name,
+                            repoColor: matchedRepo?.color,
+                            diffMode: 'branch',
+                            commitHash: c.hash,
+                          });
+                          setHistoryModal(null);
+                        }}
+                      >
+                        Diff 对比
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

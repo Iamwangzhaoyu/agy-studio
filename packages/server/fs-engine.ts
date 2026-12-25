@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -429,8 +430,19 @@ export class FsEngine {
       repoColor: string;
     }> = [];
 
+    const visited = new Set<string>();
+    const allowedRoots = this.getAllowedRoots();
+
     const walk = (baseDir: string, curDir: string, repoPath: string | undefined, repoName: string, repoColor: string) => {
       if (out.length >= limit) return;
+      let realCur: string;
+      try {
+        realCur = fs.realpathSync(curDir);
+        if (visited.has(realCur)) return;
+        visited.add(realCur);
+      } catch {
+        return;
+      }
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(curDir, { withFileTypes: true });
@@ -439,11 +451,20 @@ export class FsEngine {
       }
       for (const entry of entries) {
         if (out.length >= limit) break;
-        if (entry.isDirectory()) {
+        const absPath = path.join(curDir, entry.name);
+        let isDir = entry.isDirectory();
+        if (!isDir && entry.isSymbolicLink()) {
+          try {
+            const targetReal = assertWithinAllowedRoots(absPath, allowedRoots);
+            isDir = fs.statSync(targetReal).isDirectory();
+          } catch {
+            continue;
+          }
+        }
+        if (isDir) {
           if (HEAVY_IGNORE_DIRS.has(entry.name)) continue;
-          walk(baseDir, path.join(curDir, entry.name), repoPath, repoName, repoColor);
+          walk(baseDir, absPath, repoPath, repoName, repoColor);
         } else {
-          const absPath = path.join(curDir, entry.name);
           const relPath = path.relative(baseDir, absPath).replace(/\\/g, '/');
           out.push({ absPath, relPath, repoPath, repoName, repoColor });
         }
@@ -522,23 +543,67 @@ export class FsEngine {
     }
 
     const buf = fs.readFileSync(realPath);
-    if (isBinaryBuffer(buf)) {
-      return {
-        absPath: realPath,
-        relPath,
-        repoPath,
-        content: '',
-        sha256: '',
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-        language,
-        isBinary: true,
-        isImage: false,
-        tooLarge: false,
-      };
+
+    // Detect BOM / encoding before binary null-byte check (so UTF-16 text files are not misclassified as binary)
+    let detectedEncoding: FileReadResult['detectedEncoding'] = 'utf-8';
+    let encodingWarning = false;
+    let content: string;
+
+    const isUtf16LeBom = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe;
+    const isUtf16BeBom = buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff;
+    const isUtf8Bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+
+    if (isUtf16LeBom) {
+      detectedEncoding = 'utf-16le';
+      encodingWarning = true;
+      content = buf.subarray(2).toString('utf16le');
+    } else if (isUtf16BeBom) {
+      detectedEncoding = 'utf-16be';
+      encodingWarning = true;
+      const body = Buffer.from(buf.subarray(2));
+      for (let i = 0; i + 1 < body.length; i += 2) {
+        const tmp = body[i];
+        body[i] = body[i + 1];
+        body[i + 1] = tmp;
+      }
+      content = body.toString('utf16le');
+    } else {
+      if (isBinaryBuffer(buf)) {
+        return {
+          absPath: realPath,
+          relPath,
+          repoPath,
+          content: '',
+          sha256: '',
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          language,
+          isBinary: true,
+          isImage: false,
+          tooLarge: false,
+        };
+      }
+      if (isUtf8Bom) {
+        detectedEncoding = 'utf-8-bom';
+        content = buf.subarray(3).toString('utf8');
+      } else {
+        try {
+          content = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        } catch {
+          detectedEncoding = 'non-utf8';
+          encodingWarning = true;
+          content = buf.toString('utf8');
+        }
+      }
     }
 
-    const content = buf.toString('utf8');
+    let readOnlyDisk = false;
+    try {
+      fs.accessSync(realPath, fs.constants.W_OK);
+    } catch {
+      readOnlyDisk = true;
+    }
+
     const superLongLine = hasSuperLongLine(content);
     const largeFileMode = stat.size > SOFT_LARGE_BYTES || superLongLine;
 
@@ -557,6 +622,9 @@ export class FsEngine {
         tooLarge: true,
         largeFileMode: true,
         superLongLine: true,
+        detectedEncoding,
+        encodingWarning: encodingWarning || undefined,
+        readOnlyDisk: readOnlyDisk || undefined,
       };
     }
 
@@ -580,6 +648,9 @@ export class FsEngine {
       superLongLine: superLongLine || undefined,
       draft,
       editorConfig: this.parseEditorConfig(realPath),
+      detectedEncoding,
+      encodingWarning: encodingWarning || undefined,
+      readOnlyDisk: readOnlyDisk || undefined,
     };
   }
 
@@ -727,6 +798,31 @@ export class FsEngine {
         this.state.clearDraftsUnder(realTarget);
         return { ok: true, trashedTo: dest };
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EXDEV' && process.platform === 'darwin') {
+          try {
+            execFileSync(
+              'osascript',
+              [
+                '-e',
+                'on run argv',
+                '-e',
+                'tell application "Finder" to delete POSIX file (item 1 of argv)',
+                '-e',
+                'end run',
+                realTarget,
+              ],
+              { stdio: 'pipe', timeout: 8000 },
+            );
+            if (!fs.existsSync(realTarget)) {
+              this.state.clearDraftsUnder(realTarget);
+              return { ok: true, trashedTo: path.join(trashRoot, baseName) };
+            }
+          } catch {
+            // fall through to clear EXDEV error
+          }
+          throw new Error('Move to Trash failed (EXDEV: cross-device link). Pass permanent: true to delete permanently.');
+        }
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(`Move to Trash failed (${msg}). Pass permanent: true to delete permanently.`);
       }

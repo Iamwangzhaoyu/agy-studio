@@ -5,7 +5,7 @@ import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { Locale, TerminalPollResult } from '@shared/types';
-import { bridge, copyToClipboard } from '../api';
+import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { AGY_DRAG_MIME } from './FileTree';
 import { ExternalIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
 
@@ -176,7 +176,13 @@ function XtermPane({
   useEffect(() => {
     if (!termCtxMenu) return;
     const close = () => setTermCtxMenu(null);
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        close();
+      }
+    };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
     return () => {
@@ -664,10 +670,12 @@ function XtermPane({
                 runBufferSearch(v);
               }}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   runBufferSearch(searchQuery, e.shiftKey ? -1 : 1);
                 } else if (e.key === 'Escape') {
+                  e.stopPropagation();
                   setSearchOpen(false);
                   termRef.current?.focus();
                 }

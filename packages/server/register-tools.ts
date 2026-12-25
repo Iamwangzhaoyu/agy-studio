@@ -636,6 +636,24 @@ export function registerAgyStudioCapabilities(
 
   // --- Polling & Project Snapshot ---
 
+  let activityLatestCache: { mtimeMs: number; latestTs: number } = { mtimeMs: -1, latestTs: 0 };
+  const readAgentActivityLatestTs = (): number => {
+    try {
+      const dataDir = process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'agy-studio-data');
+      const activityPath = path.join(dataDir, 'agent-activity.json');
+      if (!fs.existsSync(activityPath)) return 0;
+      const st = fs.statSync(activityPath);
+      if (st.mtimeMs === activityLatestCache.mtimeMs) return activityLatestCache.latestTs;
+      const parsed = JSON.parse(fs.readFileSync(activityPath, 'utf8')) as { items?: Array<{ ts?: number }> };
+      const all = Array.isArray(parsed.items) ? parsed.items : [];
+      const latestTs = all.reduce((mx, x) => Math.max(mx, x.ts || 0), 0);
+      activityLatestCache = { mtimeMs: st.mtimeMs, latestTs };
+      return latestTs;
+    } catch {
+      return 0;
+    }
+  };
+
   mcp.registerTool(
     'agy_poll_rev',
     {
@@ -648,14 +666,16 @@ export function registerAgyStudioCapabilities(
     async (args) => {
       try {
         const project = state.getProject(args.projectId);
-        if (!project) return okResult({ rev: '', exists: false });
+        if (!project) return okResult({ rev: '', exists: false, agentActivityLatestTs: 0 });
         watcher.watchProject(project.id, project.roots);
         const wRev = watcher.getRev(project.id);
-        const diskRev = computeProjectRev(project);
+        const skipDirScan = watcher.hasHealthyWatchers(project.id);
+        const diskRev = computeProjectRev(project, skipDirScan);
         return okResult({
           rev: `${diskRev}:${wRev}`,
           exists: true,
           recentChanges: watcher.getRecentChanges(project.id),
+          agentActivityLatestTs: readAgentActivityLatestTs(),
         });
       } catch (err) {
         return errResult(err);
@@ -1036,12 +1056,13 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_git_resolve_conflict',
     {
-      description: 'Resolve a single conflict block with current/incoming/both',
+      description: 'Resolve a single conflict block or all blocks atomically with current/incoming/both',
       inputSchema: {
         repoPath: z.string().min(1),
         relPath: z.string().min(1),
-        blockIndex: z.number().int().min(0),
+        blockIndex: z.number().int().min(-1),
         choice: z.enum(['current', 'incoming', 'both']),
+        resolveAll: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },

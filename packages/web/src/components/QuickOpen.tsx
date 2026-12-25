@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale, SymbolItem, WorkspaceSymbolItem } from '@shared/types';
-import { bridge } from '../api';
+import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
 import { FileIcon } from './Icons';
 
@@ -312,8 +312,11 @@ export function QuickOpen({
               setSelectedIdx(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose();
-              else if (e.key === 'ArrowDown') {
+              if (isImeComposing(e)) return;
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                onClose();
+              } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setSelectedIdx((i) => Math.min(i + 1, Math.max(0, listLen - 1)));
               } else if (e.key === 'ArrowUp') {

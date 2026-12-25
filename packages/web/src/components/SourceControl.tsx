@@ -14,7 +14,7 @@ import type {
   RepoStatusResult,
   StashEntry,
 } from '@shared/types';
-import { bridge } from '../api';
+import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
@@ -150,7 +150,11 @@ export function SourceControl({
       setCommitCtxMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        close();
+      }
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -161,18 +165,21 @@ export function SourceControl({
   }, [ctxMenu, commitCtxMenu]);
 
   useEffect(() => {
-    if (!branchModalRepo && !batchCheckoutOpen && !pendingHygiene && !createBranchCommit) return;
+    if (!branchModalRepo && !batchCheckoutOpen && !pendingHygiene && !createBranchCommit && !createTagCommit) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
         setBranchModalRepo(null);
         setBatchCheckoutOpen(false);
         setPendingHygiene(null);
         setCreateBranchCommit(null);
+        setCreateTagCommit(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [branchModalRepo, batchCheckoutOpen, pendingHygiene, createBranchCommit]);
+  }, [branchModalRepo, batchCheckoutOpen, pendingHygiene, createBranchCommit, createTagCommit]);
 
   useEffect(() => {
     setBranchModalRepo(null);
@@ -858,6 +865,7 @@ export function SourceControl({
               value={compareRef}
               onInput={(e) => setCompareRef((e.target as HTMLInputElement).value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter') void runBranchCompare(compareRef);
               }}
               placeholder="main / origin/main"
@@ -1092,6 +1100,7 @@ export function SourceControl({
                                   }));
                                 }}
                                 onKeyDown={(e) => {
+                                  if (isImeComposing(e)) return;
                                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                                     e.preventDefault();
                                     void executeCommit(r.repo.path, msg);

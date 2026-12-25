@@ -384,6 +384,49 @@ function resolveTypeScriptSdk(repoRoot?: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Detect project-local Python virtual environment interpreter (.venv / venv / VIRTUAL_ENV / CONDA_PREFIX)
+ * so pyright / basedpyright resolves virtualenv packages without false reportMissingImports errors.
+ */
+export function detectPythonInterpreter(workspaceRoot?: string): string | null {
+  const candidates: string[] = [];
+  if (workspaceRoot) {
+    const root = path.resolve(workspaceRoot);
+    candidates.push(
+      path.join(root, '.venv', 'bin', 'python'),
+      path.join(root, '.venv', 'bin', 'python3'),
+      path.join(root, 'venv', 'bin', 'python'),
+      path.join(root, 'venv', 'bin', 'python3'),
+      path.join(root, '.venv', 'Scripts', 'python.exe'),
+      path.join(root, 'venv', 'Scripts', 'python.exe'),
+    );
+  }
+  const virtualEnv = process.env.VIRTUAL_ENV?.trim();
+  if (virtualEnv) {
+    candidates.push(
+      path.join(virtualEnv, 'bin', 'python'),
+      path.join(virtualEnv, 'Scripts', 'python.exe'),
+    );
+  }
+  const condaPrefix = process.env.CONDA_PREFIX?.trim();
+  if (condaPrefix) {
+    candidates.push(
+      path.join(condaPrefix, 'bin', 'python'),
+      path.join(condaPrefix, 'python.exe'),
+    );
+  }
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 function readContextLines(absPath: string, line1: number): {
   preview: string;
   contextLines: Array<{ line: number; text: string }>;
@@ -610,11 +653,28 @@ class LspProcessClient {
       return;
     }
 
-    // Server-initiated request -> return compliant empty/null response so server never stalls
+    // Server-initiated request -> return compliant configuration/null response so server never stalls
     if (msg.method && msg.id !== undefined && msg.id !== null) {
       if (msg.method === 'workspace/configuration') {
-        const items = (msg.params as { items?: unknown[] } | undefined)?.items;
-        const result = Array.isArray(items) ? items.map(() => ({})) : [];
+        const items = (msg.params as { items?: Array<{ section?: string }> } | undefined)?.items;
+        const pyPath = this.langGroup === 'python' ? detectPythonInterpreter(this.workspaceRoot) : null;
+        const result = Array.isArray(items)
+          ? items.map((item) => {
+              if (this.langGroup === 'python') {
+                const sec = item?.section || '';
+                if (sec === 'python.analysis') {
+                  return { autoSearchPaths: true, useLibraryCodeForTypes: true };
+                }
+                if (!sec || sec === 'python') {
+                  return {
+                    ...(pyPath ? { pythonPath: pyPath } : {}),
+                    analysis: { autoSearchPaths: true, useLibraryCodeForTypes: true },
+                  };
+                }
+              }
+              return {};
+            })
+          : [];
         this.writeMessage({ jsonrpc: '2.0', id: msg.id, result });
       } else {
         this.writeMessage({ jsonrpc: '2.0', id: msg.id, result: null });

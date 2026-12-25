@@ -1,7 +1,7 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, foldGutter, indentOnInput } from '@codemirror/language';
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
-import { Compartment, EditorState, Prec } from '@codemirror/state';
+import { Compartment, EditorState, Prec, Transaction } from '@codemirror/state';
 import {
   EditorView,
   highlightActiveLine,
@@ -24,7 +24,8 @@ import type {
   LspRenameResult,
   LspSyncResult,
 } from '@shared/types';
-import { bridge, copyToClipboard } from '../api';
+import { bridge, copyToClipboard, isImeComposing } from '../api';
+import { publishEditorCursor } from './StatusBar';
 import {
   buildCmdLinkHighlight,
   buildCursorExtras,
@@ -175,6 +176,9 @@ export function CodeEditor({
   const wsComp = useRef(new Compartment());
   const phrasesComp = useRef(new Compartment());
   const extrasComp = useRef(new Compartment());
+  const readOnlyComp = useRef(new Compartment());
+  const rulerRef = useRef<HTMLDivElement>(null);
+  const dirtyCheckTimerRef = useRef<number | null>(null);
   const lastMouseCoordsRef = useRef<{ x: number; y: number } | null>(null);
   const lastCmdLinkRangeRef = useRef<{ from: number; to: number } | null>(null);
   const diagListRef = useRef<EditorDiagnostic[]>([]);
@@ -192,7 +196,7 @@ export function CodeEditor({
   const onPrevSearchMatchRef = useRef(onPrevSearchMatch);
   onPrevSearchMatchRef.current = onPrevSearchMatch;
 
-  // Receive live split-pane edits from another pane viewing the same file
+  // Receive live split-pane edits from another pane viewing the same file (minimal diff, no undo pollution)
   useEffect(() => {
     if (!docSyncIn || docSyncIn.absPath !== absPath || docSyncIn.nonce === lastDocSyncNonceRef.current) return;
     lastDocSyncNonceRef.current = docSyncIn.nonce;
@@ -206,21 +210,45 @@ export function CodeEditor({
       setDiskConflict(null);
       setRecoveredDraft(false);
     }
-    if (v && v.state.doc.toString() !== docSyncIn.content) {
-      const curPos = Math.min(v.state.selection.main.head, docSyncIn.content.length);
-      applyingSyncRef.current = true;
-      try {
-        v.dispatch({
-          changes: { from: 0, to: v.state.doc.length, insert: docSyncIn.content },
-          selection: { anchor: curPos },
-        });
-      } finally {
-        applyingSyncRef.current = false;
+    if (v) {
+      const curDoc = v.state.doc.toString();
+      if (curDoc !== docSyncIn.content) {
+        let start = 0;
+        const minLen = Math.min(curDoc.length, docSyncIn.content.length);
+        while (start < minLen && curDoc.charCodeAt(start) === docSyncIn.content.charCodeAt(start)) start++;
+        let endOld = curDoc.length;
+        let endNew = docSyncIn.content.length;
+        while (
+          endOld > start &&
+          endNew > start &&
+          curDoc.charCodeAt(endOld - 1) === docSyncIn.content.charCodeAt(endNew - 1)
+        ) {
+          endOld--;
+          endNew--;
+        }
+        const curPos = Math.min(v.state.selection.main.head, docSyncIn.content.length);
+        applyingSyncRef.current = true;
+        try {
+          v.dispatch({
+            changes: { from: start, to: endOld, insert: docSyncIn.content.slice(start, endNew) },
+            selection: { anchor: curPos },
+            annotations: Transaction.addToHistory.of(false),
+          });
+        } finally {
+          applyingSyncRef.current = false;
+        }
       }
     }
   }, [docSyncIn?.nonce]);
 
   const [fileInfo, setFileInfo] = useState<FileReadResult | null>(null);
+  const [encodingUnlocked, setEncodingUnlocked] = useState(false);
+  const [readOnlyUnlocked, setReadOnlyUnlocked] = useState(false);
+  const isProtectedReadOnly = Boolean(
+    (fileInfo?.encodingWarning && !encodingUnlocked) || (fileInfo?.readOnlyDisk && !readOnlyUnlocked),
+  );
+  const isProtectedReadOnlyRef = useRef(isProtectedReadOnly);
+  isProtectedReadOnlyRef.current = isProtectedReadOnly;
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -359,7 +387,11 @@ export function CodeEditor({
     setDiskConflict(null);
     setExternalDeleted(false);
     setRecoveredDraft(false);
-    if (!preserveDirtyOnReload) setLargeBannerDismissed(false);
+    if (!preserveDirtyOnReload) {
+      setLargeBannerDismissed(false);
+      setEncodingUnlocked(false);
+      setReadOnlyUnlocked(false);
+    }
     setDiagCount({ errors: 0, warnings: 0 });
     try {
       const res = await bridge.callTool<{ file: FileReadResult }>('agy_fs_read_file', {
@@ -384,6 +416,7 @@ export function CodeEditor({
       dirtyRef.current = hasDraft;
       onDirtyChange(hasDraft);
       onCursorChange(1, 1, info.language);
+      publishEditorCursor({ line: 1, col: 1, selectionChars: 0, selectionCount: 1 });
       if (info.language === 'markdown') {
         setMdHtml(renderMarkdownSafe(hasDraft && info.draft ? info.draft.content : info.content));
       }
@@ -617,6 +650,15 @@ export function CodeEditor({
   const handleSave = async (force = false) => {
     const view = viewRef.current;
     if (!view || !fileInfo || fileInfo.isBinary || fileInfo.tooLarge) return;
+    if (isProtectedReadOnlyRef.current && !force) {
+      onToast(
+        fileInfo.encodingWarning
+          ? '非 UTF-8 编码保护中，请先点击上方横幅确认解锁后再保存'
+          : '文件为只读状态，请先解锁后再保存',
+        'info',
+      );
+      return;
+    }
     let content = view.state.doc.toString();
     const shouldTrim = fileInfo.editorConfig?.trimTrailingWhitespace ?? settingsRef.current.trimTrailingWhitespace;
     if (shouldTrim && !force) {
@@ -773,7 +815,11 @@ export function CodeEditor({
       setRenameBox(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        close();
+      }
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -1334,6 +1380,7 @@ export function CodeEditor({
             createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
           ),
           phrasesComp.current.of(getSearchPhrases(locale)),
+          readOnlyComp.current.of(EditorState.readOnly.of(isProtectedReadOnlyRef.current)),
           ...getLanguageExtension(fileInfo.language),
           extrasComp.current.of(
             buildCursorExtras({
@@ -1370,11 +1417,15 @@ export function CodeEditor({
               const sel = update.state.selection.main;
               const head = sel.head;
               const line = update.state.doc.lineAt(head);
-              onCursorChange(line.number, head - line.from + 1, fileInfo.language);
               const ranges = update.state.selection.ranges;
               let chars = 0;
               for (const r of ranges) chars += Math.abs(r.to - r.from);
-              onSelectionStatsRef.current?.(chars, ranges.length);
+              publishEditorCursor({
+                line: line.number,
+                col: head - line.from + 1,
+                selectionChars: chars,
+                selectionCount: ranges.length,
+              });
 
               if (sel.from !== sel.to) {
                 const selectedText = update.state.sliceDoc(sel.from, sel.to);
@@ -1397,95 +1448,103 @@ export function CodeEditor({
               }
             }
             if (update.docChanged) {
-              const text = update.state.doc.toString();
-              const isDirty = text !== diskContentRef.current;
-              dirtyRef.current = isDirty;
-              setDirty(isDirty);
-              onDirtyChange(isDirty);
-              if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
-
               if (applyingSyncRef.current) {
                 return;
               }
-
-              if (onDocSyncOutRef.current) {
-                if (docSyncTimerRef.current) window.clearTimeout(docSyncTimerRef.current);
-                docSyncTimerRef.current = window.setTimeout(() => {
-                  onDocSyncOutRef.current?.(absPath, text);
-                }, 150);
+              if (!dirtyRef.current) {
+                dirtyRef.current = true;
+                setDirty(true);
+                onDirtyChange(true);
               }
-
-              // 800ms shadow draft persistence (+ optional 1.2s autoSave)
-              if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
-              draftTimerRef.current = window.setTimeout(() => {
-                if (text !== diskContentRef.current) {
-                  void bridge.callTool('agy_draft_save', {
-                    absPath,
-                    content: text,
-                    baseSha256: shaRef.current,
-                  }).catch(() => {});
-                  if (settingsRef.current.autoSave) {
-                    void handleSaveRef.current(false);
-                  }
-                } else {
-                  void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
+              if (dirtyCheckTimerRef.current) window.clearTimeout(dirtyCheckTimerRef.current);
+              dirtyCheckTimerRef.current = window.setTimeout(() => {
+                dirtyCheckTimerRef.current = null;
+                const vNow = viewRef.current;
+                if (!vNow) return;
+                const text = vNow.state.doc.toString();
+                const isDirty = text !== diskContentRef.current;
+                if (dirtyRef.current !== isDirty) {
+                  dirtyRef.current = isDirty;
+                  setDirty(isDirty);
+                  onDirtyChange(isDirty);
                 }
-              }, settingsRef.current.autoSave ? 1200 : 800);
+                if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
+                if (onDocSyncOutRef.current) {
+                  onDocSyncOutRef.current(absPath, text);
+                }
 
-              // 300ms debounced LSP didChange sync (replaces agy_fs_lint when LSP is active)
-              const useLspSync =
-                settingsRef.current.lspEnabled !== false &&
-                LSP_SUPPORTED_LANGS.has(fileInfo.language) &&
-                !fileInfo.largeFileMode &&
-                text.length <= 1024 * 1024;
-              if (useLspSync) {
-                if (lspSyncTimerRef.current) window.clearTimeout(lspSyncTimerRef.current);
-                lspSyncTimerRef.current = window.setTimeout(() => {
-                  const nextVer = ++lspVersionRef.current;
-                  const syncSeq = ++lspSyncSeqRef.current;
-                  void bridge
-                    .callTool<LspSyncResult>('agy_lsp_sync', {
-                      action: 'change',
+                // 800ms shadow draft persistence (+ optional 1.2s autoSave; disabled for encodingWarning / readOnly)
+                if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+                draftTimerRef.current = window.setTimeout(() => {
+                  if (text !== diskContentRef.current) {
+                    void bridge.callTool('agy_draft_save', {
                       absPath,
-                      workspaceRoot: repoPath,
-                      text,
-                      version: nextVer,
-                    })
-                    .then((syncRes) => {
-                      if (syncSeq !== lspSyncSeqRef.current || !viewRef.current) return;
-                      if (syncRes.lspActive) {
-                        lspActiveRef.current = true;
-                        onLspStatusChangeRef.current?.({ active: true, langGroup: syncRes.langGroup });
-                        applyDiagnostics(syncRes.diagnostics || []);
-                        if (lspDiagPollRef.current) window.clearTimeout(lspDiagPollRef.current);
-                        lspDiagPollRef.current = window.setTimeout(() => {
-                          void bridge
-                            .callTool<LspSyncResult>('agy_lsp_sync', {
-                              action: 'diagnostics',
-                              absPath,
-                              workspaceRoot: repoPath,
-                            })
-                            .then((dRes) => {
-                              if (syncSeq === lspSyncSeqRef.current && viewRef.current && dRes.lspActive) {
-                                applyDiagnostics(dRes.diagnostics || []);
-                              }
-                            })
-                            .catch(() => {});
-                        }, 400);
-                      } else {
-                        lspActiveRef.current = false;
-                        onLspStatusChangeRef.current?.({ active: false });
-                        if (settingsRef.current.errorLens) void runDiagnostics(text);
-                      }
-                    })
-                    .catch(() => {});
-                }, 300);
-              } else if (settingsRef.current.errorLens && !lspActiveRef.current) {
-                if (lintTimerRef.current) window.clearTimeout(lintTimerRef.current);
-                lintTimerRef.current = window.setTimeout(() => {
-                  void runDiagnostics(text);
-                }, 900);
-              }
+                      content: text,
+                      baseSha256: shaRef.current,
+                    }).catch(() => {});
+                    if (settingsRef.current.autoSave && !isProtectedReadOnlyRef.current && !fileInfo.encodingWarning) {
+                      void handleSaveRef.current(false);
+                    }
+                  } else {
+                    void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
+                  }
+                }, settingsRef.current.autoSave ? 1000 : 620);
+
+                // 300ms debounced LSP didChange sync (replaces agy_fs_lint when LSP is active)
+                const useLspSync =
+                  settingsRef.current.lspEnabled !== false &&
+                  LSP_SUPPORTED_LANGS.has(fileInfo.language) &&
+                  !fileInfo.largeFileMode &&
+                  text.length <= 1024 * 1024;
+                if (useLspSync) {
+                  if (lspSyncTimerRef.current) window.clearTimeout(lspSyncTimerRef.current);
+                  lspSyncTimerRef.current = window.setTimeout(() => {
+                    const nextVer = ++lspVersionRef.current;
+                    const syncSeq = ++lspSyncSeqRef.current;
+                    void bridge
+                      .callTool<LspSyncResult>('agy_lsp_sync', {
+                        action: 'change',
+                        absPath,
+                        workspaceRoot: repoPath,
+                        text,
+                        version: nextVer,
+                      })
+                      .then((syncRes) => {
+                        if (syncSeq !== lspSyncSeqRef.current || !viewRef.current) return;
+                        if (syncRes.lspActive) {
+                          lspActiveRef.current = true;
+                          onLspStatusChangeRef.current?.({ active: true, langGroup: syncRes.langGroup });
+                          applyDiagnostics(syncRes.diagnostics || []);
+                          if (lspDiagPollRef.current) window.clearTimeout(lspDiagPollRef.current);
+                          lspDiagPollRef.current = window.setTimeout(() => {
+                            void bridge
+                              .callTool<LspSyncResult>('agy_lsp_sync', {
+                                action: 'diagnostics',
+                                absPath,
+                                workspaceRoot: repoPath,
+                              })
+                              .then((dRes) => {
+                                if (syncSeq === lspSyncSeqRef.current && viewRef.current && dRes.lspActive) {
+                                  applyDiagnostics(dRes.diagnostics || []);
+                                }
+                              })
+                              .catch(() => {});
+                          }, 400);
+                        } else {
+                          lspActiveRef.current = false;
+                          onLspStatusChangeRef.current?.({ active: false });
+                          if (settingsRef.current.errorLens) void runDiagnostics(text);
+                        }
+                      })
+                      .catch(() => {});
+                  }, 150);
+                } else if (settingsRef.current.errorLens && !lspActiveRef.current) {
+                  if (lintTimerRef.current) window.clearTimeout(lintTimerRef.current);
+                  lintTimerRef.current = window.setTimeout(() => {
+                    void runDiagnostics(text);
+                  }, 720);
+                }
+              }, 180);
             }
           }),
         ],
@@ -1542,10 +1601,21 @@ export function CodeEditor({
       });
     };
 
+    const updateRulerOffset = () => {
+      const el = rulerRef.current;
+      if (!el) return;
+      const gutter = view.dom.querySelector('.cm-gutters') as HTMLElement | null;
+      const gutterW = gutter ? gutter.getBoundingClientRect().width : 54;
+      const scrollL = view.scrollDOM.scrollLeft || 0;
+      el.style.left = `calc(${Math.round(gutterW - scrollL)}px + ${settingsRef.current.rulerColumn}ch)`;
+    };
+    requestAnimationFrame(updateRulerOffset);
+
     const onEditorScroll = () => {
       setSelectionBubble(null);
       setHoverDef(null);
       computeSticky();
+      updateRulerOffset();
       if (mdPreviewRef.current && isMarkdown) {
         const sc = view.scrollDOM;
         const maxS = Math.max(1, sc.scrollHeight - sc.clientHeight);
@@ -1555,6 +1625,7 @@ export function CodeEditor({
       }
     };
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if ((e.key === 'Meta' || e.key === 'Control') && !fileInfo.largeFileMode) {
         cmdKeyHeldRef.current = true;
         const coords = lastMouseCoordsRef.current;
@@ -1742,6 +1813,10 @@ export function CodeEditor({
       window.removeEventListener('mousemove', onGutterMouseMove);
       window.removeEventListener('mouseup', onGutterMouseUp);
       window.removeEventListener('blur', onWindowBlur);
+      if (dirtyCheckTimerRef.current) {
+        window.clearTimeout(dirtyCheckTimerRef.current);
+        dirtyCheckTimerRef.current = null;
+      }
       if (normalHoverTimerRef.current) {
         window.clearTimeout(normalHoverTimerRef.current);
         normalHoverTimerRef.current = null;
@@ -1799,6 +1874,7 @@ export function CodeEditor({
         ),
         wsComp.current.reconfigure(buildWhitespaceExtension(Boolean(settings.renderWhitespace))),
         phrasesComp.current.reconfigure(getSearchPhrases(locale)),
+        readOnlyComp.current.reconfigure(EditorState.readOnly.of(isProtectedReadOnly)),
         extrasComp.current.reconfigure(
           buildCursorExtras({
             settings: {
@@ -1813,9 +1889,17 @@ export function CodeEditor({
         ),
       ],
     });
+    const el = rulerRef.current;
+    if (el && settings.rulerColumn > 0) {
+      const gutter = view.dom.querySelector('.cm-gutters') as HTMLElement | null;
+      const gutterW = gutter ? gutter.getBoundingClientRect().width : 54;
+      const scrollL = view.scrollDOM.scrollLeft || 0;
+      el.style.left = `calc(${Math.round(gutterW - scrollL)}px + ${settings.rulerColumn}ch)`;
+    }
   }, [
     isDark,
     locale,
+    isProtectedReadOnly,
     settings.syntaxTheme,
     settings.fontSize,
     settings.wordWrap,
@@ -2041,6 +2125,11 @@ export function CodeEditor({
             );
           })}
           {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
+          {isProtectedReadOnly && (
+            <span class="kbd" style={{ marginLeft: '4px', color: 'var(--warning)', borderColor: 'var(--warning)' }}>
+              只读
+            </span>
+          )}
           {settings.errorLens && (diagCount.errors > 0 || diagCount.warnings > 0) && (
             <span
               style={{
@@ -2180,6 +2269,39 @@ export function CodeEditor({
             <button class="btn-primary" onClick={() => void handleSave(true)}>另存保留</button>
             <button class="btn-secondary" onClick={() => onCloseSelf?.()}>关闭标签</button>
           </div>
+        </div>
+      )}
+
+      {/* Non-UTF-8 Encoding Protection Banner */}
+      {fileInfo.encodingWarning && !encodingUnlocked && (
+        <div class="inline-banner warning">
+          <span>
+            ⚠️ 检测到 {fileInfo.detectedEncoding === 'utf-16le' ? 'UTF-16 LE' : fileInfo.detectedEncoding === 'utf-16be' ? 'UTF-16 BE' : '非 UTF-8'} 编码，已锁定只读以防覆盖乱码
+          </span>
+          <button
+            class="btn-secondary"
+            onClick={() =>
+              onRequestConfirm({
+                title: '确认解除非 UTF-8 编码保护',
+                message: `文件 "${fileName}" 检测到 ${fileInfo.detectedEncoding || '非 UTF-8'} 编码。解锁并保存将以 UTF-8 覆盖磁盘文件，可能导致原始字符损毁。确定继续吗？`,
+                confirmLabel: '确认解锁编辑',
+                danger: true,
+                onConfirm: () => setEncodingUnlocked(true),
+              })
+            }
+          >
+            解锁编辑
+          </button>
+        </div>
+      )}
+
+      {/* Disk Read-Only Permission Banner */}
+      {fileInfo.readOnlyDisk && !readOnlyUnlocked && (
+        <div class="inline-banner warning">
+          <span>🔒 只读文件（磁盘无写权限）：已锁定防误改</span>
+          <button class="btn-secondary" onClick={() => setReadOnlyUnlocked(true)}>
+            尝试解锁
+          </button>
         </div>
       )}
 
@@ -2375,6 +2497,7 @@ export function CodeEditor({
               )}
               {settings.rulerColumn > 0 && !fileInfo.largeFileMode && (
                 <div
+                  ref={rulerRef}
                   class="cm-ruler-line"
                   style={{ left: `calc(54px + ${settings.rulerColumn}ch)` }}
                   aria-hidden="true"
@@ -2710,7 +2833,11 @@ export function CodeEditor({
         createPortal(
           <div
             class="def-hover-card"
-            style={{ left: `${hoverDef.x}px`, top: `${hoverDef.y}px` }}
+            style={
+              hoverDef.y > (window.innerHeight || 720) - 180
+                ? { left: `${hoverDef.x}px`, bottom: `${Math.max(12, (window.innerHeight || 720) - hoverDef.y + 24)}px` }
+                : { left: `${hoverDef.x}px`, top: `${hoverDef.y}px` }
+            }
             onMouseLeave={() => setHoverDef(null)}
             onClick={() => {
               const target = hoverDef;
@@ -2753,8 +2880,10 @@ export function CodeEditor({
               value={renameBox.value}
               onInput={(e) => setRenameBox((prev) => (prev ? { ...prev, value: (e.target as HTMLInputElement).value } : null))}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setRenameBox(null);
                 } else if (e.key === 'Enter') {
                   e.preventDefault();

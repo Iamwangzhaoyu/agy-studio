@@ -6,13 +6,22 @@ const IGNORED_SEGMENT_NAMES = new Set([
   'dist',
   'build',
   '.next',
+  '.nuxt',
+  '.turbo',
+  'coverage',
   '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
   '.venv',
+  'venv',
   '.cache',
 ]);
 
-const MAX_RECENT_CHANGES = 30;
-const DEBOUNCE_MS = 250;
+export const MAX_RECENT_CHANGES = 30;
+export const MAX_PENDING_PATHS = 200;
+export const DEBOUNCE_MS = 250;
+export const MAX_WAIT_MS = 1000;
 
 export function shouldIgnoreWatchPath(relPath: string): boolean {
   if (!relPath) return false;
@@ -38,17 +47,82 @@ interface ProjectWatchState {
   recentChanges: string[];
   pendingPaths: Set<string>;
   timer: NodeJS.Timeout | null;
+  maxWaitTimer: NodeJS.Timeout | null;
+  degraded: boolean;
 }
 
 export class FsWatcher {
   private readonly projects = new Map<string, ProjectWatchState>();
   private readonly onProjectChanged?: (projectId: string, rev: number, paths: string[]) => void;
+  private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
   private disposed = false;
 
   constructor(options?: {
     onProjectChanged?: (projectId: string, rev: number, paths: string[]) => void;
+    debounceMs?: number;
+    maxWaitMs?: number;
   }) {
     this.onProjectChanged = options?.onProjectChanged;
+    this.debounceMs = options?.debounceMs ?? DEBOUNCE_MS;
+    this.maxWaitMs = options?.maxWaitMs ?? MAX_WAIT_MS;
+  }
+
+  private flushProject(projectId: string, state: ProjectWatchState): void {
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    if (state.maxWaitTimer) {
+      clearTimeout(state.maxWaitTimer);
+      state.maxWaitTimer = null;
+    }
+    if (this.disposed || !this.projects.has(projectId)) return;
+    const batch = [...state.pendingPaths];
+    state.pendingPaths.clear();
+    if (batch.length === 0) return;
+    state.rev += 1;
+    for (const p of batch) {
+      const idx = state.recentChanges.indexOf(p);
+      if (idx !== -1) state.recentChanges.splice(idx, 1);
+      state.recentChanges.unshift(p);
+    }
+    if (state.recentChanges.length > MAX_RECENT_CHANGES) {
+      state.recentChanges.length = MAX_RECENT_CHANGES;
+    }
+    this.onProjectChanged?.(projectId, state.rev, batch);
+  }
+
+  /**
+   * Internal/test helper to feed a change path through the debounce + max-wait + cap pipeline.
+   */
+  recordEvent(projectId: string, relPath: string): void {
+    if (this.disposed || !projectId) return;
+    if (shouldIgnoreWatchPath(relPath)) return;
+    const state = this.projects.get(projectId);
+    if (!state) return;
+    if (state.pendingPaths.size < MAX_PENDING_PATHS) {
+      state.pendingPaths.add(relPath);
+    }
+    if (state.pendingPaths.size >= MAX_PENDING_PATHS) {
+      this.flushProject(projectId, state);
+      return;
+    }
+    if (state.timer) clearTimeout(state.timer);
+    state.timer = setTimeout(() => {
+      this.flushProject(projectId, state);
+    }, this.debounceMs);
+    if (typeof state.timer.unref === 'function') {
+      state.timer.unref();
+    }
+    if (!state.maxWaitTimer) {
+      state.maxWaitTimer = setTimeout(() => {
+        this.flushProject(projectId, state);
+      }, this.maxWaitMs);
+      if (typeof state.maxWaitTimer.unref === 'function') {
+        state.maxWaitTimer.unref();
+      }
+    }
   }
 
   watchProject(projectId: string, roots: string[]): void {
@@ -79,31 +153,17 @@ export class FsWatcher {
       recentChanges: [],
       pendingPaths: new Set<string>(),
       timer: null,
+      maxWaitTimer: null,
+      degraded: false,
     };
 
-    const scheduleFlush = (absOrRel: string) => {
-      if (this.disposed || !this.projects.has(projectId)) return;
-      state.pendingPaths.add(absOrRel);
-      if (state.timer) clearTimeout(state.timer);
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        if (this.disposed || !this.projects.has(projectId)) return;
-        const batch = [...state.pendingPaths];
-        state.pendingPaths.clear();
-        if (batch.length === 0) return;
-        state.rev += 1;
-        for (const p of batch) {
-          const idx = state.recentChanges.indexOf(p);
-          if (idx !== -1) state.recentChanges.splice(idx, 1);
-          state.recentChanges.unshift(p);
-        }
-        if (state.recentChanges.length > MAX_RECENT_CHANGES) {
-          state.recentChanges.length = MAX_RECENT_CHANGES;
-        }
-        this.onProjectChanged?.(projectId, state.rev, batch);
-      }, DEBOUNCE_MS);
-      if (typeof state.timer.unref === 'function') {
-        state.timer.unref();
+    const removeWatcher = (w: fs.FSWatcher) => {
+      const idx = state.watchers.indexOf(w);
+      if (idx !== -1) state.watchers.splice(idx, 1);
+      try {
+        w.close();
+      } catch {
+        // ignore
       }
     };
 
@@ -117,22 +177,20 @@ export class FsWatcher {
             const relFromBase = name
               ? path.relative(baseDir, path.resolve(targetPath, name)).replace(/\\/g, '/')
               : path.relative(baseDir, targetPath).replace(/\\/g, '/');
-            if (shouldIgnoreWatchPath(relFromBase)) return;
-            scheduleFlush(relFromBase || path.basename(targetPath));
+            this.recordEvent(projectId, relFromBase || path.basename(targetPath));
           },
         );
         w.on('error', () => {
-          try {
-            w.close();
-          } catch {
-            // ignore
-          }
+          state.degraded = true;
+          removeWatcher(w);
         });
         state.watchers.push(w);
       } catch {
-        // Ignore unsupported targets or transient EACCES/ENOENT
+        state.degraded = true;
       }
     };
+
+    this.projects.set(projectId, state);
 
     const useRecursive = process.platform === 'darwin' || process.platform === 'win32';
 
@@ -158,12 +216,15 @@ export class FsWatcher {
             attachWatcher(sub, root, false);
           }
         } catch {
-          // ignore
+          state.degraded = true;
         }
       }
     }
+  }
 
-    this.projects.set(projectId, state);
+  hasHealthyWatchers(projectId: string): boolean {
+    const state = this.projects.get(projectId);
+    return Boolean(state && !state.degraded && state.watchers.length > 0);
   }
 
   getRev(projectId: string): number {
@@ -188,6 +249,10 @@ export class FsWatcher {
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = null;
+    }
+    if (state.maxWaitTimer) {
+      clearTimeout(state.maxWaitTimer);
+      state.maxWaitTimer = null;
     }
     state.pendingPaths.clear();
     for (const w of state.watchers) {

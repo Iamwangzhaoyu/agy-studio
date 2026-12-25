@@ -670,6 +670,7 @@ export class GitEngine {
     relPath: string;
     blockIndex: number;
     choice: 'current' | 'incoming' | 'both';
+    resolveAll?: boolean;
   }): Promise<{ ok: boolean; content?: string; remainingConflicts?: number; error?: string }> {
     const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
     return this.queue.enqueue(realRepo, async () => {
@@ -677,21 +678,34 @@ export class GitEngine {
       const eol = rawContent.includes('\r\n') ? '\r\n' : '\n';
       const normalized = rawContent.replace(/\r\n/g, '\n');
       const blocks = parseConflictBlocks(normalized);
-      const target = blocks[params.blockIndex];
-      if (!target) {
-        return { ok: false, error: `Conflict block #${params.blockIndex} not found.` };
-      }
-
       const lines = normalized.split('\n');
-      let replacement = '';
-      if (params.choice === 'current') replacement = target.currentContent;
-      else if (params.choice === 'incoming') replacement = target.incomingContent;
-      else {
-        replacement = [target.currentContent, target.incomingContent].filter((s) => s.length > 0).join('\n');
+
+      const buildReplacementLines = (block: ConflictBlock): string[] => {
+        let replacement = '';
+        if (params.choice === 'current') replacement = block.currentContent;
+        else if (params.choice === 'incoming') replacement = block.incomingContent;
+        else {
+          replacement = [block.currentContent, block.incomingContent].filter((s) => s.length > 0).join('\n');
+        }
+        return replacement === '' ? [] : replacement.split('\n');
+      };
+
+      if (params.resolveAll || params.blockIndex === -1) {
+        if (blocks.length === 0) {
+          return { ok: false, error: 'No conflict blocks found.' };
+        }
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i];
+          lines.splice(b.startLine - 1, b.endLine - b.startLine + 1, ...buildReplacementLines(b));
+        }
+      } else {
+        const target = blocks[params.blockIndex];
+        if (!target) {
+          return { ok: false, error: `Conflict block #${params.blockIndex} not found.` };
+        }
+        lines.splice(target.startLine - 1, target.endLine - target.startLine + 1, ...buildReplacementLines(target));
       }
 
-      const replacementLines = replacement === '' ? [] : replacement.split('\n');
-      lines.splice(target.startLine - 1, target.endLine - target.startLine + 1, ...replacementLines);
       const nextContent = lines.join(eol);
       fs.writeFileSync(absPath, nextContent, 'utf8');
       this.state.clearDraft(absPath);
@@ -1247,40 +1261,72 @@ export class GitEngine {
     date: string;
     timestamp: number;
     parents: string[];
+    filePath: string;
   }>> {
     const { realRepo } = this.ensureFileInRepo(repoPath, relPath);
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const SEP = '\x1f';
+    const MARKER = '__AGY_COMMIT__';
     const gitRel = relPath.replace(/\\/g, '/');
     const res = await execGit({
       cwd: realRepo,
       args: [
+        '-c',
+        'core.quotepath=false',
         'log',
         '--follow',
+        '--name-status',
         '-n',
         String(safeLimit),
-        `--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at${SEP}%P`,
+        `--format=${MARKER}${SEP}%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at${SEP}%P`,
         '--',
         gitRel,
       ],
     });
     if (res.code !== 0 || !res.stdout.trim()) return [];
-    return res.stdout
-      .trim()
-      .split('\n')
-      .map((line) => {
-        const [hash, shortHash, subject, author, date, ts, parentsRaw] = line.split(SEP);
-        return {
-          hash: hash || '',
-          shortHash: shortHash || (hash || '').slice(0, 7),
-          subject: subject || '',
-          author: author || '',
-          date: date || '',
-          timestamp: Number(ts) || 0,
-          parents: parentsRaw ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [],
-        };
-      })
-      .filter((c) => Boolean(c.hash));
+
+    const out: Array<{
+      hash: string;
+      shortHash: string;
+      subject: string;
+      author: string;
+      date: string;
+      timestamp: number;
+      parents: string[];
+      filePath: string;
+    }> = [];
+    let current: (typeof out)[number] | null = null;
+    for (const rawLine of res.stdout.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.startsWith(`${MARKER}${SEP}`)) {
+        const [, hash, shortHash, subject, author, date, ts, parentsRaw] = line.split(SEP);
+        if (hash) {
+          current = {
+            hash,
+            shortHash: shortHash || hash.slice(0, 7),
+            subject: subject || '',
+            author: author || '',
+            date: date || '',
+            timestamp: Number(ts) || 0,
+            parents: parentsRaw ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [],
+            filePath: gitRel,
+          };
+          out.push(current);
+        }
+        continue;
+      }
+      if (current && line.includes('\t')) {
+        const parts = line.split('\t');
+        const status = parts[0]?.trim() || '';
+        if ((status.startsWith('R') || status.startsWith('C')) && parts[2]) {
+          current.filePath = parts[2].trim();
+        } else if (parts[1]) {
+          current.filePath = parts[1].trim();
+        }
+      }
+    }
+    return out;
   }
 
   /**

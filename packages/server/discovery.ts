@@ -211,7 +211,7 @@ export function resolveGitCommonDir(gitDir: string): string {
  * Lightweight change revision fingerprint for active project polling.
  * Avoids running expensive `git status` when neither `.git` metadata nor top-level mtimes changed.
  */
-export function computeProjectRev(project: ProjectTabConfig): string {
+export function computeProjectRev(project: ProjectTabConfig, skipDirScan = false): string {
   const { repos, nonGitRoots } = discoverReposInProject(project);
   const parts: string[] = [];
 
@@ -266,12 +266,16 @@ export function computeProjectRev(project: ProjectTabConfig): string {
       }
     }
 
-    // Bounded BFS scan (depth <= 3, strict stat budget) to detect subdirectory file edits with minimal CPU
-    collectDirMtimesBounded(repo.path, 3, parts, 160);
+    // Bounded BFS scan (depth <= 3, strict stat budget) to detect subdirectory file edits when FsWatcher is inactive
+    if (!skipDirScan) {
+      collectDirMtimesBounded(repo.path, 3, parts, 160);
+    }
   }
 
-  for (const r of nonGitRoots) {
-    collectDirMtimesBounded(r, 3, parts, 80);
+  if (!skipDirScan) {
+    for (const r of nonGitRoots) {
+      collectDirMtimesBounded(r, 3, parts, 80);
+    }
   }
 
   return crypto.createHash('sha1').update(parts.join('|')).digest('hex').slice(0, 16);

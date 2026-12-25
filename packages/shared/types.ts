@@ -195,6 +195,9 @@ export interface FileReadResult {
   superLongLine?: boolean;
   draft?: DraftEntry | null;
   editorConfig?: EditorConfigSettings | null;
+  detectedEncoding?: 'utf-8' | 'utf-8-bom' | 'utf-16le' | 'utf-16be' | 'non-utf8';
+  encodingWarning?: boolean;
+  readOnlyDisk?: boolean;
 }
 
 export interface EditorConfigSettings {
@@ -549,6 +552,7 @@ export interface CommitLogItem {
   date: string;
   timestamp: number;
   parents?: string[];
+  filePath?: string;
 }
 
 export interface CommitFileChange {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { GlobalSearchMatchContext, Locale, SearchMatch, SearchResult } from '@shared/types';
-import { bridge } from '../api';
+import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import {
@@ -347,8 +347,10 @@ export function SearchPanel({
   };
 
   const handleListKeyDown = (e: KeyboardEvent) => {
+    if (isImeComposing(e)) return;
     if (flatVisible.length === 0) return;
     if (e.key === 'Escape') {
+      e.stopPropagation();
       onClearHighlight?.();
       return;
     }
@@ -391,8 +393,30 @@ export function SearchPanel({
     let previewRepl = replaceText;
     if (showDiff && regex && query) {
       try {
-        const re = new RegExp(query, caseSensitive ? '' : 'i');
-        previewRepl = hitSlice.replace(re, replaceText);
+        const re = new RegExp(query, caseSensitive ? 'g' : 'gi');
+        let computed: string | null = null;
+        let mExec: RegExpExecArray | null;
+        while ((mExec = re.exec(raw)) !== null) {
+          const mStart = mExec.index;
+          const mEnd = mStart + mExec[0].length;
+          if (mStart === start || (mStart <= start && mEnd >= start + len)) {
+            computed = replaceText.replace(/\$(\$|&|`|'|\d{1,2}|<[^>]+>)/g, (tok, g) => {
+              if (g === '$') return '$';
+              if (g === '&') return mExec![0];
+              if (g === '`') return raw.slice(0, mStart);
+              if (g === "'") return raw.slice(mEnd);
+              if (g.startsWith('<') && g.endsWith('>')) {
+                const name = g.slice(1, -1);
+                return mExec!.groups?.[name] ?? '';
+              }
+              const idx = Number(g);
+              return idx >= 1 && idx < mExec!.length ? (mExec![idx] ?? '') : tok;
+            });
+            break;
+          }
+          if (mExec[0].length === 0) re.lastIndex++;
+        }
+        previewRepl = computed ?? hitSlice.replace(new RegExp(query, caseSensitive ? '' : 'i'), replaceText);
       } catch {
         previewRepl = replaceText;
       }
@@ -484,10 +508,12 @@ export function SearchPanel({
                 value={query}
                 onInput={(e) => setQuery((e.target as HTMLTextAreaElement).value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     void runSearch();
                   } else if (e.key === 'Escape') {
+                    e.stopPropagation();
                     onClearHighlight?.();
                   } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !query.includes('\n') && queryHist.length > 0) {
                     e.preventDefault();
@@ -558,6 +584,7 @@ export function SearchPanel({
                     value={replaceText}
                     onInput={(e) => setReplaceText((e.target as HTMLInputElement).value)}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
                       if (e.key === 'Enter' && replaceText) {
                         setReplaceHist((prev) => pushHist(REPLACE_HIST_KEY, prev, replaceText));
                         replaceHistIdxRef.current = -1;

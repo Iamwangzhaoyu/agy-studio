@@ -573,7 +573,10 @@ export function DiffEditor({
       setDiffCtxMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        close();
+      }
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -1070,14 +1073,14 @@ export function DiffEditor({
                     danger: true,
                     onConfirm: async () => {
                       try {
-                        for (let i = diff.conflicts.length - 1; i >= 0; i--) {
-                          await bridge.callTool('agy_git_resolve_conflict', {
-                            repoPath,
-                            relPath,
-                            blockIndex: 0,
-                            choice: 'current',
-                          });
-                        }
+                        const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_git_resolve_conflict', {
+                          repoPath,
+                          relPath,
+                          blockIndex: -1,
+                          choice: 'current',
+                          resolveAll: true,
+                        });
+                        if (res && res.ok === false) throw new Error(res.error || '解决冲突失败');
                         onToast('已全部保留本地版本', 'success');
                       } catch (err) {
                         onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -1102,14 +1105,14 @@ export function DiffEditor({
                     danger: true,
                     onConfirm: async () => {
                       try {
-                        for (let i = diff.conflicts.length - 1; i >= 0; i--) {
-                          await bridge.callTool('agy_git_resolve_conflict', {
-                            repoPath,
-                            relPath,
-                            blockIndex: 0,
-                            choice: 'incoming',
-                          });
-                        }
+                        const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_git_resolve_conflict', {
+                          repoPath,
+                          relPath,
+                          blockIndex: -1,
+                          choice: 'incoming',
+                          resolveAll: true,
+                        });
+                        if (res && res.ok === false) throw new Error(res.error || '解决冲突失败');
                         onToast('已全部采纳传入版本', 'success');
                       } catch (err) {
                         onToast(err instanceof Error ? err.message : String(err), 'error');

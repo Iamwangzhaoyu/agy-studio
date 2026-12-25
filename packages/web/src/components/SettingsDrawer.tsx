@@ -11,7 +11,7 @@ import type {
   SyntaxThemeId,
   ThemeMode,
 } from '@shared/types';
-import { bridge, copyToClipboard } from '../api';
+import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t, type I18nKey } from '../i18n';
 import { SYNTAX_THEME_LIST } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
@@ -143,7 +143,11 @@ export function SettingsDrawer({
     : FEATURE_TOGGLES;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

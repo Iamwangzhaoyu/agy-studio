@@ -2,7 +2,7 @@ import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot, SymbolItem } from '@shared/types';
-import { bridge, copyToClipboard } from '../api';
+import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import {
@@ -274,7 +274,11 @@ export function FileTree({
     if (!ctxMenu) return;
     const close = () => setCtxMenu(null);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        close();
+      }
     };
     window.addEventListener('click', close);
     window.addEventListener('keydown', onKey);
@@ -538,14 +542,37 @@ export function FileTree({
       danger: true,
       onConfirm: async () => {
         try {
-          const res = await bridge.callTool<{ trashed?: boolean; trashPath?: string }>('agy_fs_delete', { absPath, permanent: false });
+          const res = await bridge.callTool<{ ok?: boolean; trashedTo?: string; trashed?: boolean }>('agy_fs_delete', { absPath, permanent: false });
           onEntryDeleted(absPath, isDir);
           setSelectedPaths((prev) => prev.filter((p) => p !== absPath));
           await loadDir(parentDir, repoPath, repoColor, showIgnored);
           onRefresh();
-          onToast(res?.trashed ? `已移至废纸篓: ${name}` : `已删除 ${name}`, 'info');
+          onToast(res?.trashedTo || res?.trashed ? `已移至废纸篓: ${name}` : `已删除 ${name}`, 'info');
         } catch (err) {
-          onToast(err instanceof Error ? err.message : String(err), 'error');
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('EXDEV') || msg.includes('跨分区')) {
+            onRequestConfirm({
+              title: '跨分区无法移至废纸篓',
+              message: `"${name}" 位于跨分区卷，无法直接移入废纸篓。是否改为永久删除？此操作不可撤销。`,
+              detail: absPath,
+              confirmLabel: '永久删除',
+              danger: true,
+              onConfirm: async () => {
+                try {
+                  await bridge.callTool('agy_fs_delete', { absPath, permanent: true });
+                  onEntryDeleted(absPath, isDir);
+                  setSelectedPaths((prev) => prev.filter((p) => p !== absPath));
+                  await loadDir(parentDir, repoPath, repoColor, showIgnored);
+                  onRefresh();
+                  onToast(`已永久删除: ${name}`, 'info');
+                } catch (e2) {
+                  onToast(e2 instanceof Error ? e2.message : String(e2), 'error');
+                }
+              },
+            });
+          } else {
+            onToast(msg, 'error');
+          }
         }
       },
     });
@@ -918,6 +945,7 @@ export function FileTree({
   };
 
   const handleTreeKeyDown = (e: KeyboardEvent) => {
+    if (isImeComposing(e)) return;
     if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
     if (e.key === '/') {
       e.preventDefault();
