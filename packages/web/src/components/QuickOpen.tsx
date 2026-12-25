@@ -3,7 +3,30 @@ import type { JSX } from 'preact';
 import type { Locale, SymbolItem, WorkspaceSymbolItem } from '@shared/types';
 import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
+import { fmtShortcut } from '../utils/platform';
 import { FileIcon } from './Icons';
+
+const quickOpenFilesCache = new Map<string, QuickFileItem[]>();
+const CMD_MRU_KEY = 'agy_cmd_palette_mru';
+
+function loadCmdMru(): string[] {
+  try {
+    const raw = localStorage.getItem(CMD_MRU_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 15) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordCmdMru(id: string): string[] {
+  const prev = loadCmdMru();
+  const next = [id, ...prev.filter((x) => x !== id)].slice(0, 15);
+  try {
+    localStorage.setItem(CMD_MRU_KEY, JSON.stringify(next));
+  } catch {}
+  return next;
+}
 
 export interface QuickFileItem {
   absPath: string;
@@ -24,6 +47,7 @@ export interface QuickCommandItem {
 interface Props {
   locale: Locale;
   projectId: string;
+  projectRev?: string | number;
   activeFilePath?: string | null;
   mruPaths?: string[];
   initialPrefix?: string;
@@ -92,6 +116,7 @@ function renderHighlighted(text: string, indices?: number[]): JSX.Element {
 export function QuickOpen({
   locale,
   projectId,
+  projectRev = 0,
   activeFilePath,
   mruPaths = [],
   initialPrefix = '',
@@ -102,12 +127,14 @@ export function QuickOpen({
   onSelectWorkspaceSymbol,
   onJumpLine,
 }: Props): JSX.Element {
-  const [files, setFiles] = useState<QuickFileItem[]>([]);
+  const cacheKey = `${projectId}:${projectRev}`;
+  const [files, setFiles] = useState<QuickFileItem[]>(() => quickOpenFilesCache.get(cacheKey) || []);
   const [symbols, setSymbols] = useState<SymbolItem[]>([]);
   const [wsSymbols, setWsSymbols] = useState<WorkspaceSymbolItem[]>([]);
   const [wsLoading, setWsLoading] = useState(false);
   const [query, setQuery] = useState(initialPrefix);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [cmdMru, setCmdMru] = useState<string[]>(() => loadCmdMru());
   const listRef = useRef<HTMLDivElement>(null);
 
   const trimmed = query.trimStart();
@@ -122,11 +149,33 @@ export function QuickOpen({
           : 'file';
 
   useEffect(() => {
+    const cached = quickOpenFilesCache.get(cacheKey);
+    if (cached) {
+      setFiles(cached);
+      return;
+    }
+    let cancelled = false;
     bridge
       .callTool<{ files: QuickFileItem[] }>('agy_fs_quick_open', { projectId })
-      .then((res) => setFiles(res.files || []))
-      .catch(() => setFiles([]));
-  }, [projectId]);
+      .then((res) => {
+        const list = res.files || [];
+        for (const k of quickOpenFilesCache.keys()) {
+          if (k.startsWith(`${projectId}:`)) quickOpenFilesCache.delete(k);
+        }
+        if (quickOpenFilesCache.size > 20) {
+          const firstKey = quickOpenFilesCache.keys().next().value;
+          if (firstKey) quickOpenFilesCache.delete(firstKey);
+        }
+        quickOpenFilesCache.set(cacheKey, list);
+        if (!cancelled) setFiles(list);
+      })
+      .catch(() => {
+        if (!cancelled) setFiles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId, cacheKey]);
 
   useEffect(() => {
     if (mode !== 'symbol' || !activeFilePath) return;
@@ -235,17 +284,35 @@ export function QuickOpen({
     return scored.slice(0, 80);
   }, [mode, wsSymbols, rawBody]);
 
+  const cmdMruRank = useMemo(() => {
+    const map = new Map<string, number>();
+    cmdMru.forEach((id, idx) => map.set(id, idx));
+    return map;
+  }, [cmdMru]);
+
   const filteredCmds = useMemo(() => {
     if (mode !== 'cmd') return [];
-    if (!rawBody) return commands.map((c) => ({ item: c, indices: [] as number[] }));
-    const scored: Array<{ item: QuickCommandItem; score: number; indices: number[] }> = [];
+    if (!rawBody) {
+      return [...commands]
+        .sort((a, b) => {
+          const ra = cmdMruRank.has(a.id) ? cmdMruRank.get(a.id)! : 99999;
+          const rb = cmdMruRank.has(b.id) ? cmdMruRank.get(b.id)! : 99999;
+          if (ra !== rb) return ra - rb;
+          return 0;
+        })
+        .map((c) => ({ item: c, indices: [] as number[], isRecent: cmdMruRank.has(c.id) }));
+    }
+    const scored: Array<{ item: QuickCommandItem; score: number; indices: number[]; isRecent: boolean }> = [];
     for (const c of commands) {
       const m = fuzzyMatch(rawBody, c.label);
-      if (m) scored.push({ item: c, score: m.score, indices: m.indices });
+      if (m) {
+        const mruBoost = cmdMruRank.has(c.id) ? Math.max(0, 15 - cmdMruRank.get(c.id)!) : 0;
+        scored.push({ item: c, score: m.score + mruBoost, indices: m.indices, isRecent: cmdMruRank.has(c.id) });
+      }
     }
     scored.sort((a, b) => b.score - a.score);
     return scored;
-  }, [mode, commands, rawBody]);
+  }, [mode, commands, rawBody, cmdMruRank]);
 
   const listLen =
     mode === 'file'
@@ -288,7 +355,9 @@ export function QuickOpen({
       }
       onClose();
     } else if (mode === 'cmd' && filteredCmds[idx]) {
-      filteredCmds[idx].item.run();
+      const cmd = filteredCmds[idx].item;
+      setCmdMru(recordCmdMru(cmd.id));
+      cmd.run();
       onClose();
     } else if (mode === 'file' && filteredFiles[idx]) {
       const target = { ...filteredFiles[idx].item, line: explicitLine };
@@ -306,7 +375,7 @@ export function QuickOpen({
             class="sc-input"
             autoFocus
             value={query}
-            placeholder={`${t(locale, 'quickOpenPlaceholder')}  (@符号 #全仓符号 :跳行 >命令 · ⌘↵分屏)`}
+            placeholder={`${t(locale, 'quickOpenPlaceholder')}  (@符号 #全仓符号 :跳行 >命令 · ${fmtShortcut('Mod+↵')}分屏)`}
             onInput={(e) => {
               setQuery((e.target as HTMLInputElement).value);
               setSelectedIdx(0);
@@ -378,7 +447,7 @@ export function QuickOpen({
             (filteredCmds.length === 0 ? (
               <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>无匹配命令</div>
             ) : (
-              filteredCmds.map(({ item: c, indices }, idx) => (
+              filteredCmds.map(({ item: c, indices, isRecent }, idx) => (
                 <div
                   key={c.id}
                   class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
@@ -386,7 +455,8 @@ export function QuickOpen({
                   onClick={() => commitIdx(idx)}
                 >
                   <span class="tree-row-label">{renderHighlighted(c.label, indices)}</span>
-                  {c.shortcut && <span class="kbd">{c.shortcut}</span>}
+                  {!rawBody && isRecent && <span class="kbd" style={{ fontSize: '9px' }}>最近</span>}
+                  {c.shortcut && <span class="kbd">{fmtShortcut(c.shortcut)}</span>}
                 </div>
               ))
             ))}

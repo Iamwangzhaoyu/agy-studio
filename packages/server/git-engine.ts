@@ -10,6 +10,7 @@ import type {
   GitBlameLineInfo,
   GitChangedFile,
   GitFileStatusCode,
+  GitTagInfo,
   HygieneIssue,
   ProjectSnapshot,
   ProjectTabConfig,
@@ -1218,7 +1219,7 @@ export class GitEngine {
   /**
    * List recent commits in a repository (newest first).
    */
-  async getCommitLog(repoPath: string, limit = 25): Promise<Array<{
+  async getCommitLog(repoPath: string, limit = 25, grep?: string): Promise<Array<{
     hash: string;
     shortHash: string;
     subject: string;
@@ -1230,9 +1231,15 @@ export class GitEngine {
     const realRepo = this.ensureRepoAllowed(repoPath);
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
     const SEP = '\x1f';
+    const args = ['log', '-n', String(safeLimit)];
+    const cleanGrep = grep?.trim();
+    if (cleanGrep) {
+      args.push('--fixed-strings', '-i', `--grep=${cleanGrep}`);
+    }
+    args.push(`--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at${SEP}%P`);
     const res = await execGit({
       cwd: realRepo,
-      args: ['log', `-n`, String(safeLimit), `--format=%H${SEP}%h${SEP}%s${SEP}%an${SEP}%cr${SEP}%at${SEP}%P`],
+      args,
     });
     if (res.code !== 0 || !res.stdout.trim()) return [];
     return res.stdout
@@ -1497,6 +1504,48 @@ export class GitEngine {
         ? ['tag', '-a', '-m', message.trim(), '--', clean, cleanTarget]
         : ['tag', '--', clean, cleanTarget];
       const res = await execGit({ cwd: realRepo, args });
+      return toActionResult(res);
+    });
+  }
+
+  async listTags(repoPath: string): Promise<GitTagInfo[]> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const SEP = '\x1f';
+    const res = await execGit({
+      cwd: realRepo,
+      args: [
+        'for-each-ref',
+        '--sort=-creatordate',
+        `--format=%(refname:short)${SEP}%(objectname)${SEP}%(objectname:short)${SEP}%(objecttype)${SEP}%(contents:subject)${SEP}%(creatordate:relative)`,
+        'refs/tags',
+      ],
+    });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+    return res.stdout
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const [name, commitHash, shortHash, objType, subject, date] = line.split(SEP);
+        return {
+          name: name || '',
+          commitHash: commitHash || '',
+          shortHash: shortHash || (commitHash || '').slice(0, 7),
+          subject: subject || '',
+          date: date || '',
+          isAnnotated: objType === 'tag',
+        };
+      })
+      .filter((t) => Boolean(t.name));
+  }
+
+  async deleteTag(repoPath: string, tagName: string): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const clean = tagName.trim();
+    if (!clean || clean.startsWith('-') || clean.includes('..') || !/^[A-Za-z0-9._/-]+$/.test(clean)) {
+      throw new Error('Invalid tag name');
+    }
+    return this.queue.enqueue(realRepo, async () => {
+      const res = await execGit({ cwd: realRepo, args: ['tag', '-d', '--', clean] });
       return toActionResult(res);
     });
   }

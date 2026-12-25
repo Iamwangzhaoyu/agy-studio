@@ -63,7 +63,18 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
     const appOnlyTools = tools.filter((t) => t.name !== 'open_agy_studio');
     expect(appOnlyTools.length).toBeGreaterThan(20);
     const toolNames = new Set(tools.map((t) => t.name));
-    for (const lspTool of ['agy_lsp_status', 'agy_lsp_install', 'agy_lsp_sync', 'agy_lsp_hover', 'agy_lsp_complete', 'agy_lsp_rename']) {
+    for (const lspTool of [
+      'agy_lsp_status',
+      'agy_lsp_install',
+      'agy_lsp_sync',
+      'agy_lsp_hover',
+      'agy_lsp_complete',
+      'agy_lsp_rename',
+      'agy_lsp_signature_help',
+      'agy_git_tags',
+      'agy_git_delete_tag',
+      'agy_fs_read_binary',
+    ]) {
       expect(toolNames.has(lspTool)).toBe(true);
     }
     for (const t of tools) {

@@ -562,6 +562,14 @@ export function DiffEditor({
     onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
   };
 
+  const handleQuoteHunk = async (h: DiffResult['hunks'][number]) => {
+    const fence = '```';
+    const label = `${fileName} Hunk #${h.index + 1} (L${h.newStart})`;
+    const payload = `File: ${absPath}\n${fence}diff\n${h.header}\n${h.lines.join('\n')}\n${fence}`;
+    const status = await bridge.attachContextPill(label, payload);
+    onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
+  };
+
   handleSaveRef.current = handleSave;
   handleQuoteRightRef.current = handleQuoteRightSelection;
 
@@ -1185,8 +1193,8 @@ export function DiffEditor({
         </div>
       )}
 
-      {/* Hunk-Level Stage / Unstage / Revert Bar */}
-      {!commitHash && !diff.conflicted && diff.hunks.length > 0 && (mode === 'working' || mode === 'staged') && (
+      {/* Hunk-Level Stage / Unstage / Revert / AI Quote Bar */}
+      {!diff.conflicted && diff.hunks.length > 0 && (
         <div class="hunk-bar">
           <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
             Hunks ({diff.hunks.length}):
@@ -1204,10 +1212,21 @@ export function DiffEditor({
                 padding: '1px 5px',
               }}
             >
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)' }}>
+              <span
+                style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)', cursor: 'pointer' }}
+                data-tip={`跳转到修改块 #${h.index + 1} (L${h.newStart})`}
+                onClick={() => scrollToLineBuffered(Math.max(1, h.newStart || h.oldStart || 1), 0.25)}
+              >
                 #{h.index + 1} L{h.newStart}
               </span>
-              {mode === 'working' ? (
+              <button
+                class="tab-icon-btn"
+                data-tip="引用此修改块 (@@ patch) 到 AI 对话"
+                onClick={() => void handleQuoteHunk(h)}
+              >
+                <span style={{ fontSize: '10.5px' }}>📎</span>
+              </button>
+              {!commitHash && mode === 'working' && (
                 <>
                   <button
                     class="tab-icon-btn"
@@ -1232,7 +1251,8 @@ export function DiffEditor({
                     <UndoIcon size={11} />
                   </button>
                 </>
-              ) : (
+              )}
+              {!commitHash && mode === 'staged' && (
                 <button
                   class="tab-icon-btn"
                   data-tip={t(locale, 'hunkUnstage')}

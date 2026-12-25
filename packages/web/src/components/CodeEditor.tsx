@@ -22,6 +22,7 @@ import type {
   Locale,
   LspHoverResult,
   LspRenameResult,
+  LspSignatureHelpResult,
   LspSyncResult,
 } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
@@ -57,6 +58,8 @@ import {
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import { renderMarkdownSafe } from '../utils/markdown';
+import { fmtShortcut } from '../utils/platform';
+import { parseCsvRfc4180, type CsvParseResult } from '../utils/universalFilePreview';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon } from './Icons';
 
@@ -83,6 +86,7 @@ interface Props {
   onCursorChange: (line: number, col: number, lang: string) => void;
   onSelectionStats?: (chars: number, count: number) => void;
   onLineEndingChange?: (eol: 'LF' | 'CRLF') => void;
+  onEditorConfigChange?: (info: { indentSize?: number; fromEditorConfig: boolean } | null) => void;
   onSaved: () => void;
   onOpenDiff?: () => void;
   onOpenSiblingFile?: (absPath: string) => void;
@@ -124,6 +128,7 @@ export function CodeEditor({
   onCursorChange,
   onSelectionStats,
   onLineEndingChange,
+  onEditorConfigChange,
   onSaved,
   onOpenDiff,
   onOpenSiblingFile,
@@ -281,10 +286,30 @@ export function CodeEditor({
   onSelectionStatsRef.current = onSelectionStats;
   const onLineEndingChangeRef = useRef(onLineEndingChange);
   onLineEndingChangeRef.current = onLineEndingChange;
+  const onEditorConfigChangeRef = useRef(onEditorConfigChange);
+  onEditorConfigChangeRef.current = onEditorConfigChange;
+  const lastReportedLineRef = useRef(1);
   const searchHighlightRef = useRef<GlobalSearchHighlightSpec | null>(searchHighlight);
   searchHighlightRef.current = searchHighlight;
   const onClearSearchHighlightRef = useRef(onClearSearchHighlight);
   onClearSearchHighlightRef.current = onClearSearchHighlight;
+
+  // CSV/TSV preview & LSP signatureHelp state
+  const [csvPreviewMode, setCsvPreviewMode] = useState(false);
+  const [csvData, setCsvData] = useState<CsvParseResult | null>(null);
+  const [sigHelp, setSigHelp] = useState<{
+    x: number;
+    y: number;
+    above: boolean;
+    label: string;
+    activeParameter: number;
+    parameters: Array<{ label: string; documentation?: string }>;
+    documentation?: string;
+  } | null>(null);
+  const sigHelpTimerRef = useRef<number | null>(null);
+  const sigHelpSeqRef = useRef(0);
+  const sigHelpOpenRef = useRef(false);
+  sigHelpOpenRef.current = Boolean(sigHelp);
 
   // Interactive Image Viewer state (zoom, fit, pan, rotate, background toggle)
   const [imgFit, setImgFit] = useState(true);
@@ -338,6 +363,40 @@ export function CodeEditor({
 
   const fileName = relPath.split('/').pop() || absPath.split('/').pop() || '';
   const isMarkdown = fileInfo?.language === 'markdown';
+  const isCsv = /\.(csv|tsv)$/i.test(fileName);
+  const csvDelimiter = /\.tsv$/i.test(fileName) ? '\t' : ',';
+  const isJson = fileInfo?.language === 'json' || /\.json$/i.test(fileName);
+
+  const toggleCsvPreview = () => {
+    if (!csvPreviewMode) {
+      const text = viewRef.current ? viewRef.current.state.doc.toString() : (fileInfo?.content ?? '');
+      setCsvData(parseCsvRfc4180(text, { delimiter: csvDelimiter, maxRows: 1000 }));
+      setCsvPreviewMode(true);
+    } else {
+      setCsvPreviewMode(false);
+    }
+  };
+
+  const handleJsonTransform = (mode: 'minify' | 'beautify') => {
+    const view = viewRef.current;
+    if (!view) return;
+    const raw = view.state.doc.toString();
+    try {
+      const parsed = JSON.parse(raw);
+      const next = mode === 'minify'
+        ? JSON.stringify(parsed)
+        : JSON.stringify(parsed, null, settingsRef.current.tabSize || 2) + '\n';
+      if (next !== raw) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: next },
+          selection: { anchor: 0 },
+        });
+      }
+      onToast(mode === 'minify' ? '已压缩 JSON 为单行' : '已美化 JSON 排版', 'success');
+    } catch (err) {
+      onToast(`JSON 解析失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
 
   const flushPendingDraft = () => {
     if (draftTimerRef.current) {
@@ -410,11 +469,17 @@ export function CodeEditor({
       const detectedEol: 'LF' | 'CRLF' = info.content.includes('\r\n') ? 'CRLF' : 'LF';
       lineEndingRef.current = detectedEol;
       onLineEndingChangeRef.current?.(detectedEol);
+      onEditorConfigChangeRef.current?.(
+        info.editorConfig?.indentSize
+          ? { indentSize: info.editorConfig.indentSize, fromEditorConfig: true }
+          : null,
+      );
       const hasDraft = Boolean(info.draft && info.draft.content !== info.content);
       setRecoveredDraft(hasDraft);
       setDirty(hasDraft);
       dirtyRef.current = hasDraft;
       onDirtyChange(hasDraft);
+      lastReportedLineRef.current = 1;
       onCursorChange(1, 1, info.language);
       publishEditorCursor({ line: 1, col: 1, selectionChars: 0, selectionCount: 1 });
       if (info.language === 'markdown') {
@@ -438,6 +503,8 @@ export function CodeEditor({
     lastReloadNonceRef.current = reloadNonce;
     if (!isSameFileReload) {
       setMdMode('edit');
+      setCsvPreviewMode(false);
+      setCsvData(null);
       setImgPreviewMode(false);
       setImgFit(true);
       setImgZoom(1);
@@ -505,7 +572,7 @@ export function CodeEditor({
       return;
     }
     if (dirtyRef.current) {
-      onToast('当前文件存在未保存修改，请先按 ⌘S 保存后再执行跨文件符号重命名', 'info');
+      onToast(`当前文件存在未保存修改，请先按 ${fmtShortcut('⌘S')} 保存后再执行跨文件符号重命名`, 'info');
       return;
     }
     const head = v.state.selection.main.head;
@@ -767,7 +834,7 @@ export function CodeEditor({
     } else {
       onToast(
         locale === 'zh-CN'
-          ? `已复制代码引用 ${info.label}，请直接 ⌘V 粘贴到对话输入框`
+          ? `已复制代码引用 ${info.label}，请直接 ${fmtShortcut('⌘V')} 粘贴到对话输入框`
           : `Copied ${info.label} to clipboard (paste into chat)`,
         'info',
       );
@@ -901,6 +968,7 @@ export function CodeEditor({
     setCrumbMenu(null);
     setSymbolMenu(null);
     setRenameBox(null);
+    setSigHelp(null);
     setSearchRulerMarks([]);
     setStickyScopes([]);
   }, [absPath]);
@@ -1399,6 +1467,10 @@ export function CodeEditor({
             {
               key: 'Escape',
               run: () => {
+                if (sigHelpOpenRef.current) {
+                  setSigHelp(null);
+                  return true;
+                }
                 if (searchHighlightRef.current && onClearSearchHighlightRef.current) {
                   onClearSearchHighlightRef.current();
                   return true;
@@ -1426,6 +1498,88 @@ export function CodeEditor({
                 selectionChars: chars,
                 selectionCount: ranges.length,
               });
+              if (line.number !== lastReportedLineRef.current) {
+                lastReportedLineRef.current = line.number;
+                onCursorChange(line.number, head - line.from + 1, fileInfo.language);
+              }
+
+              // LSP signatureHelp trigger when cursor is inside unclosed `(`
+              if (sigHelpTimerRef.current) {
+                window.clearTimeout(sigHelpTimerRef.current);
+                sigHelpTimerRef.current = null;
+              }
+              if (
+                lspActiveRef.current &&
+                !fileInfo.largeFileMode &&
+                settingsRef.current.lspEnabled !== false &&
+                LSP_SUPPORTED_LANGS.has(fileInfo.language) &&
+                sel.from === sel.to
+              ) {
+                const prefix = line.text.slice(0, head - line.from);
+                let depth = 0;
+                let insideCall = false;
+                for (let ci = prefix.length - 1; ci >= 0; ci--) {
+                  const ch = prefix[ci];
+                  if (ch === ')') depth++;
+                  else if (ch === '(') {
+                    if (depth === 0) {
+                      insideCall = true;
+                      break;
+                    }
+                    depth--;
+                  }
+                }
+                if (insideCall) {
+                  const sigLine = line.number;
+                  const sigCol = head - line.from + 1;
+                  const sigHead = head;
+                  const sigSeq = ++sigHelpSeqRef.current;
+                  sigHelpTimerRef.current = window.setTimeout(() => {
+                    sigHelpTimerRef.current = null;
+                    void bridge
+                      .callTool<LspSignatureHelpResult>('agy_lsp_signature_help', {
+                        absPath,
+                        line: sigLine,
+                        col: sigCol,
+                        workspaceRoot: repoPath,
+                      })
+                      .then((res) => {
+                        if (sigSeq !== sigHelpSeqRef.current || !viewRef.current) return;
+                        if (!res?.found || !res.signatures?.length) {
+                          setSigHelp(null);
+                          return;
+                        }
+                        const sigIdx = Math.min(res.activeSignature ?? 0, res.signatures.length - 1);
+                        const activeSig = res.signatures[Math.max(0, sigIdx)];
+                        const coords = viewRef.current.coordsAtPos(sigHead);
+                        if (!coords || !activeSig) {
+                          setSigHelp(null);
+                          return;
+                        }
+                        const vw = window.innerWidth || 960;
+                        const x = Math.max(10, Math.min(coords.left, vw - 420));
+                        const above = coords.top > 110;
+                        const y = above ? coords.top - 8 : coords.bottom + 8;
+                        setSigHelp({
+                          x,
+                          y,
+                          above,
+                          label: activeSig.label,
+                          activeParameter: res.activeParameter ?? 0,
+                          parameters: activeSig.parameters || [],
+                          documentation: activeSig.documentation,
+                        });
+                      })
+                      .catch(() => {});
+                  }, 180);
+                } else if (sigHelpOpenRef.current) {
+                  sigHelpSeqRef.current++;
+                  setSigHelp(null);
+                }
+              } else if (sigHelpOpenRef.current) {
+                sigHelpSeqRef.current++;
+                setSigHelp(null);
+              }
 
               if (sel.from !== sel.to) {
                 const selectedText = update.state.sliceDoc(sel.from, sel.to);
@@ -1614,6 +1768,7 @@ export function CodeEditor({
     const onEditorScroll = () => {
       setSelectionBubble(null);
       setHoverDef(null);
+      setSigHelp(null);
       computeSticky();
       updateRulerOffset();
       if (mdPreviewRef.current && isMarkdown) {
@@ -1654,6 +1809,7 @@ export function CodeEditor({
       lastMouseCoordsRef.current = null;
       clearCmdHover(view);
       setHoverDef(null);
+      setSigHelp(null);
     };
     const onGutterMouseMove = (e: MouseEvent) => {
       const anchorLn = gutterDragAnchorLineRef.current;
@@ -1833,6 +1989,11 @@ export function CodeEditor({
         window.clearTimeout(hoverTimerRef.current);
         hoverTimerRef.current = null;
       }
+      if (sigHelpTimerRef.current) {
+        window.clearTimeout(sigHelpTimerRef.current);
+        sigHelpTimerRef.current = null;
+      }
+      sigHelpSeqRef.current++;
       if (lintTimerRef.current) {
         window.clearTimeout(lintTimerRef.current);
         lintTimerRef.current = null;
@@ -2081,10 +2242,10 @@ export function CodeEditor({
       <div class="editor-toolbar">
         <div class="breadcrumb" data-tip={absPath}>
           {onNavBack && (
-            <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip="后退 (⌃-)" onClick={onNavBack}>←</button>
+            <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip={`后退 (${fmtShortcut('⌃-')})`} onClick={onNavBack}>←</button>
           )}
           {onNavForward && (
-            <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip="前进 (⌃⇧-)" onClick={onNavForward}>→</button>
+            <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip={`前进 (${fmtShortcut('⌃⇧-')})`} onClick={onNavForward}>→</button>
           )}
           {relPath.split('/').map((seg, i, arr) => {
             const isLast = i === arr.length - 1;
@@ -2175,6 +2336,26 @@ export function CodeEditor({
               <span style={{ fontSize: '10.5px', fontWeight: 600 }}>
                 {mdMode === 'edit' ? '分栏' : mdMode === 'split' ? '纯预' : '</>'}
               </span>
+            </button>
+          )}
+          {isCsv && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
+            <button
+              class={`icon-btn ${csvPreviewMode ? 'active' : ''}`}
+              data-tip={csvPreviewMode ? '返回纯文本编辑' : '切换为 CSV/TSV 表格预览'}
+              onClick={toggleCsvPreview}
+            >
+              <span style={{ fontSize: '10.5px', fontWeight: 600 }}>
+                {csvPreviewMode ? '</>' : '表格'}
+              </span>
+            </button>
+          )}
+          {isJson && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
+            <button
+              class="icon-btn"
+              data-tip="压缩 JSON 为单行 (Minify)"
+              onClick={() => handleJsonTransform('minify')}
+            >
+              <span style={{ fontSize: '10px', fontWeight: 600 }}>压缩</span>
             </button>
           )}
           {fileInfo?.isImage && !fileInfo?.isBinary && (
@@ -2470,7 +2651,10 @@ export function CodeEditor({
           <div class={isMarkdown && mdMode === 'split' ? 'md-split-wrap' : 'cm-host-wrap'} style={{ flex: 1, minHeight: 0, position: 'relative' }}>
             <div
               class={isMarkdown && mdMode === 'split' ? 'md-split-pane' : 'cm-host-wrap'}
-              style={{ display: isMarkdown && mdMode === 'preview' ? 'none' : 'flex', position: 'relative' }}
+              style={{
+                display: (isMarkdown && mdMode === 'preview') || (isCsv && csvPreviewMode) ? 'none' : 'flex',
+                position: 'relative',
+              }}
             >
               {settings.stickyScroll && stickyScopes.length > 0 && !fileInfo.largeFileMode && (
                 <div class="cm-sticky-scroll">
@@ -2505,6 +2689,35 @@ export function CodeEditor({
               )}
               <div ref={hostRef} class="cm-host-wrap" />
             </div>
+            {isCsv && csvPreviewMode && csvData && (
+              <div class="csv-table-wrap">
+                {csvData.truncated && (
+                  <div class="csv-trunc-banner">
+                    当前表格仅渲染前 {csvData.rows.length} 行（共 {csvData.totalRows} 行）以保持流畅
+                  </div>
+                )}
+                <table class="csv-table">
+                  <thead>
+                    <tr>
+                      <th class="csv-rownum">#</th>
+                      {csvData.headers.map((h, i) => (
+                        <th key={i}>{h || `Col ${i + 1}`}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {csvData.rows.map((row, rIdx) => (
+                      <tr key={rIdx}>
+                        <td class="csv-rownum">{rIdx + 1}</td>
+                        {csvData.headers.map((_, cIdx) => (
+                          <td key={cIdx}>{row[cIdx] ?? ''}</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
             {isMarkdown && (mdMode === 'split' || mdMode === 'preview') && (
               <div
                 ref={mdPreviewRef}
@@ -2554,11 +2767,11 @@ export function CodeEditor({
             <button
               type="button"
               class="ed-sel-btn primary"
-              data-tip="将选中代码作为上下文引用附着到 Antigravity 对话 (⌘L)"
+              data-tip={`将选中代码作为上下文引用附着到 Antigravity 对话 (${fmtShortcut('⌘L')})`}
               onClick={() => void handleQuoteSelection()}
             >
               <span>@ 引用到对话</span>
-              <span class="kbd">⌘L</span>
+              <span class="kbd">{fmtShortcut('⌘L')}</span>
             </button>
             <button
               type="button"
@@ -2613,7 +2826,7 @@ export function CodeEditor({
                 }}
               >
                 <span style={{ width: '13px', textAlign: 'center' }}>↗</span>
-                <span>转到定义 (F12 / ⌘+点击)</span>
+                <span>转到定义 (F12 / {fmtShortcut('⌘+点击')})</span>
               </button>
             )}
             {onFindReferences && (
@@ -2668,7 +2881,7 @@ export function CodeEditor({
               }}
             >
               <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
-              <span>引用选中代码到对话 (⌘L)</span>
+              <span>引用选中代码到对话 ({fmtShortcut('⌘L')})</span>
             </button>
             <button
               class="context-menu-item"
@@ -2718,7 +2931,7 @@ export function CodeEditor({
               }}
             >
               <FormatIcon size={13} />
-              <span>格式化文档 (⇧⌥F)</span>
+              <span>格式化文档 ({fmtShortcut('⇧⌥F')})</span>
             </button>
             <button
               class="context-menu-item"
@@ -2741,7 +2954,7 @@ export function CodeEditor({
               }}
             >
               <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>↵</span>
-              <span>合并行 (⌃J)</span>
+              <span>合并行 ({fmtShortcut('⌃J')})</span>
             </button>
             <button
               class="context-menu-item"
@@ -2807,7 +3020,7 @@ export function CodeEditor({
                   }}
                 >
                   <span style={{ width: '13px', textAlign: 'center', fontWeight: 700, fontSize: '10px' }}>L</span>
-                  <span>插入 Turbo Log (⌃⌥L)</span>
+                  <span>插入 Turbo Log ({fmtShortcut('⌃⌥L')})</span>
                 </button>
                 <button
                   class="context-menu-item"
@@ -2853,7 +3066,10 @@ export function CodeEditor({
                   <span class="lsp-badge">LSP</span>
                   <span>类型与文档（点击跳转定义）</span>
                 </div>
-                <div class="def-hover-code">{hoverDef.lspContents.slice(0, 600)}</div>
+                <div
+                  class="def-hover-md"
+                  dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(hoverDef.lspContents.slice(0, 1200)) }}
+                />
               </>
             ) : hoverDef.loc ? (
               <>
@@ -2862,6 +3078,41 @@ export function CodeEditor({
                 {hoverDef.loc.docComment && <div class="def-hover-doc">{hoverDef.loc.docComment}</div>}
               </>
             ) : null}
+          </div>,
+          document.body,
+        )}
+
+      {sigHelp &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="lsp-sig-help"
+            style={
+              sigHelp.above
+                ? { left: `${sigHelp.x}px`, top: `${sigHelp.y}px`, transform: 'translateY(-100%)' }
+                : { left: `${sigHelp.x}px`, top: `${sigHelp.y}px` }
+            }
+          >
+            <div class="lsp-sig-label">
+              {(() => {
+                const activeParam = sigHelp.parameters[sigHelp.activeParameter];
+                if (!activeParam || !activeParam.label) return sigHelp.label;
+                const idx = sigHelp.label.indexOf(activeParam.label);
+                if (idx < 0) return sigHelp.label;
+                return (
+                  <>
+                    <span>{sigHelp.label.slice(0, idx)}</span>
+                    <span class="lsp-sig-active-param">{activeParam.label}</span>
+                    <span>{sigHelp.label.slice(idx + activeParam.label.length)}</span>
+                  </>
+                );
+              })()}
+            </div>
+            {(sigHelp.parameters[sigHelp.activeParameter]?.documentation || sigHelp.documentation) && (
+              <div class="lsp-sig-doc">
+                {(sigHelp.parameters[sigHelp.activeParameter]?.documentation || sigHelp.documentation || '').slice(0, 260)}
+              </div>
+            )}
           </div>,
           document.body,
         )}
@@ -2922,8 +3173,32 @@ export function CodeEditor({
                   }}
                 >
                   <FormatIcon size={13} />
-                  <span>格式化文档 (⇧⌥F)</span>
+                  <span>格式化文档 ({fmtShortcut('⇧⌥F')})</span>
                 </button>
+                {isJson && (
+                  <>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setMoreMenuPos(null);
+                        handleJsonTransform('minify');
+                      }}
+                    >
+                      <span style={{ width: '13px', textAlign: 'center', fontSize: '10px', fontWeight: 700 }}>{'{}'}</span>
+                      <span>JSON 压缩 (Minify)</span>
+                    </button>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setMoreMenuPos(null);
+                        handleJsonTransform('beautify');
+                      }}
+                    >
+                      <span style={{ width: '13px', textAlign: 'center', fontSize: '10px', fontWeight: 700 }}>{'{}'}</span>
+                      <span>JSON 美化 (Beautify)</span>
+                    </button>
+                  </>
+                )}
                 <button
                   class="context-menu-item"
                   onClick={() => {
@@ -2932,7 +3207,7 @@ export function CodeEditor({
                   }}
                 >
                   <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
-                  <span>@ 引用到对话 (⌘L)</span>
+                  <span>@ 引用到对话 ({fmtShortcut('⌘L')})</span>
                 </button>
                 {settings.turboConsoleLog && (
                   <>
@@ -2946,7 +3221,7 @@ export function CodeEditor({
                       }}
                     >
                       <span style={{ width: '13px', textAlign: 'center', fontWeight: 700, fontSize: '10px' }}>L</span>
-                      <span>插入 Turbo Log (⌃⌥L)</span>
+                      <span>插入 Turbo Log ({fmtShortcut('⌃⌥L')})</span>
                     </button>
                     <button
                       class="context-menu-item"

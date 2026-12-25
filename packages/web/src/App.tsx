@@ -41,9 +41,12 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
 import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
+import { UniversalPreview, type ExternalFileData } from './components/UniversalPreview';
 import { WelcomeView } from './components/WelcomeView';
 import type { GlobalSearchHighlightSpec } from './extensions/cursorExtras';
 import { t } from './i18n';
+import { fmtShortcut, isMac } from './utils/platform';
+import { detectFilePreviewCategory, findOwningRepo, isUniversalBinaryExt } from './utils/universalFilePreview';
 
 type PaneId = 'primary' | 'secondary';
 type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center' | null;
@@ -145,7 +148,15 @@ export function App(): JSX.Element {
     gitCommits: CommitLogItem[];
     compareDiff: { title: string; leftText: string; rightText: string } | null;
   } | null>(null);
-  const [searchExportModal, setSearchExportModal] = useState<{ title: string; text: string } | null>(null);
+  const [editorConfigIndent, setEditorConfigIndent] = useState<{ indentSize?: number; fromEditorConfig: boolean } | null>(null);
+  const [activeCursorLine, setActiveCursorLine] = useState<number>(1);
+  const [externalDropOver, setExternalDropOver] = useState(false);
+  const [aiReviewQueue, setAiReviewQueue] = useState<{
+    items: import('@shared/types').AgentActivityItem[];
+    index: number;
+    reviewed: Set<string>;
+  } | null>(null);
+  const expandedDirsByProjectRef = useRef<Record<string, string[]>>({});
 
   // Bottom Integrated Multi-Terminal Dock (supports create / split / close / resize)
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -207,7 +218,6 @@ export function App(): JSX.Element {
     settingsOpen,
     confirmRequest,
     historyModal,
-    searchExportModal,
     addModalOpen,
     defPicker,
     followAi,
@@ -220,7 +230,6 @@ export function App(): JSX.Element {
     settingsOpen,
     confirmRequest,
     historyModal,
-    searchExportModal,
     addModalOpen,
     defPicker,
     followAi,
@@ -402,12 +411,147 @@ export function App(): JSX.Element {
   };
 
   const handleExportSearchResults = (query: string, matches: SearchMatch[]) => {
-    const lines = matches.map((m) => `${m.relPath}:${m.line}:${m.column}: ${m.lineText}`);
-    const header = `# 搜索结果: "${query}" (${matches.length} 条命中)\n\n`;
-    setSearchExportModal({
-      title: `搜索结果导出 · "${query}" (${matches.length})`,
-      text: header + lines.join('\n'),
+    if (!activeProject) return;
+    const shortQ = query.length > 18 ? `${query.slice(0, 18)}…` : query;
+    openEditorTab(
+      activeProject.id,
+      {
+        key: `search-result:${Date.now()}`,
+        kind: 'search-result',
+        absPath: `search://${query}`,
+        relPath: `搜索: ${shortQ}`,
+        fileName: `搜索: ${shortQ}`,
+        searchResultData: { query, matches },
+      },
+      currentRuntime.focusedPane,
+    );
+  };
+
+  const startAiReview = () => {
+    const edited = aiItems.filter((it) => it.action !== 'read');
+    if (edited.length === 0) {
+      showToast('当前没有待审阅的 AI 修改文件', 'info');
+      return;
+    }
+    setAiReviewQueue({ items: edited, index: 0, reviewed: new Set() });
+    const first = edited[0];
+    if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
+  };
+
+  const stepAiReview = (delta: -1 | 1) => {
+    setAiReviewQueue((prev) => {
+      if (!prev || prev.items.length === 0) return null;
+      const nextIdx = (prev.index + delta + prev.items.length) % prev.items.length;
+      const nextItem = prev.items[nextIdx];
+      if (nextItem) void openAiFileRef.current(nextItem.absPath, nextItem.workspacePaths, true);
+      return { ...prev, index: nextIdx };
     });
+  };
+
+  const handleDownloadPreviewFile = (name: string, bytes?: Uint8Array, text?: string, mime = 'application/octet-stream') => {
+    try {
+      const part: BlobPart = bytes ? new Uint8Array(bytes) : (text ?? '');
+      const blob = new Blob([part], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleCopyExternalToProject = async (name: string, bytes?: Uint8Array, text?: string) => {
+    if (!activeProject || !activeProject.roots[0]) {
+      showToast('请先打开或关联一个项目目录', 'info');
+      return;
+    }
+    if (typeof text !== 'string' && bytes) {
+      showToast('二进制文件请使用下载按钮保存到目标目录', 'info');
+      return;
+    }
+    const safeName = name.replace(/[\\/]/g, '_').replace(/^\.+$/, 'untitled');
+    const targetPath = `${activeProject.roots[0].replace(/[\\/]+$/, '')}/${safeName || 'untitled'}`;
+    try {
+      await bridge.callTool('agy_fs_write_file', {
+        absPath: targetPath,
+        content: text ?? '',
+        force: true,
+      });
+      await refreshProjectSnapshot(activeProject.id, true);
+      handleOpenFile(targetPath);
+      showToast(`已复制到项目根目录：${safeName}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleExternalFileDrop = async (fileList: FileList) => {
+    if (!activeProject) {
+      showToast('请先打开一个项目再拖入文件预览', 'info');
+      return;
+    }
+    const files = Array.from(fileList);
+    for (const file of files) {
+      const nativePath = (file as File & { path?: string }).path;
+      if (nativePath && activeProject.roots.some((r) => isPathInside(nativePath, r))) {
+        const matchedRepo = findOwningRepo(
+          nativePath,
+          (currentRuntime.snapshot?.repos ?? []).map((r) => r.repo),
+        );
+        handleOpenFile(nativePath, matchedRepo?.path, matchedRepo?.color);
+        continue;
+      }
+      const category = detectFilePreviewCategory(file.name, file.type);
+      const id = `ext:${Date.now()}:${Math.random().toString(36).slice(2, 7)}:${file.name}`;
+      let text: string | undefined;
+      let bytes: Uint8Array | undefined;
+      let objectUrl: string | undefined;
+      try {
+        if (
+          (category === 'text' || category === 'markdown' || category === 'csv' || category === 'json' || category === 'svg') &&
+          file.size <= 10 * 1024 * 1024
+        ) {
+          text = await file.text();
+        } else {
+          if (file.size <= 50 * 1024 * 1024) {
+            bytes = new Uint8Array(await file.arrayBuffer());
+          }
+          if (category === 'pdf') {
+            // Force application/pdf MIME so a renamed HTML file cannot execute inside iframe
+            objectUrl = URL.createObjectURL(new Blob([file], { type: 'application/pdf' }));
+          } else if (category === 'image' || category === 'audio' || category === 'video') {
+            objectUrl = URL.createObjectURL(file);
+          }
+        }
+        const extData: ExternalFileData = {
+          id,
+          name: file.name,
+          size: file.size,
+          mime: file.type || 'application/octet-stream',
+          category,
+          text,
+          bytes,
+          objectUrl,
+        };
+        openEditorTab(
+          activeProject.id,
+          {
+            key: id,
+            kind: 'external-file',
+            absPath: `external://${file.name}`,
+            relPath: file.name,
+            fileName: file.name,
+            externalFile: extData,
+          },
+          currentRuntime.focusedPane,
+        );
+      } catch (err) {
+        showToast(`无法读取拖入文件 ${file.name}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
+    }
   };
 
   // Sync boot stages into persistent frame-0 glass overlay and smoothly dismiss once ready
@@ -615,15 +759,13 @@ export function App(): JSX.Element {
     });
   }, [activeProject?.id, connected, persisted.projectSessions]);
 
-  // Debounced persist of open edit tabs for active project
-  useEffect(() => {
-    if (!activeProject || !connected) return;
-    const pid = activeProject.id;
-    const editPaths = [...new Set([...currentRuntime.tabs, ...currentRuntime.splitTabs].filter((x) => x.kind === 'edit').map((x) => x.absPath))].slice(0, 20);
+  const scheduleSaveProjectSession = (pid: string) => {
+    const rt = runtimeByProject[pid] ?? emptyRuntime();
+    const editPaths = [...new Set([...rt.tabs, ...rt.splitTabs].filter((x) => x.kind === 'edit').map((x) => x.absPath))].slice(0, 20);
     const curActive =
-      currentRuntime.focusedPane === 'secondary'
-        ? currentRuntime.splitTabs.find((x) => x.key === currentRuntime.splitActiveTabKey)?.absPath ?? null
-        : currentRuntime.tabs.find((x) => x.key === currentRuntime.activeTabKey)?.absPath ?? null;
+      rt.focusedPane === 'secondary'
+        ? rt.splitTabs.find((x) => x.key === rt.splitActiveTabKey)?.absPath ?? null
+        : rt.tabs.find((x) => x.key === rt.activeTabKey)?.absPath ?? null;
     if (sessionSaveTimerRef.current) window.clearTimeout(sessionSaveTimerRef.current);
     sessionSaveTimerRef.current = window.setTimeout(() => {
       void bridge
@@ -631,9 +773,16 @@ export function App(): JSX.Element {
           projectId: pid,
           openPaths: editPaths,
           activePath: curActive,
+          expandedDirs: expandedDirsByProjectRef.current[pid],
         })
         .catch(() => {});
     }, 900);
+  };
+
+  // Debounced persist of open edit tabs for active project
+  useEffect(() => {
+    if (!activeProject || !connected) return;
+    scheduleSaveProjectSession(activeProject.id);
     return () => {
       if (sessionSaveTimerRef.current) window.clearTimeout(sessionSaveTimerRef.current);
     };
@@ -846,12 +995,6 @@ export function App(): JSX.Element {
           setHistoryModal(null);
           return;
         }
-        if (ui.searchExportModal) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setSearchExportModal(null);
-          return;
-        }
         if (
           ui.zenMode &&
           !ui.quickOpenVisible &&
@@ -874,11 +1017,16 @@ export function App(): JSX.Element {
       if (mod && e.altKey && (keyLower === 's' || e.code === 'KeyS')) {
         e.preventDefault();
         setSaveAllNonce((n) => n + 1);
-        showToast('已触发全部保存 (⌥⌘S)', 'success');
+        showToast(`已触发全部保存 (${fmtShortcut('⌥⌘S')})`, 'success');
         return;
       }
 
-      if (mod && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9' && activeProject) {
+      if (
+        ((mod && !e.shiftKey && !e.altKey) || (!isMac && e.altKey && !mod && !e.shiftKey)) &&
+        e.key >= '1' &&
+        e.key <= '9' &&
+        activeProject
+      ) {
         const idx = Number(e.key) - 1;
         const pane = currentRuntime.focusedPane;
         const list = pane === 'secondary' ? currentRuntime.splitTabs : currentRuntime.tabs;
@@ -1067,15 +1215,29 @@ export function App(): JSX.Element {
     });
   };
 
+  const revokeTabObjectUrl = (tab?: OpenEditorTab) => {
+    const url = tab?.externalFile?.objectUrl;
+    if (url) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   const forceCloseEditorTab = (projectId: string, pane: PaneId, key: string) => {
     updateProjectRuntime(projectId, (cur) => {
       if (pane === 'secondary') {
         const idx = cur.splitTabs.findIndex((x) => x.key === key);
         if (idx === -1) return cur;
         const removed = cur.splitTabs[idx];
-        const stack = (closedTabsRef.current[projectId] ||= []);
-        stack.push(removed);
-        if (stack.length > 20) stack.shift();
+        revokeTabObjectUrl(removed);
+        if (removed.kind !== 'external-file') {
+          const stack = (closedTabsRef.current[projectId] ||= []);
+          stack.push(removed);
+          if (stack.length > 20) stack.shift();
+        }
         const nextTabs = cur.splitTabs.filter((x) => x.key !== key);
         const nextActive =
           cur.splitActiveTabKey === key
@@ -1092,9 +1254,12 @@ export function App(): JSX.Element {
       const idx = cur.tabs.findIndex((x) => x.key === key);
       if (idx === -1) return cur;
       const removed = cur.tabs[idx];
-      const stack = (closedTabsRef.current[projectId] ||= []);
-      stack.push(removed);
-      if (stack.length > 20) stack.shift();
+      revokeTabObjectUrl(removed);
+      if (removed.kind !== 'external-file') {
+        const stack = (closedTabsRef.current[projectId] ||= []);
+        stack.push(removed);
+        if (stack.length > 20) stack.shift();
+      }
       const nextTabs = cur.tabs.filter((x) => x.key !== key);
       const nextActive =
         cur.activeTabKey === key ? (nextTabs[Math.max(0, idx - 1)]?.key ?? null) : cur.activeTabKey;
@@ -1162,7 +1327,10 @@ export function App(): JSX.Element {
       const removed = list.filter((tab, idx) => shouldClose(tab, idx));
       if (removed.length === 0) return cur;
       const stack = (closedTabsRef.current[projectId] ||= []);
-      for (const r of removed) stack.push(r);
+      for (const r of removed) {
+        revokeTabObjectUrl(r);
+        if (r.kind !== 'external-file') stack.push(r);
+      }
       if (stack.length > 20) stack.splice(0, stack.length - 20);
       const nextTabs = list.filter((tab, idx) => !shouldClose(tab, idx));
       if (pane === 'secondary') {
@@ -2232,6 +2400,8 @@ export function App(): JSX.Element {
             onReorderTabs={(fromKey, toKey) => reorderEditorTabs(activeProject.id, pane, fromKey, toKey)}
             onBatchClose={(mode, key) => batchCloseEditorTabs(activeProject.id, pane, mode, key)}
             onTogglePin={(key) => togglePinEditorTab(activeProject.id, pane, key)}
+            activeCursorLine={activeCursorLine}
+            onToast={showToast}
             onReveal={() => {
               setSidebarCollapsed(false);
               updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }));
@@ -2258,15 +2428,86 @@ export function App(): JSX.Element {
               {activeProject.name}
             </div>
             <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center' }}>
-              <span><span class="kbd">⌘P</span> 快速打开</span>
-              <span><span class="kbd">⌘⇧F</span> 全局搜索</span>
-              <span><span class="kbd">⌘L</span> 引用选区</span>
-              <span><span class="kbd">⌘B</span> 折叠侧栏</span>
+              <span><span class="kbd">{fmtShortcut('⌘P')}</span> 快速打开</span>
+              <span><span class="kbd">{fmtShortcut('⌘⇧F')}</span> 全局搜索</span>
+              <span><span class="kbd">{fmtShortcut('⌘L')}</span> 引用选区</span>
+              <span><span class="kbd">{fmtShortcut('⌘B')}</span> 折叠侧栏</span>
             </div>
             <div style={{ fontSize: '11.5px', opacity: 0.7 }}>
-              提示：可将左侧文件直接拖拽到此处左/右/上/下边缘实现自定义横/竖分屏
+              提示：可将左侧文件直接拖拽到此处左/右/上/下边缘实现自定义横/竖分屏，或从系统拖入任意文件直接预览
             </div>
           </div>
+        ) : activeTab.kind === 'external-file' && activeTab.externalFile ? (
+          <ErrorBoundary name="文件预览器">
+            <UniversalPreview
+              key={`${pane}:${activeTab.key}`}
+              externalFile={activeTab.externalFile}
+              onCopyToProject={(name, bytes, text) => void handleCopyExternalToProject(name, bytes, text)}
+              onDownload={handleDownloadPreviewFile}
+            />
+          </ErrorBoundary>
+        ) : activeTab.kind === 'search-result' && activeTab.searchResultData ? (
+          <div class="search-result-tab">
+            <div class="search-result-tab-header">
+              <span>
+                搜索结果：<strong>"{activeTab.searchResultData.query}"</strong>（{activeTab.searchResultData.matches.length} 条命中）
+              </span>
+              <button
+                type="button"
+                class="btn-secondary"
+                onClick={async () => {
+                  const data = activeTab.searchResultData!;
+                  const text =
+                    `# 搜索结果: "${data.query}" (${data.matches.length} 条命中)\n\n` +
+                    data.matches.map((m) => `${m.relPath}:${m.line}:${m.column}: ${m.lineText}`).join('\n');
+                  await copyToClipboard(text);
+                  showToast('已复制全部搜索结果', 'success');
+                }}
+              >
+                复制全部
+              </button>
+            </div>
+            <div class="search-result-tab-body">
+              {(() => {
+                const groups = new Map<string, SearchMatch[]>();
+                for (const m of activeTab.searchResultData.matches) {
+                  const list = groups.get(m.absPath) ?? [];
+                  list.push(m);
+                  groups.set(m.absPath, list);
+                }
+                return Array.from(groups.entries()).map(([abs, list]) => (
+                  <div key={abs} class="search-result-group">
+                    <div class="search-result-group-header">
+                      <span>{list[0].relPath}</span>
+                      <span class="kbd">{list.length}</span>
+                    </div>
+                    {list.map((m, idx) => (
+                      <button
+                        key={`${m.line}:${m.column}:${idx}`}
+                        type="button"
+                        class="search-result-line"
+                        onClick={() => {
+                          const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(m.absPath, r.repo.path))?.repo;
+                          handleOpenFile(m.absPath, matchedRepo?.path, matchedRepo?.color, m.line, undefined, undefined, false, m.column);
+                        }}
+                      >
+                        <span class="search-result-ln">{m.line}:{m.column}</span>
+                        <span class="search-result-code">{m.lineText}</span>
+                      </button>
+                    ))}
+                  </div>
+                ));
+              })()}
+            </div>
+          </div>
+        ) : activeTab.kind === 'edit' && isUniversalBinaryExt(activeTab.fileName) ? (
+          <ErrorBoundary name="文件预览器">
+            <UniversalPreview
+              key={`${pane}:${activeTab.key}`}
+              absPath={activeTab.absPath}
+              onDownload={handleDownloadPreviewFile}
+            />
+          </ErrorBoundary>
         ) : activeTab.kind === 'edit' ? (
           <ErrorBoundary name="代码编辑器">
             <CodeEditor
@@ -2287,8 +2528,12 @@ export function App(): JSX.Element {
               settings={settings}
               onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
               onDirtyChange={(dirty) => setTabDirty(activeProject.id, pane, activeTab.key, dirty)}
-              onCursorChange={(_line, _col, lang) => setActiveLang(lang)}
+              onCursorChange={(line, _col, lang) => {
+                setActiveLang(lang);
+                setActiveCursorLine(line);
+              }}
               onLineEndingChange={(eol) => setLineEnding(eol)}
+              onEditorConfigChange={setEditorConfigIndent}
               onOpenSiblingFile={(siblingAbs) =>
                 handleOpenFile(siblingAbs, activeTab.repoPath, activeTab.repoColor, undefined, pane)
               }
@@ -2425,6 +2670,9 @@ export function App(): JSX.Element {
       delete repoBranchesByProjectRef.current[id];
       setRuntimeByProject((prev) => {
         if (!(id in prev)) return prev;
+        const closing = prev[id];
+        for (const t of closing.tabs) revokeTabObjectUrl(t);
+        for (const t of closing.splitTabs) revokeTabObjectUrl(t);
         const next = { ...prev };
         delete next[id];
         return next;
@@ -2435,7 +2683,33 @@ export function App(): JSX.Element {
   };
 
   return (
-    <div class={`agy-shell ${zenMode ? 'zen-mode' : ''}`}>
+    <div
+      class={`agy-shell ${zenMode ? 'zen-mode' : ''}`}
+      onDragOver={(e) => {
+        const isInternal = isInternalDragActive() || Boolean(e.dataTransfer?.types.includes(AGY_DRAG_MIME));
+        if (isInternal) return;
+        if (e.dataTransfer?.types.includes('Files')) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+          if (!externalDropOver) setExternalDropOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setExternalDropOver(false);
+      }}
+      onDrop={(e) => {
+        const isInternal = isInternalDragActive() || Boolean(e.dataTransfer?.types.includes(AGY_DRAG_MIME));
+        if (isInternal) return;
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          setExternalDropOver(false);
+          void handleExternalFileDrop(e.dataTransfer.files);
+        } else {
+          setExternalDropOver(false);
+        }
+      }}
+    >
       <ProjectTabs
         locale={locale}
         isDark={isDark}
@@ -2451,6 +2725,7 @@ export function App(): JSX.Element {
           const matched = aiItems.find((x) => x.absPath === abs);
           void openAiFileRef.current(abs, matched?.workspacePaths, false);
         }}
+        onStartAiReview={startAiReview}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onToggleTerminal={() => void handleToggleTerminalPanel()}
         onToggleThemeReveal={handleToggleThemeReveal}
@@ -2615,6 +2890,12 @@ export function App(): JSX.Element {
                     initialRootDirs={currentRuntime.initialRootDirs}
                     activeFilePath={focusedTab?.absPath ?? null}
                     autoReveal={settings.autoRevealFile}
+                    compactFolders={settings.compactFolders !== false}
+                    initialExpandedDirs={persisted.projectSessions?.[activeProject.id]?.expandedDirs}
+                    onExpandedDirsChange={(dirs) => {
+                      expandedDirsByProjectRef.current[activeProject.id] = dirs;
+                      scheduleSaveProjectSession(activeProject.id);
+                    }}
                     revealSignal={revealSignal}
                     onOpenFile={(abs, rp, color, opts) =>
                       handleOpenFile(abs, rp, color, undefined, undefined, undefined, opts?.preview)
@@ -2753,6 +3034,69 @@ export function App(): JSX.Element {
 
           {/* Right Column: Multi-file Drag-to-Split Editor Stage + Optional Bottom Multi-Terminal Dock */}
           <div class="editor-main-column">
+            {aiReviewQueue && aiReviewQueue.items.length > 0 && (
+              <div class="ai-review-bar">
+                <span class="ai-review-badge">
+                  AI 审阅: {aiReviewQueue.index + 1}/{aiReviewQueue.items.length}
+                </span>
+                <span class="ai-review-file" title={aiReviewQueue.items[aiReviewQueue.index]?.absPath}>
+                  {aiReviewQueue.items[aiReviewQueue.index]?.absPath.split(/[\\/]/).pop()}
+                  {aiReviewQueue.reviewed.has(aiReviewQueue.items[aiReviewQueue.index]?.absPath) && ' ✓ 已审阅'}
+                </span>
+                <div class="ai-review-actions">
+                  <button
+                    type="button"
+                    class="btn-secondary"
+                    style={{ height: '20px', fontSize: '11px', padding: '0 6px' }}
+                    disabled={aiReviewQueue.items.length <= 1}
+                    onClick={() => stepAiReview(-1)}
+                  >
+                    上一个
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-secondary"
+                    style={{ height: '20px', fontSize: '11px', padding: '0 6px' }}
+                    disabled={aiReviewQueue.items.length <= 1}
+                    onClick={() => stepAiReview(1)}
+                  >
+                    下一个
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-primary"
+                    style={{ height: '20px', fontSize: '11px', padding: '0 7px' }}
+                    onClick={() => {
+                      const curItem = aiReviewQueue.items[aiReviewQueue.index];
+                      if (!curItem) return;
+                      const nextReviewed = new Set(aiReviewQueue.reviewed);
+                      nextReviewed.add(curItem.absPath);
+                      setViewedPaths((prev) => new Set(prev).add(curItem.absPath));
+                      if (nextReviewed.size >= aiReviewQueue.items.length) {
+                        setAiReviewQueue(null);
+                        showToast(`已完成全部 ${aiReviewQueue.items.length} 个 AI 改动文件的审阅`, 'success');
+                        return;
+                      }
+                      const nextIdx = (aiReviewQueue.index + 1) % aiReviewQueue.items.length;
+                      setAiReviewQueue({ ...aiReviewQueue, index: nextIdx, reviewed: nextReviewed });
+                      const nextItem = aiReviewQueue.items[nextIdx];
+                      if (nextItem) void openAiFileRef.current(nextItem.absPath, nextItem.workspacePaths, true);
+                    }}
+                  >
+                    标记已审阅
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    style={{ width: '20px', height: '20px' }}
+                    data-tip="退出 AI 审阅模式"
+                    onClick={() => setAiReviewQueue(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
             <main
               ref={splitContainerRef}
               class={`editor-split-container ${currentRuntime.splitDirection}`}
@@ -2816,6 +3160,14 @@ export function App(): JSX.Element {
                           const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
                           handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
                         }}
+                        onSendToAI={async (prompt) => {
+                          const status = await bridge.sendMessageToAI(prompt, false);
+                          showToast(
+                            status === 'sent' ? '已将报错上下文发送给 AI 修复' : '已复制报错上下文到剪贴板',
+                            'success',
+                          );
+                        }}
+                        onToast={showToast}
                       />
                     ) : bottomTab === 'output' ? (
                       <OutputPanel onToast={showToast} />
@@ -2870,6 +3222,7 @@ export function App(): JSX.Element {
         connected={connected}
         lspStatus={focusedTab?.kind === 'edit' ? lspStatus : undefined}
         tabSize={settings.tabSize}
+        editorConfigIndent={Boolean(focusedTab?.kind === 'edit' && editorConfigIndent?.fromEditorConfig)}
         wordWrap={settings.wordWrap}
         contextPills={contextPills}
         onToggleProblems={() => openBottomTab('problems')}
@@ -2949,44 +3302,45 @@ export function App(): JSX.Element {
         <QuickOpen
           locale={locale}
           projectId={activeProject.id}
+          projectRev={currentRuntime.snapshot?.rev ?? ''}
           activeFilePath={currentRuntime.focusedPane === 'secondary'
             ? currentRuntime.splitTabs.find((x) => x.key === currentRuntime.splitActiveTabKey)?.absPath
             : currentRuntime.tabs.find((x) => x.key === currentRuntime.activeTabKey)?.absPath}
           mruPaths={mruPathsByProjectRef.current[activeProject.id] || []}
           initialPrefix={quickOpenPrefix}
           commands={[
-            { id: 'save-all', label: '全部保存 (Save All)', shortcut: '⌥⌘S', run: () => { setSaveAllNonce((n) => n + 1); showToast('已触发全部保存', 'success'); } },
-            { id: 'format', label: '格式化当前文档 (Format Document)', shortcut: '⇧⌥F', run: () => setEditorAction({ type: 'format', nonce: Date.now() }) },
+            { id: 'save-all', label: '全部保存 (Save All)', shortcut: fmtShortcut('⌥⌘S'), run: () => { setSaveAllNonce((n) => n + 1); showToast('已触发全部保存', 'success'); } },
+            { id: 'format', label: '格式化当前文档 (Format Document)', shortcut: fmtShortcut('⇧⌥F'), run: () => setEditorAction({ type: 'format', nonce: Date.now() }) },
             { id: 'rename', label: '重命名符号 (Rename Symbol)', shortcut: 'F2', run: () => setEditorAction({ type: 'rename', nonce: Date.now() }) },
             { id: 'files', label: '显示文件资源管理器', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'files' })); } },
-            { id: 'search', label: '全局搜索 (Search)', shortcut: '⌘⇧F', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
-            { id: 'changes', label: '源代码管理 (Git)', shortcut: '⌘⇧G', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
-            { id: 'sidebar', label: '折叠/展开侧边栏', shortcut: '⌘B', run: () => setSidebarCollapsed((v) => !v) },
-            { id: 'term', label: '切换底部终端', shortcut: '⌘`', run: () => void handleToggleTerminalPanel() },
-            { id: 'problems-panel', label: '切换问题面板 (Problems)', shortcut: '⌘⇧M', run: () => openBottomTab('problems') },
-            { id: 'output-panel', label: '切换输出日志面板 (Output)', shortcut: '⌘⇧U', run: () => openBottomTab('output') },
+            { id: 'search', label: '全局搜索 (Search)', shortcut: fmtShortcut('⌘⇧F'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
+            { id: 'changes', label: '源代码管理 (Git)', shortcut: fmtShortcut('⌘⇧G'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
+            { id: 'sidebar', label: '折叠/展开侧边栏', shortcut: fmtShortcut('⌘B'), run: () => setSidebarCollapsed((v) => !v) },
+            { id: 'term', label: '切换底部终端', shortcut: fmtShortcut('⌘`'), run: () => void handleToggleTerminalPanel() },
+            { id: 'problems-panel', label: '切换问题面板 (Problems)', shortcut: fmtShortcut('⌘⇧M'), run: () => openBottomTab('problems') },
+            { id: 'output-panel', label: '切换输出日志面板 (Output)', shortcut: fmtShortcut('⌘⇧U'), run: () => openBottomTab('output') },
             { id: 'term-new', label: '新建集成终端', run: () => void handleOpenTerminal(activeProject.roots[0]) },
             { id: 'term-max', label: terminalMaximized ? '还原底部终端高度' : '最大化底部终端', run: () => { setTerminalOpen(true); setTerminalMaximized((v) => !v); } },
             { id: 'term-ext', label: '在外部终端 (iTerm2) 打开项目', run: () => void handleOpenExternalTerminal(activeProject.roots[0]) },
             { id: 'split-h', label: '向右分屏当前标签', run: () => splitActiveTab(activeProject.id, currentRuntime.focusedPane, 'horizontal') },
             { id: 'split-v', label: '向下分屏当前标签', run: () => splitActiveTab(activeProject.id, currentRuntime.focusedPane, 'vertical') },
-            { id: 'reopen-tab', label: '恢复最近关闭的标签页', shortcut: '⌘⇧T', run: () => { const last = closedTabsRef.current[activeProject.id]?.pop(); if (last) openEditorTab(activeProject.id, { ...last, dirty: false }); } },
+            { id: 'reopen-tab', label: '恢复最近关闭的标签页', shortcut: fmtShortcut('⌘⇧T'), run: () => { const last = closedTabsRef.current[activeProject.id]?.pop(); if (last) openEditorTab(activeProject.id, { ...last, dirty: false }); } },
             { id: 'close-saved', label: '关闭所有已保存标签页', run: () => batchCloseEditorTabs(activeProject.id, currentRuntime.focusedPane, 'saved', '') },
-            { id: 'fold-all', label: '折叠全部代码块 (Fold All)', shortcut: '⌘K ⌘0', run: () => setEditorAction({ type: 'foldAll', nonce: Date.now() }) },
-            { id: 'unfold-all', label: '展开全部代码块 (Unfold All)', shortcut: '⌘K ⌘J', run: () => setEditorAction({ type: 'unfoldAll', nonce: Date.now() }) },
+            { id: 'fold-all', label: '折叠全部代码块 (Fold All)', shortcut: fmtShortcut('⌘K ⌘0'), run: () => setEditorAction({ type: 'foldAll', nonce: Date.now() }) },
+            { id: 'unfold-all', label: '展开全部代码块 (Unfold All)', shortcut: fmtShortcut('⌘K ⌘J'), run: () => setEditorAction({ type: 'unfoldAll', nonce: Date.now() }) },
             { id: 'case-upper', label: '选区转大写 (UPPERCASE)', run: () => setEditorAction({ type: 'upper', nonce: Date.now() }) },
             { id: 'case-lower', label: '选区转小写 (lowercase)', run: () => setEditorAction({ type: 'lower', nonce: Date.now() }) },
             { id: 'case-camel', label: 'camelCase ↔ snake_case 互转', run: () => setEditorAction({ type: 'camelSnake', nonce: Date.now() }) },
             { id: 'sort-lines', label: '按字典序排列选中行 (Sort Lines)', run: () => setEditorAction({ type: 'sortLines', nonce: Date.now() }) },
             { id: 'dedup-lines', label: '删除重复行 (Deduplicate Lines)', run: () => setEditorAction({ type: 'dedupLines', nonce: Date.now() }) },
-            { id: 'join-lines', label: '合并选中行 (Join Lines)', shortcut: '⌃J', run: () => setEditorAction({ type: 'joinLines', nonce: Date.now() }) },
+            { id: 'join-lines', label: '合并选中行 (Join Lines)', shortcut: fmtShortcut('⌃J'), run: () => setEditorAction({ type: 'joinLines', nonce: Date.now() }) },
             { id: 'wrap', label: settings.wordWrap ? '关闭自动换行' : '开启自动换行', run: () => void handleUpdateSettings({ wordWrap: !settings.wordWrap }) },
             { id: 'sticky', label: settings.stickyScroll ? '关闭代码吸顶 (Sticky Scroll)' : '开启代码吸顶 (Sticky Scroll)', run: () => void handleUpdateSettings({ stickyScroll: !settings.stickyScroll }) },
             { id: 'autosave', label: settings.autoSave ? '关闭自动保存' : '开启自动保存', run: () => void handleUpdateSettings({ autoSave: !settings.autoSave }) },
             { id: 'theme-toggle', label: isDark ? '切换浅色主题' : '切换深色主题', run: () => void handleUpdateSettings({ theme: isDark ? 'light' : 'dark', syntaxTheme: isDark ? 'github-light-default' : 'github-dark-default' }) },
             { id: 'refresh-git', label: '刷新项目目录与 Git 状态', run: () => void refreshProjectSnapshot(activeProject.id, true, { notifyBranchChange: true }) },
-            { id: 'zen-mode', label: zenMode ? '退出禅模式 (Exit Zen Mode)' : '切换禅模式 (Toggle Zen Mode)', shortcut: '⌘K Z', run: () => setZenMode((v) => !v) },
-            { id: 'ws-symbols', label: '搜索工作区符号 (#symbol)', shortcut: '⌘T', run: () => { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } },
+            { id: 'zen-mode', label: zenMode ? '退出禅模式 (Exit Zen Mode)' : '切换禅模式 (Toggle Zen Mode)', shortcut: fmtShortcut('⌘K Z'), run: () => setZenMode((v) => !v) },
+            { id: 'ws-symbols', label: '搜索工作区符号 (#symbol)', shortcut: fmtShortcut('⌘T'), run: () => { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } },
             { id: 'settings', label: '打开设置抽屉', run: () => setSettingsOpen(true) },
           ]}
           onClose={() => setQuickOpenVisible(false)}
@@ -3369,44 +3723,11 @@ export function App(): JSX.Element {
         </div>
       )}
 
-      {searchExportModal && (
-        <div class="modal-backdrop" onClick={() => setSearchExportModal(null)}>
-          <div
-            class="modal-card"
-            style={{ width: 'min(760px, 92vw)', maxHeight: '82vh', display: 'flex', flexDirection: 'column', gap: 10 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <strong style={{ fontSize: '13.5px' }}>{searchExportModal.title}</strong>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  type="button"
-                  class="btn-ghost"
-                  onClick={async () => {
-                    await copyToClipboard(searchExportModal.text);
-                    showToast('已复制搜索结果', 'success');
-                  }}
-                >
-                  复制全部
-                </button>
-                <button type="button" class="btn-ghost" onClick={() => setSearchExportModal(null)}>✕</button>
-              </div>
-            </div>
-            <pre
-              style={{
-                margin: 0,
-                padding: 10,
-                border: '1px solid var(--border)',
-                borderRadius: 6,
-                overflow: 'auto',
-                flex: 1,
-                fontSize: '11.5px',
-                fontFamily: 'var(--font-mono)',
-                whiteSpace: 'pre-wrap',
-              }}
-            >
-              {searchExportModal.text}
-            </pre>
+      {externalDropOver && (
+        <div class="external-drop-overlay">
+          <div class="external-drop-card">
+            <div class="external-drop-title">松开以预览 / 编辑拖入的文件</div>
+            <div class="external-drop-sub">支持多文件：代码、PDF、图片、音频、视频、字体、ZIP、Office 文档及任意二进制 Hex 检视</div>
           </div>
         </div>
       )}

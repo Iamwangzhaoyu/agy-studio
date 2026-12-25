@@ -3,6 +3,7 @@ import type { JSX } from 'preact';
 import type { GlobalSearchMatchContext, Locale, SearchMatch, SearchResult } from '@shared/types';
 import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
+import { computeVirtualWindow } from '../utils/universalFilePreview';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import {
   BookOpenIcon,
@@ -82,6 +83,18 @@ export function SearchPanel({
   onToast,
 }: Props): JSX.Element {
   const queryRef = useRef<HTMLTextAreaElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(500);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    setViewportH(el.clientHeight || 500);
+    const ro = new ResizeObserver(() => setViewportH(el.clientHeight || 500));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const [query, setQuery] = useState('');
   const [replaceText, setReplaceText] = useState('');
@@ -718,93 +731,130 @@ export function SearchPanel({
         )}
       </div>
 
-      <div class="sidebar-scroll" tabIndex={0} onKeyDown={handleListKeyDown}>
+      <div
+        ref={scrollRef}
+        class="sidebar-scroll"
+        tabIndex={0}
+        onKeyDown={handleListKeyDown}
+        onScroll={(e) => setScrollTop((e.currentTarget as HTMLDivElement).scrollTop)}
+      >
         {result && allFileKeys.length === 0 && (
           <div class="empty-editor" style={{ padding: '20px' }}>
             {t(locale, 'noMatches')}
           </div>
         )}
 
-        {[...grouped.entries()].map(([absPath, matches]) => {
-          const first = matches[0];
-          const base = first.relPath.split('/').pop() || first.relPath;
-          const isCollapsed = !!collapsedFiles[absPath];
+        {(() => {
+          type FlatSearchRow =
+            | { kind: 'file'; absPath: string; matches: SearchMatch[] }
+            | { kind: 'match'; absPath: string; match: SearchMatch; idx: number };
+          const flatRows: FlatSearchRow[] = [];
+          for (const [absPath, matches] of grouped.entries()) {
+            flatRows.push({ kind: 'file', absPath, matches });
+            if (!collapsedFiles[absPath]) {
+              matches.forEach((match, idx) => flatRows.push({ kind: 'match', absPath, match, idx }));
+            }
+          }
+          const useVirtual = flatRows.length > 120;
+          const win = useVirtual
+            ? computeVirtualWindow({
+                totalCount: flatRows.length,
+                scrollTop,
+                viewportHeight: viewportH,
+                rowHeight: 24,
+                overscan: 15,
+                threshold: 120,
+              })
+            : { virtualized: false, startIndex: 0, endIndex: flatRows.length, topSpacer: 0, bottomSpacer: 0 };
+          const slice = flatRows.slice(win.startIndex, win.endIndex);
 
-          return (
-            <div key={absPath} style={{ marginBottom: '2px' }}>
+          const renderRow = (row: FlatSearchRow) => {
+            if (row.kind === 'file') {
+              const first = row.matches[0];
+              const base = first.relPath.split('/').pop() || first.relPath;
+              const isCollapsed = !!collapsedFiles[row.absPath];
+              return (
+                <div
+                  key={`f:${row.absPath}`}
+                  class="tree-row"
+                  style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)', height: '24px' }}
+                  onClick={() =>
+                    setCollapsedFiles((prev) => ({ ...prev, [row.absPath]: !prev[row.absPath] }))
+                  }
+                >
+                  <ChevronIcon open={!isCollapsed} />
+                  <span class="repo-dot" style={{ background: first.repoColor }} />
+                  <FileIcon name={base} />
+                  <span class="tree-row-label" data-tip={`${first.repoName}/${first.relPath}`}>
+                    {base} <span class="tree-row-sub">{first.repoName}/{first.relPath}</span>
+                  </span>
+                  <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
+                    {showReplace && (
+                      <button
+                        class="tab-icon-btn"
+                        data-tip={t(locale, 'replaceFileBtn')}
+                        onClick={() => requestReplaceFiles([row.absPath])}
+                      >
+                        <ReplaceIcon size={12} />
+                      </button>
+                    )}
+                    <button
+                      class="tab-icon-btn"
+                      data-tip="从结果列表中隐藏此文件"
+                      onClick={() => setDismissedFiles((prev) => ({ ...prev, [row.absPath]: true }))}
+                    >
+                      <XIcon size={11} />
+                    </button>
+                  </span>
+                  <span class="project-tab-badge">{row.matches.length}</span>
+                </div>
+              );
+            }
+            const m = row.match;
+            const mk = matchKey(m);
+            const isSel = selectedKey === mk;
+            return (
               <div
-                class="tree-row"
-                style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)' }}
-                onClick={() =>
-                  setCollapsedFiles((prev) => ({ ...prev, [absPath]: !prev[absPath] }))
-                }
+                key={`m:${row.absPath}:${m.line}:${m.column}:${row.idx}`}
+                class={`tree-row search-match-row ${isSel ? 'selected' : ''}`}
+                style={{ paddingLeft: '24px', fontFamily: 'var(--font-mono)', fontSize: '11.5px', height: '24px' }}
+                onClick={() => emitOpenMatch(m)}
               >
-                <ChevronIcon open={!isCollapsed} />
-                <span class="repo-dot" style={{ background: first.repoColor }} />
-                <FileIcon name={base} />
-                <span class="tree-row-label" data-tip={`${first.repoName}/${first.relPath}`}>
-                  {base} <span class="tree-row-sub">{first.repoName}/{first.relPath}</span>
+                <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
+                  {m.line}:
                 </span>
+                {renderHighlightedLine(m)}
                 <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
                   {showReplace && (
                     <button
                       class="tab-icon-btn"
-                      data-tip={t(locale, 'replaceFileBtn')}
-                      onClick={() => requestReplaceFiles([absPath])}
+                      data-tip="替换此匹配项"
+                      onClick={() => void handleReplaceSingle(m)}
                     >
-                      <ReplaceIcon size={12} />
+                      <ReplaceIcon size={11} />
                     </button>
                   )}
                   <button
                     class="tab-icon-btn"
-                    data-tip="从结果列表中隐藏此文件"
-                    onClick={() => setDismissedFiles((prev) => ({ ...prev, [absPath]: true }))}
+                    data-tip="排除此匹配项"
+                    onClick={() => setDismissedMatches((prev) => ({ ...prev, [mk]: true }))}
                   >
-                    <XIcon size={11} />
+                    <XIcon size={10} />
                   </button>
                 </span>
-                <span class="project-tab-badge">{matches.length}</span>
               </div>
+            );
+          };
 
-              {!isCollapsed &&
-                matches.map((m, idx) => {
-                  const mk = matchKey(m);
-                  const isSel = selectedKey === mk;
-                  return (
-                    <div
-                      key={`${m.line}:${m.column}:${idx}`}
-                      class={`tree-row search-match-row ${isSel ? 'selected' : ''}`}
-                      style={{ paddingLeft: '24px', fontFamily: 'var(--font-mono)', fontSize: '11.5px' }}
-                      onClick={() => emitOpenMatch(m)}
-                    >
-                      <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
-                        {m.line}:
-                      </span>
-                      {renderHighlightedLine(m)}
-                      <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-                        {showReplace && (
-                          <button
-                            class="tab-icon-btn"
-                            data-tip="替换此匹配项"
-                            onClick={() => void handleReplaceSingle(m)}
-                          >
-                            <ReplaceIcon size={11} />
-                          </button>
-                        )}
-                        <button
-                          class="tab-icon-btn"
-                          data-tip="排除此匹配项"
-                          onClick={() => setDismissedMatches((prev) => ({ ...prev, [mk]: true }))}
-                        >
-                          <XIcon size={10} />
-                        </button>
-                      </span>
-                    </div>
-                  );
-                })}
+          if (!useVirtual) return slice.map(renderRow);
+          return (
+            <div>
+              {win.topSpacer > 0 && <div style={{ height: `${win.topSpacer}px` }} />}
+              {slice.map(renderRow)}
+              {win.bottomSpacer > 0 && <div style={{ height: `${win.bottomSpacer}px` }} />}
             </div>
           );
-        })}
+        })()}
       </div>
     </>
   );

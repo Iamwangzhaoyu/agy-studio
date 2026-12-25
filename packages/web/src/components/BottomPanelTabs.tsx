@@ -78,11 +78,61 @@ export function BottomPanelTabs({
 export function ProblemsPanel({
   diagnosticsByFile,
   onJumpToProblem,
+  onSendToAI,
+  onToast,
 }: {
   diagnosticsByFile: Record<string, FileDiagnosticsGroup>;
   onJumpToProblem: (absPath: string, line: number, col: number) => void;
+  onSendToAI?: (prompt: string) => void;
+  onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }): JSX.Element {
   const [onlyErrors, setOnlyErrors] = useState(false);
+  const [sendingKey, setSendingKey] = useState<string | null>(null);
+
+  const sendDiagnosticsToAI = async (key: string, absPath: string, relPath: string, diags: EditorDiagnostic[]) => {
+    if (diags.length === 0) return;
+    setSendingKey(key);
+    try {
+      const linesNums = diags.map((d) => Math.max(1, d.line));
+      const minLine = Math.min(...linesNums);
+      const maxLine = Math.max(...linesNums);
+      const startLine = Math.max(1, minLine - 7);
+      const endLine = Math.min(minLine + 20, maxLine + 8);
+      let snippet = '';
+      try {
+        const res = await bridge.callTool<{ file?: { content?: string }; content?: string }>('agy_fs_read_file', { absPath });
+        const content = res.file?.content ?? res.content ?? '';
+        if (content) {
+          const allLines = content.split(/\r?\n/);
+          snippet = allLines
+            .slice(startLine - 1, endLine)
+            .map((text, idx) => `${startLine + idx}: ${text}`)
+            .join('\n');
+        }
+      } catch {
+        // fallback without code snippet if unreadable
+      }
+      const diagLines = diags
+        .map((d) => `- [${d.severity.toUpperCase()}] L${d.line}:${d.col || 1}${d.source ? ` (${d.source})` : ''}: ${d.message}`)
+        .join('\n');
+      const fence = '```';
+      const prompt = [
+        `请帮我修复文件 ${relPath} (${absPath}) 中的以下诊断问题：`,
+        diagLines,
+        snippet ? `\n相关代码上下文 (L${startLine}-L${endLine})：\n${fence}\n${snippet}\n${fence}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      if (onSendToAI) {
+        onSendToAI(prompt);
+      } else {
+        const st = await bridge.sendMessageToAI(prompt, false);
+        onToast?.(st === 'sent' ? '已发送诊断给 AI 修复' : '已复制诊断内容到剪贴板', 'success');
+      }
+    } finally {
+      setSendingKey(null);
+    }
+  };
 
   const groups = Object.values(diagnosticsByFile)
     .map((g) => ({
@@ -130,23 +180,51 @@ export function ProblemsPanel({
               <div class="problem-file-header">
                 <span>{g.relPath}</span>
                 <span class="kbd" style={{ fontSize: '9.5px' }}>{g.diagnostics.length}</span>
-              </div>
-              {g.diagnostics.map((d, idx) => (
-                <div
-                  key={`${g.absPath}:${d.line}:${d.col}:${idx}`}
-                  class="problem-row"
-                  onClick={() => onJumpToProblem(g.absPath, d.line, d.col || 1)}
+                <button
+                  type="button"
+                  class="ai-pill-btn"
+                  style={{ marginLeft: 'auto', height: '18px', fontSize: '10px', padding: '0 6px' }}
+                  disabled={sendingKey === `file:${g.absPath}`}
+                  data-tip="将该文件全部诊断与上下文发给 AI 修复"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void sendDiagnosticsToAI(`file:${g.absPath}`, g.absPath, g.relPath, g.diagnostics);
+                  }}
                 >
-                  <span class={`problem-sev ${d.severity}`}>
-                    {d.severity === 'error' ? '✖' : '⚠'}
-                  </span>
-                  <span class="problem-msg">{d.message}</span>
-                  {d.source && <span class="problem-src">{d.source}</span>}
-                  <span class="problem-pos">
-                    {d.line}:{d.col || 1}
-                  </span>
-                </div>
-              ))}
+                  🤖 发给 AI 修复
+                </button>
+              </div>
+              {g.diagnostics.map((d, idx) => {
+                const rowKey = `diag:${g.absPath}:${d.line}:${d.col}:${idx}`;
+                return (
+                  <div
+                    key={rowKey}
+                    class="problem-row"
+                    onClick={() => onJumpToProblem(g.absPath, d.line, d.col || 1)}
+                  >
+                    <span class={`problem-sev ${d.severity}`}>
+                      {d.severity === 'error' ? '✖' : '⚠'}
+                    </span>
+                    <span class="problem-msg">{d.message}</span>
+                    {d.source && <span class="problem-src">{d.source}</span>}
+                    <span class="problem-pos">
+                      {d.line}:{d.col || 1}
+                    </span>
+                    <button
+                      type="button"
+                      class="tab-icon-btn problem-ai-btn"
+                      disabled={sendingKey === rowKey}
+                      data-tip="将此条报错与上下 15 行代码发给 AI 修复"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void sendDiagnosticsToAI(rowKey, g.absPath, g.relPath, [d]);
+                      }}
+                    >
+                      🤖
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           ))
         )}

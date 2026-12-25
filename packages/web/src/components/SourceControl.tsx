@@ -8,6 +8,7 @@ import type {
   CommitLogItem,
   GitActionResult,
   GitChangedFile,
+  GitTagInfo,
   HygieneIssue,
   Locale,
   ProjectSnapshot,
@@ -136,7 +137,10 @@ export function SourceControl({
 
   const [openHistoryRepos, setOpenHistoryRepos] = useState<Record<string, boolean>>({});
   const [commitsByRepo, setCommitsByRepo] = useState<Record<string, CommitLogItem[]>>({});
+  const [commitFilterByRepo, setCommitFilterByRepo] = useState<Record<string, string>>({});
   const [expandedCommitFiles, setExpandedCommitFiles] = useState<Record<string, CommitFileChange[]>>({});
+  const [openTagsRepos, setOpenTagsRepos] = useState<Record<string, boolean>>({});
+  const [tagsByRepo, setTagsByRepo] = useState<Record<string, GitTagInfo[]>>({});
 
   const branchReqSeqRef = useRef(0);
   const compareSeqRef = useRef(0);
@@ -189,7 +193,9 @@ export function SourceControl({
     setPendingHygiene(null);
     setStashesByRepo({});
     setCommitsByRepo({});
+    setCommitFilterByRepo({});
     setExpandedCommitFiles({});
+    setTagsByRepo({});
   }, [snapshot?.project.id]);
 
   useEffect(() => {
@@ -222,10 +228,24 @@ export function SourceControl({
     }
   };
 
-  const loadCommitHistory = async (repoPath: string) => {
+  const loadCommitHistory = async (repoPath: string, grep?: string) => {
     try {
-      const res = await bridge.callTool<{ commits: CommitLogItem[] }>('agy_git_log', { repoPath, limit: 20 });
+      const q = (grep ?? commitFilterByRepo[repoPath] ?? '').trim();
+      const res = await bridge.callTool<{ commits: CommitLogItem[] }>('agy_git_log', {
+        repoPath,
+        limit: q ? 50 : 25,
+        ...(q ? { grep: q } : {}),
+      });
       setCommitsByRepo((prev) => ({ ...prev, [repoPath]: res.commits || [] }));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const loadTags = async (repoPath: string) => {
+    try {
+      const res = await bridge.callTool<{ tags: GitTagInfo[] }>('agy_git_tags', { repoPath });
+      setTagsByRepo((prev) => ({ ...prev, [repoPath]: res.tags || [] }));
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -1368,10 +1388,40 @@ export function SourceControl({
                           </div>
                           {historyOpen && (
                             <div style={{ paddingBottom: '4px' }}>
+                              <div style={{ padding: '2px 8px 4px', display: 'flex', gap: '4px' }}>
+                                <input
+                                  class="sc-input"
+                                  style={{ height: '22px', fontSize: '11px' }}
+                                  value={commitFilterByRepo[r.repo.path] || ''}
+                                  onInput={(e) => {
+                                    const val = (e.target as HTMLInputElement).value;
+                                    setCommitFilterByRepo((prev) => ({ ...prev, [r.repo.path]: val }));
+                                    if (!val.trim()) void loadCommitHistory(r.repo.path, '');
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (isImeComposing(e)) return;
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void loadCommitHistory(r.repo.path, commitFilterByRepo[r.repo.path] || '');
+                                    }
+                                  }}
+                                  placeholder="过滤提交 (Enter 全量搜索)..."
+                                />
+                              </div>
                               {(() => {
+                                const q = (commitFilterByRepo[r.repo.path] || '').trim().toLowerCase();
+                                const visibleCommits = q
+                                  ? commitList.filter((c) =>
+                                      c.subject.toLowerCase().includes(q) ||
+                                      c.author.toLowerCase().includes(q) ||
+                                      c.shortHash.toLowerCase().includes(q))
+                                  : commitList;
+                                if (visibleCommits.length === 0) {
+                                  return <div class="tree-empty-hint" style={{ paddingLeft: '12px' }}>无匹配提交记录</div>;
+                                }
                                 const graphColors = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899'];
                                 const lanes: Array<string | null> = [];
-                                return commitList.map((c) => {
+                                return visibleCommits.map((c) => {
                                   const cKey = `${r.repo.path}:${c.hash}`;
                                   const cFiles = expandedCommitFiles[cKey];
                                   let lane = lanes.indexOf(c.hash);
@@ -1437,6 +1487,79 @@ export function SourceControl({
                                   );
                                 });
                               })()}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Tags Section (Batch 7B F-08) */}
+                        <div style={{ borderTop: '1px solid var(--border-subtle)' }}>
+                          <div
+                            class="section-label"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => {
+                              const next = !openTagsRepos[r.repo.path];
+                              setOpenTagsRepos((prev) => ({ ...prev, [r.repo.path]: next }));
+                              if (next) void loadTags(r.repo.path);
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <ChevronIcon open={!!openTagsRepos[r.repo.path]} size={10} />
+                              标签 (Tags) {(tagsByRepo[r.repo.path]?.length || 0) > 0 ? `(${tagsByRepo[r.repo.path].length})` : ''}
+                            </span>
+                            {openTagsRepos[r.repo.path] && (
+                              <button class="tab-icon-btn" data-tip="刷新标签" onClick={(e) => { e.stopPropagation(); void loadTags(r.repo.path); }}>
+                                <RefreshIcon size={10} />
+                              </button>
+                            )}
+                          </div>
+                          {openTagsRepos[r.repo.path] && (
+                            <div style={{ paddingBottom: '4px' }}>
+                              {(tagsByRepo[r.repo.path] || []).length === 0 ? (
+                                <div class="tree-empty-hint" style={{ paddingLeft: '12px' }}>暂无标签</div>
+                              ) : (
+                                (tagsByRepo[r.repo.path] || []).map((tg) => (
+                                  <div key={tg.name} class="tree-row" style={{ paddingLeft: '12px', fontSize: '11px' }}>
+                                    <span class="kbd" style={{ fontSize: '9.5px', padding: '0 4px' }}>{tg.shortHash}</span>
+                                    <span class="tree-row-label" data-tip={`${tg.name}${tg.subject ? ` — ${tg.subject}` : ''}${tg.date ? `\n${tg.date}` : ''}`}>
+                                      {tg.name}
+                                    </span>
+                                    <span class="tree-row-actions">
+                                      <button
+                                        class="tab-icon-btn"
+                                        data-tip={`检出标签 ${tg.name}`}
+                                        onClick={() => void handleCheckout(r.repo.path, tg.name, false)}
+                                      >
+                                        <GitBranchIcon size={11} />
+                                      </button>
+                                      <button
+                                        class="tab-icon-btn danger"
+                                        data-tip={`删除标签 ${tg.name}`}
+                                        onClick={() =>
+                                          onRequestConfirm({
+                                            title: '确认删除本地标签',
+                                            message: `确定删除本地标签 "${tg.name}" 吗？`,
+                                            confirmLabel: '确认删除',
+                                            danger: true,
+                                            onConfirm: async () => {
+                                              const res = await bridge.callTool<GitActionResult>('agy_git_delete_tag', {
+                                                repoPath: r.repo.path,
+                                                tagName: tg.name,
+                                              });
+                                              if (!res.ok) onToast(res.message || res.stderr || '删除标签失败', 'error');
+                                              else {
+                                                await loadTags(r.repo.path);
+                                                onToast(`已删除标签 ${tg.name}`, 'success');
+                                              }
+                                            },
+                                          })
+                                        }
+                                      >
+                                        <TrashIcon size={11} />
+                                      </button>
+                                    </span>
+                                  </div>
+                                ))
+                              )}
                             </div>
                           )}
                         </div>
@@ -1842,6 +1965,7 @@ export function SourceControl({
                       message: msg,
                     });
                     if (!res.ok) throw new Error(res.message || res.stderr || '创建标签失败');
+                    if (openTagsRepos[target.repoPath]) void loadTags(target.repoPath);
                     onToast(`已创建标签 ${name}`, 'success');
                   } catch (err) {
                     onToast(err instanceof Error ? err.message : String(err), 'error');

@@ -55,6 +55,7 @@ export interface EditorFeatureSettings {
   lspEnabled: boolean;
   renderWhitespace: boolean;
   rulerColumn: 0 | 80 | 100 | 120;
+  compactFolders: boolean;
 }
 
 export const DEFAULT_SETTINGS: EditorFeatureSettings = {
@@ -89,6 +90,7 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   lspEnabled: true,
   renderWhitespace: false,
   rulerColumn: 0,
+  compactFolders: true,
 };
 
 export interface RecentProjectEntry {
@@ -100,6 +102,7 @@ export interface RecentProjectEntry {
 export interface ProjectSessionState {
   openTabs: string[];
   activeTabPath?: string | null;
+  expandedDirs?: string[];
 }
 
 export interface PersistedState {
@@ -415,6 +418,45 @@ export interface LspHoverResult {
   engine: 'lsp' | 'none';
   contents: string;
   range?: { startLine: number; startCol: number; endLine: number; endCol: number };
+}
+
+export interface LspSignatureParameter {
+  label: string;
+  documentation?: string;
+}
+
+export interface LspSignatureInfo {
+  label: string;
+  documentation?: string;
+  parameters: LspSignatureParameter[];
+  activeParameter?: number;
+}
+
+export interface LspSignatureHelpResult {
+  found: boolean;
+  engine: 'lsp' | 'none';
+  signatures: LspSignatureInfo[];
+  activeSignature: number;
+  activeParameter: number;
+}
+
+export interface GitTagInfo {
+  name: string;
+  commitHash: string;
+  shortHash: string;
+  subject: string;
+  date: string;
+  isAnnotated: boolean;
+}
+
+export interface BinaryFileReadResult {
+  absPath: string;
+  name: string;
+  size: number;
+  totalSize: number;
+  mime: string;
+  base64: string;
+  truncated: boolean;
 }
 
 export interface LspCompletionItem {

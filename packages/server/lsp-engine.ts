@@ -14,6 +14,8 @@ import type {
   LspRenameFileChange,
   LspRenameResult,
   LspServerStatusInfo,
+  LspSignatureHelpResult,
+  LspSignatureInfo,
   LspStatusResult,
   LspSyncResult,
 } from '@shared/types';
@@ -727,6 +729,12 @@ class LspProcessClient {
             definition: { linkSupport: true },
             references: {},
             hover: { contentFormat: ['markdown', 'plaintext'] },
+            signatureHelp: {
+              signatureInformation: {
+                documentationFormat: ['markdown', 'plaintext'],
+                parameterInformation: { labelOffsetSupport: true },
+              },
+            },
             completion: { completionItem: { snippetSupport: false } },
             rename: { prepareSupport: false },
             publishDiagnostics: {},
@@ -1516,6 +1524,104 @@ export class LspEngine {
       return { found: true, engine: 'lsp', contents: contents.slice(0, 2000), range };
     } catch {
       return { found: false, engine: 'none', contents: '' };
+    }
+  }
+
+  async signatureHelp(
+    absPath: string,
+    line1: number,
+    col1: number,
+    workspaceRoot?: string,
+    timeoutMs = 1500,
+  ): Promise<LspSignatureHelpResult> {
+    const empty: LspSignatureHelpResult = {
+      found: false,
+      engine: 'none',
+      signatures: [],
+      activeSignature: 0,
+      activeParameter: 0,
+    };
+    const real = assertWithinAllowedRoots(absPath, this.state.getAllAllowedRoots());
+    if (!this.isEnabled() || !getLangGroupForPath(real) || !this.isFileEligible(real)) {
+      return empty;
+    }
+    const root = path.resolve(workspaceRoot || path.dirname(real));
+    const client = await this.getOrStartClient(real, root);
+    if (!client) return empty;
+
+    try {
+      const uri = client.ensureDocOpen(real);
+      const raw = (await client.request(
+        'textDocument/signatureHelp',
+        { textDocument: { uri }, position: toLspPos(line1, col1) },
+        timeoutMs,
+      )) as {
+        signatures?: Array<{
+          label?: string;
+          documentation?: unknown;
+          parameters?: Array<{ label?: string | [number, number]; documentation?: unknown }>;
+          activeParameter?: number;
+        }>;
+        activeSignature?: number;
+        activeParameter?: number;
+      } | null;
+      if (!raw || !Array.isArray(raw.signatures) || raw.signatures.length === 0) {
+        return empty;
+      }
+      const signatures: LspSignatureInfo[] = raw.signatures
+        .filter((s) => typeof s?.label === 'string' && s.label.trim().length > 0)
+        .slice(0, 6)
+        .map((s) => {
+          const sigLabel = String(s.label);
+          const params = Array.isArray(s.parameters)
+            ? s.parameters.map((p) => {
+                let pLabel = '';
+                if (typeof p?.label === 'string') {
+                  pLabel = p.label;
+                } else if (
+                  Array.isArray(p?.label) &&
+                  p.label.length === 2 &&
+                  typeof p.label[0] === 'number' &&
+                  typeof p.label[1] === 'number'
+                ) {
+                  pLabel = sigLabel.slice(p.label[0], p.label[1]);
+                }
+                const pDoc = formatHoverContents(p?.documentation);
+                return {
+                  label: pLabel,
+                  documentation: pDoc ? pDoc.slice(0, 240) : undefined,
+                };
+              })
+            : [];
+          const sDoc = formatHoverContents(s.documentation);
+          return {
+            label: sigLabel.slice(0, 320),
+            documentation: sDoc ? sDoc.slice(0, 360) : undefined,
+            parameters: params,
+            activeParameter: typeof s.activeParameter === 'number' ? s.activeParameter : undefined,
+          };
+        });
+      if (signatures.length === 0) return empty;
+      const activeSignature = Math.max(
+        0,
+        Math.min(signatures.length - 1, typeof raw.activeSignature === 'number' ? raw.activeSignature : 0),
+      );
+      const activeSig = signatures[activeSignature];
+      const rawParam = typeof activeSig?.activeParameter === 'number'
+        ? activeSig.activeParameter
+        : typeof raw.activeParameter === 'number'
+          ? raw.activeParameter
+          : 0;
+      const activeParameter = Math.max(0, rawParam);
+      return {
+        found: true,
+        engine: 'lsp',
+        signatures,
+        activeSignature,
+        activeParameter,
+      };
+    } catch {
+      return empty;
     }
   }
 

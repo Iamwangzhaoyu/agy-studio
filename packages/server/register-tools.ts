@@ -239,7 +239,23 @@ export function registerAgyStudioCapabilities(
       }
     }
     const rootDirs: Record<string, FileTreeNode[]> = {};
+    const repoByPath = new Map(snap.repos.map((r) => [r.repo.path, r.repo]));
+    for (const rootDir of snap.project.roots) {
+      try {
+        const matchedRepo = repoByPath.get(rootDir);
+        rootDirs[rootDir] = fsEngine.listDirectory(
+          rootDir,
+          statusMap,
+          matchedRepo?.path,
+          matchedRepo?.color ?? '#94a3b8',
+          false,
+        );
+      } catch {
+        // ignore
+      }
+    }
     for (const r of snap.repos) {
+      if (rootDirs[r.repo.path]) continue;
       try {
         rootDirs[r.repo.path] = fsEngine.listDirectory(r.repo.path, statusMap, r.repo.path, r.repo.color, false);
       } catch {
@@ -247,6 +263,7 @@ export function registerAgyStudioCapabilities(
       }
     }
     for (const dir of snap.nonGitRoots) {
+      if (rootDirs[dir]) continue;
       try {
         rootDirs[dir] = fsEngine.listDirectory(dir, statusMap, undefined, '#94a3b8', false);
       } catch {
@@ -626,6 +643,7 @@ export function registerAgyStudioCapabilities(
             lspEnabled: z.boolean().optional(),
             renderWhitespace: z.boolean().optional(),
             rulerColumn: z.union([z.literal(0), z.literal(80), z.literal(100), z.literal(120)]).optional(),
+            compactFolders: z.boolean().optional(),
           })
           .strict(),
       },
@@ -1920,16 +1938,17 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_git_log',
     {
-      description: 'List recent commits in a repository',
+      description: 'List recent commits in a repository (supports optional keyword grep)',
       inputSchema: {
         repoPath: z.string().min(1),
         limit: z.number().int().min(1).max(100).optional(),
+        grep: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const commits = await git.getCommitLog(args.repoPath, args.limit ?? 25);
+        const commits = await git.getCommitLog(args.repoPath, args.limit ?? 25, args.grep);
         return okResult({ commits });
       } catch (err) {
         return errResult(err);
@@ -2198,18 +2217,19 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_save_project_session',
     {
-      description: 'Persist open tabs and active tab for a project',
+      description: 'Persist open tabs, active tab, and expanded directories for a project',
       inputSchema: {
         projectId: z.string().min(1),
         openPaths: z.array(z.string()),
         activePath: z.string().nullable().optional(),
+        expandedDirs: z.array(z.string()).max(100).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         return okResult({
-          state: state.saveProjectSession(args.projectId, args.openPaths, args.activePath ?? null),
+          state: state.saveProjectSession(args.projectId, args.openPaths, args.activePath ?? null, args.expandedDirs),
         });
       } catch (err) {
         return errResult(err);
@@ -2504,6 +2524,90 @@ export function registerAgyStudioCapabilities(
         const res = await git.createTag(args.repoPath, args.tagName, args.targetRef || 'HEAD', args.message);
         invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- Batch 7B: Signature Help, Git Tags List/Delete & Universal Binary Read (APP_ONLY_META) ---
+
+  mcp.registerTool(
+    'agy_lsp_signature_help',
+    {
+      description: 'Get LSP function call signature help at (line, col)',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.signatureHelp(args.absPath, args.line, args.col, args.workspaceRoot, 1500);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_tags',
+    {
+      description: 'List Git tags in a repository sorted by creator date descending',
+      inputSchema: {
+        repoPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const tags = await git.listTags(args.repoPath);
+        return okResult({ tags });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_delete_tag',
+    {
+      description: 'Delete a local Git tag',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        tagName: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.deleteTag(args.repoPath, args.tagName);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_read_binary',
+    {
+      description: 'Read raw binary bytes (up to 10MB, base64-encoded) for universal client-side previewing',
+      inputSchema: {
+        absPath: z.string().min(1),
+        maxBytes: z.number().int().min(1024).max(10 * 1024 * 1024).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const file = fsEngine.readBinaryFile(args.absPath, args.maxBytes);
+        return okResult({ file });
       } catch (err) {
         return errResult(err);
       }

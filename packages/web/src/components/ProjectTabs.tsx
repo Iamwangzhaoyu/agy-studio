@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { AgentActivityItem, Locale, ProjectTabConfig } from '@shared/types';
 import { t } from '../i18n';
+import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, TerminalIcon, XIcon } from './Icons';
 
@@ -23,6 +24,7 @@ interface Props {
   followAi?: boolean;
   onToggleFollowAi?: () => void;
   onOpenAiFile?: (absPath: string) => void;
+  onStartAiReview?: () => void;
   onToggleSidebar: () => void;
   onToggleTerminal: () => void;
   onToggleThemeReveal: (e: MouseEvent) => void;
@@ -48,6 +50,7 @@ export function ProjectTabs({
   followAi = false,
   onToggleFollowAi,
   onOpenAiFile,
+  onStartAiReview,
   onToggleSidebar,
   onToggleTerminal,
   onToggleThemeReveal,
@@ -198,6 +201,18 @@ export function ProjectTabs({
               <span>跟随 AI 自动弹 Diff</span>
               <input type="checkbox" checked={followAi} onChange={() => onToggleFollowAi?.()} />
             </label>
+            {onStartAiReview && aiItems.some((it) => it.action !== 'read') && (
+              <button
+                class="context-menu-item"
+                style={{ color: 'var(--accent)', fontWeight: 600 }}
+                onClick={() => {
+                  onStartAiReview();
+                  setAiOpen(false);
+                }}
+              >
+                <span>📋 审阅 AI 改动 ({aiItems.filter((it) => it.action !== 'read').length})</span>
+              </button>
+            )}
             <div class="context-menu-sep" />
             {aiItems.length === 0 ? (
               <div style={{ padding: '6px 10px', fontSize: '11px', color: 'var(--text-muted)' }}>暂无近期 AI 文件改动</div>
@@ -223,12 +238,12 @@ export function ProjectTabs({
         <button
           class={`icon-btn ${terminalOpen ? 'active' : ''}`}
           onClick={onToggleTerminal}
-          data-tip={locale === 'zh-CN' ? '打开 / 收起底部终端面板 (⌘` / ⌘J)' : 'Toggle Terminal (⌘`)'}
+          data-tip={locale === 'zh-CN' ? `打开 / 收起底部终端面板 (${fmtShortcut('⌘`')} / ${fmtShortcut('⌘J')})` : `Toggle Terminal (${fmtShortcut('⌘`')})`}
         >
           <TerminalIcon size={14} />
         </button>
         <button class="icon-btn" onClick={onOpenQuickOpen} data-tip={t(locale, 'quickOpen')}>
-          <span class="kbd">⌘P</span>
+          <span class="kbd">{fmtShortcut('⌘P')}</span>
         </button>
         <button
           class="icon-btn"

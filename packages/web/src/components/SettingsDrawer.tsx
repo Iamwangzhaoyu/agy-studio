@@ -260,6 +260,20 @@ export function SettingsDrawer({
               </span>
             </label>
 
+            <label class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
+              <span>{locale === 'zh-CN' ? '紧凑文件夹 (单子目录自动折叠)' : 'Compact Folders'}</span>
+              <span class={`mac-switch ${settings.compactFolders !== false ? 'on' : ''}`}>
+                <input
+                  type="checkbox"
+                  checked={settings.compactFolders !== false}
+                  onChange={(e) =>
+                    onUpdateSettings({ compactFolders: (e.target as HTMLInputElement).checked })
+                  }
+                />
+                <span class="mac-switch-thumb" />
+              </span>
+            </label>
+
             <div class="toggle-row">
               <span>{locale === 'zh-CN' ? '列参考标尺' : 'Column Ruler'}</span>
               <select

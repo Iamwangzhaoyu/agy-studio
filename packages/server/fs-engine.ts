@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  BinaryFileReadResult,
   DefinitionLocation,
   DefinitionResult,
   DiffResult,
@@ -2455,5 +2456,66 @@ export class FsEngine {
     fs.writeFileSync(real, next, 'utf8');
     this.state.clearDraft(real);
     return { ok: true, updated: true };
+  }
+
+  /**
+   * Read raw binary file bytes (capped at 10 MB) as base64 for universal client-side previewing
+   * (PDF, audio, video, fonts, ZIP/DOCX/XLSX/PPTX, hex viewer).
+   */
+  readBinaryFile(absPath: string, maxBytes = 10 * 1024 * 1024): BinaryFileReadResult {
+    const realPath = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const stat = fs.statSync(realPath);
+    if (!stat.isFile()) throw new Error(`Not a file: ${absPath}`);
+    const cap = Math.max(1024, Math.min(10 * 1024 * 1024, Math.floor(maxBytes)));
+    const readLen = Math.min(stat.size, cap);
+    const buf = Buffer.alloc(readLen);
+    if (readLen > 0) {
+      const fd = fs.openSync(realPath, 'r');
+      try {
+        fs.readSync(fd, buf, 0, readLen, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const ext = path.extname(realPath).toLowerCase();
+    const MIME_MAP: Record<string, string> = {
+      '.pdf': 'application/pdf',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.bmp': 'image/bmp',
+      '.avif': 'image/avif',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.ogg': 'audio/ogg',
+      '.m4a': 'audio/mp4',
+      '.flac': 'audio/flac',
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm',
+      '.mov': 'video/quicktime',
+      '.woff': 'font/woff',
+      '.woff2': 'font/woff2',
+      '.ttf': 'font/ttf',
+      '.otf': 'font/otf',
+      '.zip': 'application/zip',
+      '.jar': 'application/java-archive',
+      '.epub': 'application/epub+zip',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    };
+    return {
+      absPath: realPath,
+      name: path.basename(realPath),
+      size: readLen,
+      totalSize: stat.size,
+      mime: MIME_MAP[ext] || 'application/octet-stream',
+      base64: buf.toString('base64'),
+      truncated: stat.size > cap,
+    };
   }
 }

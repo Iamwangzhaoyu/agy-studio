@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { RepoInfo } from '@shared/types';
+import { fmtShortcut } from '../utils/platform';
 import { GitBranchIcon, XIcon } from './Icons';
 
 export interface EditorCursorState {
@@ -46,6 +47,7 @@ interface Props {
   connected: boolean;
   lspStatus?: { active: boolean; langGroup?: string };
   tabSize?: number;
+  editorConfigIndent?: boolean;
   wordWrap?: boolean;
   contextPills?: Array<{ label: string; text: string }>;
   onToggleProblems?: () => void;
@@ -72,6 +74,7 @@ export function StatusBar({
   connected,
   lspStatus,
   tabSize = 2,
+  editorConfigIndent = false,
   wordWrap = false,
   contextPills = [],
   onToggleProblems,
@@ -139,7 +142,7 @@ export function StatusBar({
           <span
             class="status-btn"
             onClick={onToggleProblems}
-            data-tip="打开/切换问题面板 (⌘⇧M)"
+            data-tip={`打开/切换问题面板 (${fmtShortcut('Mod+Shift+M')})`}
             style={{
               display: 'inline-flex',
               alignItems: 'center',
@@ -158,32 +161,50 @@ export function StatusBar({
               e.stopPropagation();
               setPillsOpen((v) => !v);
             }}
-            data-tip="查看或管理已附加的 AI 引用上下文"
+            data-tip="查看或管理已附加的 AI 引用上下文及 Token 估算"
           >
             📎 {contextPills.length} 引用
           </span>
         )}
-        {pillsOpen && contextPills.length > 0 && (
-          <div
-            class="context-menu"
-            style={{ position: 'absolute', left: '12px', bottom: '24px', minWidth: '230px', zIndex: 999 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {contextPills.map((p) => (
-              <div key={p.label} class="context-menu-item" style={{ justifyContent: 'space-between', gap: '8px' }}>
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.label}</span>
-                <button class="tab-icon-btn" onClick={() => onRemovePill?.(p.label)}><XIcon size={10} /></button>
+        {pillsOpen && contextPills.length > 0 && (() => {
+          const totalChars = contextPills.reduce((s, p) => s + p.text.length, 0);
+          const totalTok = Math.max(1, Math.round(totalChars / 3.5));
+          return (
+            <div
+              class="context-menu"
+              style={{ position: 'absolute', left: '12px', bottom: '24px', minWidth: '280px', maxWidth: '380px', zIndex: 999 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ padding: '4px 10px', fontSize: '11px', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+                <span>已附加 {contextPills.length} 项上下文</span>
+                <span>约 {totalChars} 字符 · ~{totalTok} tok</span>
               </div>
-            ))}
-            <div class="context-menu-sep" />
-            <button class="context-menu-item danger" onClick={() => { onClearPills?.(); setPillsOpen(false); }}>清空全部引用</button>
-          </div>
-        )}
+              <div class="context-menu-sep" />
+              {contextPills.map((p) => {
+                const lineCnt = p.text ? p.text.split('\n').length : 0;
+                const estTok = Math.max(1, Math.round(p.text.length / 3.5));
+                return (
+                  <div key={p.label} class="context-menu-item" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={p.label}>
+                      {p.label}
+                    </span>
+                    <span style={{ fontSize: '10px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                      {lineCnt}行 · ~{estTok}t
+                    </span>
+                    <button class="tab-icon-btn" onClick={() => onRemovePill?.(p.label)}><XIcon size={10} /></button>
+                  </div>
+                );
+              })}
+              <div class="context-menu-sep" />
+              <button class="context-menu-item danger" onClick={() => { onClearPills?.(); setPillsOpen(false); }}>清空全部引用</button>
+            </div>
+          );
+        })()}
       </div>
 
       <div class="status-group">
         {language && <span class="status-secondary" style={{ textTransform: 'uppercase' }}>{language}</span>}
-        <span class="status-btn" onClick={onJumpLine} data-tip="点击跳行 (⌃G)">
+        <span class="status-btn" onClick={onJumpLine} data-tip={`点击跳行 (${fmtShortcut('Ctrl+G')})`}>
           Ln {displayLine}, Col {displayCol}
           {displaySelChars > 0 ? ` (${displaySelChars} 选中)` : ''}
           {displaySelCount > 1 ? ` · ${displaySelCount} 光标` : ''}
@@ -193,8 +214,12 @@ export function StatusBar({
             {lineEnding}
           </span>
         )}
-        <span class="status-btn status-secondary" onClick={onToggleTabSize} data-tip="切换缩进 2 / 4 空格">
-          Spaces: {tabSize}
+        <span
+          class="status-btn status-secondary"
+          onClick={onToggleTabSize}
+          data-tip={editorConfigIndent ? '当前缩进由 .editorconfig 指定（点击可切换 2 / 4 空格）' : '切换缩进 2 / 4 空格'}
+        >
+          Spaces: {tabSize}{editorConfigIndent ? ' · .ec' : ''}
         </span>
         <span class="status-btn status-secondary" onClick={onToggleWrap} data-tip="切换自动换行">
           {wordWrap ? 'Wrap: On' : 'Wrap: Off'}

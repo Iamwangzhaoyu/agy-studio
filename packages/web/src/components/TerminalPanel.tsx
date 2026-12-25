@@ -6,8 +6,15 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import type { Locale, TerminalPollResult } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
+import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME } from './FileTree';
 import { ExternalIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
+
+const TERM_ERROR_RE = /(?:\b(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|Exception):|Traceback \(most recent call last\)|\bTS\d{4}:|\bFAIL\s+|\bERR!|\bENOENT\b|\bEACCES\b|\bpanic:)/;
+
+function stripAnsiCodes(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
 
 function shellEscapePath(p: string): string {
   if (!p) return '';
@@ -118,6 +125,8 @@ function XtermPane({
   visible,
   focused,
   registerClear,
+  registerTailReader,
+  onErrorDetected,
   onFocus,
   onSplitSelf,
   onRestartSelf,
@@ -133,6 +142,8 @@ function XtermPane({
   visible: boolean;
   focused: boolean;
   registerClear: (sessionId: string, fn: (() => void) | null) => void;
+  registerTailReader: (sessionId: string, fn: ((maxLines?: number) => string) | null) => void;
+  onErrorDetected: (sessionId: string, hasError: boolean) => void;
   onFocus: () => void;
   onSplitSelf?: () => void;
   onRestartSelf?: () => void;
@@ -224,16 +235,17 @@ function XtermPane({
     term.scrollToLine(Math.max(0, target.row - Math.floor(term.rows / 2)));
   };
 
-  const readAllBufferText = (): string => {
+  const readAllBufferText = (maxTailLines?: number): string => {
     const term = termRef.current;
     if (!term) return '';
     const buf = term.buffer.active;
     const lines: string[] = [];
     for (let r = 0; r < buf.length; r++) {
-      lines.push(buf.getLine(r)?.translateToString(true) || '');
+      lines.push(stripAnsiCodes(buf.getLine(r)?.translateToString(true) || ''));
     }
     while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop();
-    return lines.join('\n');
+    const sliced = typeof maxTailLines === 'number' && lines.length > maxTailLines ? lines.slice(-maxTailLines) : lines;
+    return sliced.join('\n');
   };
 
   // Serialized flush so rapid keystrokes never arrive out-of-order (#18)
@@ -379,8 +391,10 @@ function XtermPane({
     fitRef.current = fit;
     registerClear(pane.sessionId, () => {
       term.clear();
+      onErrorDetected(pane.sessionId, false);
       term.focus();
     });
+    registerTailReader(pane.sessionId, (maxLines = 40) => readAllBufferText(maxLines));
 
     const onDataDisp = term.onData((data) => {
       enqueueInput(data);
@@ -509,6 +523,7 @@ function XtermPane({
 
     return () => {
       registerClear(pane.sessionId, null);
+      registerTailReader(pane.sessionId, null);
       window.clearTimeout(initFitTimer);
       if (writeFlushTimerRef.current) window.clearTimeout(writeFlushTimerRef.current);
       if (gitRefreshTimerRef.current) window.clearTimeout(gitRefreshTimerRef.current);
@@ -561,11 +576,15 @@ function XtermPane({
           seqRef.current = typeof p.seq === 'number' ? p.seq : seqRef.current;
           if (p.cleared) {
             termRef.current?.clear();
+            onErrorDetected(pane.sessionId, false);
           }
           if (p.chunk) {
             idleTicks = 0;
             const out = modeRef.current === 'pty' ? p.chunk : p.chunk.replace(/\r?\n/g, '\r\n');
             termRef.current?.write(out);
+            if (TERM_ERROR_RE.test(stripAnsiCodes(p.chunk))) {
+              onErrorDetected(pane.sessionId, true);
+            }
           } else {
             idleTicks = Math.min(10, idleTicks + 1);
           }
@@ -574,6 +593,9 @@ function XtermPane({
             const nextTitle = safeCwd.split(/[\\/]/).pop() || prev.title;
             const nextRunning = typeof p.running === 'boolean' ? p.running : prev.running;
             const nextExit = p.exitCode !== undefined ? p.exitCode : prev.exitCode;
+            if (nextExit !== null && nextExit !== 0) {
+              onErrorDetected(pane.sessionId, true);
+            }
             if (
               prev.cwd === safeCwd &&
               prev.running === nextRunning &&
@@ -692,7 +714,7 @@ function XtermPane({
         {selectedText && (
           <button
             class="term-add-chat-btn"
-            data-tip="将选中的终端输出引用到当前 Antigravity 对话 (⌘L)"
+            data-tip={`将选中的终端输出引用到当前 Antigravity 对话 (${fmtShortcut('Mod+L')})`}
             onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => {
               e.stopPropagation();
@@ -702,7 +724,7 @@ function XtermPane({
             }}
           >
             <span>Add to Chat</span>
-            <span class="kbd">⌘L</span>
+            <span class="kbd">{fmtShortcut('Mod+L')}</span>
           </button>
         )}
       </div>
@@ -815,7 +837,9 @@ export function TerminalPanel({
   const [draggingSide, setDraggingSide] = useState(false);
   const [paneWeights, setPaneWeights] = useState<Record<string, Record<string, number>>>({});
   const [draggingPaneKey, setDraggingPaneKey] = useState<string | null>(null);
+  const [errorSessions, setErrorSessions] = useState<Record<string, boolean>>({});
   const clearHandlersRef = useRef<Map<string, () => void>>(new Map());
+  const tailReadersRef = useRef<Map<string, (maxLines?: number) => string>>(new Map());
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const groupBodyRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
@@ -829,6 +853,15 @@ export function TerminalPanel({
   const registerClear = (sessionId: string, fn: (() => void) | null) => {
     if (fn) clearHandlersRef.current.set(sessionId, fn);
     else clearHandlersRef.current.delete(sessionId);
+  };
+
+  const registerTailReader = (sessionId: string, fn: ((maxLines?: number) => string) | null) => {
+    if (fn) tailReadersRef.current.set(sessionId, fn);
+    else tailReadersRef.current.delete(sessionId);
+  };
+
+  const handleErrorDetected = (sessionId: string, hasError: boolean) => {
+    setErrorSessions((prev) => (prev[sessionId] === hasError ? prev : { ...prev, [sessionId]: hasError }));
   };
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
@@ -974,18 +1007,22 @@ export function TerminalPanel({
         </div>
 
         <div class="terminal-actions">
-          {focusedPane && focusedPane.exitCode !== null && focusedPane.exitCode !== 0 && (
+          {focusedPane && ((focusedPane.exitCode !== null && focusedPane.exitCode !== 0) || errorSessions[focusedPane.sessionId]) && (
             <button
               class="ai-pill-btn"
-              data-tip="将此错误终端退出状态发送给 AI 排错"
-              onClick={() =>
-                onAttachText(
-                  `Terminal Error: ${focusedPane.title}`,
-                  `终端 "${focusedPane.title}" (目录: \`${focusedPane.cwd}\`) 执行异常，退出码 ${focusedPane.exitCode}，请帮我分析原因并给出修复建议。`,
-                )
-              }
+              data-tip="自动截取最近 40 行纯文本报错输出引用给 AI 排错"
+              onClick={() => {
+                const tail = tailReadersRef.current.get(focusedPane.sessionId)?.(40) || '';
+                const exitHint = focusedPane.exitCode !== null && focusedPane.exitCode !== 0 ? `（退出码 ${focusedPane.exitCode}）` : '';
+                const fence = '```';
+                const payload = tail
+                  ? `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd})${exitHint} 最近报错输出：\n${fence}bash\n${tail}\n${fence}`
+                  : `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd})${exitHint} 执行异常，请帮我分析原因并给出修复建议。`;
+                onAttachText(`Terminal Error: ${focusedPane.title}`, payload);
+                handleErrorDetected(focusedPane.sessionId, false);
+              }}
             >
-              ✨ AI 排错
+              ⚡ 发最近报错给 AI
             </button>
           )}
           <button
@@ -1007,7 +1044,7 @@ export function TerminalPanel({
           {focusedPane && (
             <button
               class="icon-btn"
-              data-tip="清空当前终端屏幕 (⌘K)"
+              data-tip={`清空当前终端屏幕 (${fmtShortcut('Mod+K')})`}
               onClick={() => clearHandlersRef.current.get(focusedPane.sessionId)?.()}
             >
               <span style={{ fontSize: '11px', fontWeight: 600 }}>清</span>
@@ -1038,7 +1075,7 @@ export function TerminalPanel({
           </button>
           <button
             class="icon-btn"
-            data-tip="隐藏底部终端面板（保留运行进程，⌘J 可随时唤出）"
+            data-tip={`隐藏底部终端面板（保留运行进程，${fmtShortcut('Mod+J')} 可随时唤出）`}
             onClick={onHidePanel}
           >
             <XIcon size={12} />
@@ -1095,6 +1132,8 @@ export function TerminalPanel({
                         visible={visible && isGroupActive}
                         focused={isGroupActive && group.focusedSessionId === pane.sessionId}
                         registerClear={registerClear}
+                        registerTailReader={registerTailReader}
+                        onErrorDetected={handleErrorDetected}
                         onFocus={() => onFocusPane(group.id, pane.sessionId)}
                         onSplitSelf={() => onSplitTerminal(group.id, pane.cwd)}
                         onRestartSelf={onRestartPane ? () => onRestartPane(group.id, pane.sessionId) : undefined}

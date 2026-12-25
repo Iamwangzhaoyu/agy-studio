@@ -4,12 +4,13 @@ import type { JSX } from 'preact';
 import type { Locale, SplitDirection } from '@shared/types';
 import { copyToClipboard } from '../api';
 import { t } from '../i18n';
+import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { FileIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
 
 export interface OpenEditorTab {
   key: string;
-  kind: 'edit' | 'diff';
+  kind: 'edit' | 'diff' | 'search-result' | 'external-file';
   absPath: string;
   relPath: string;
   fileName: string;
@@ -25,6 +26,8 @@ export interface OpenEditorTab {
   preview?: boolean;
   jumpLine?: number;
   jumpCol?: number;
+  searchResultData?: { query: string; matches: import('@shared/types').SearchMatch[] };
+  externalFile?: import('./UniversalPreview').ExternalFileData;
 }
 
 interface Props {
@@ -32,6 +35,7 @@ interface Props {
   pane: 'primary' | 'secondary';
   tabs: OpenEditorTab[];
   activeKey: string | null;
+  activeCursorLine?: number;
   onSelect: (key: string) => void;
   onClose: (key: string) => void;
   onPromoteTab?: (key: string) => void;
@@ -41,6 +45,7 @@ interface Props {
   onReveal?: (absPath: string) => void;
   onSplitActive?: (direction: SplitDirection) => void;
   onClosePane?: () => void;
+  onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
 function buildDisambigMap(tabs: OpenEditorTab[]): Map<string, string> {
@@ -74,6 +79,7 @@ export function EditorTabs({
   pane,
   tabs,
   activeKey,
+  activeCursorLine = 1,
   onSelect,
   onClose,
   onPromoteTab,
@@ -132,7 +138,7 @@ export function EditorTabs({
           return (
             <div
               key={tab.key}
-              class={`editor-tab ${active ? 'active' : ''} ${tab.preview ? 'preview' : ''} ${isDragOver ? 'drag-over' : ''}`}
+              class={`editor-tab ${active ? 'active' : ''} ${tab.preview ? 'preview' : ''} ${tab.pinned ? 'pinned' : ''} ${isDragOver ? 'drag-over' : ''}`}
               draggable
               onDragStart={(e) => {
                 setInternalDragActive(true);
@@ -185,20 +191,22 @@ export function EditorTabs({
                 }
               }}
             >
-              {tab.pinned && <span style={{ fontSize: '10px', opacity: 0.7 }}>📌</span>}
+              {tab.pinned && <span class="tab-pin-icon" style={{ fontSize: '10px', opacity: 0.85 }}>📌</span>}
+              {tab.kind === 'external-file' && <span class="tab-ext-badge" data-tip="外部拖入文件">📎</span>}
+              {tab.kind === 'search-result' && <span class="tab-ext-badge" data-tip="搜索结果页">🔍</span>}
               {tab.repoColor && <span class="repo-dot" style={{ background: tab.repoColor }} />}
-              <FileIcon name={tab.fileName} size={14} />
+              {tab.kind !== 'search-result' && <FileIcon name={tab.fileName} size={14} />}
               <span class="editor-tab-label">{tab.fileName}</span>
               {tab.kind === 'diff' && (
                 <span class="editor-tab-disambig">
                   ({tab.commitHash ? tab.commitHash.slice(0, 7) : tab.diffMode === 'branch' ? tab.compareRef || 'Diff' : 'Diff'})
                 </span>
               )}
-              {parentHint && <span class="editor-tab-disambig">{parentHint}</span>}
+              {parentHint && !tab.pinned && <span class="editor-tab-disambig">{parentHint}</span>}
               {tab.dirty && <span class="project-tab-dot" data-tip={t(locale, 'unsaved')} />}
               <button
                 class="tab-icon-btn"
-                data-tip={`${t(locale, 'close')}标签 (⌘W)`}
+                data-tip={`${t(locale, 'close')}标签 (${fmtShortcut('Mod+W')})`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onClose(tab.key);
@@ -247,8 +255,11 @@ export function EditorTabs({
             <div class="context-menu-sep" />
             <button class="context-menu-item" onClick={() => { onTogglePin?.(menu.tab.key); setMenu(null); }}>{menu.tab.pinned ? '取消固定' : '固定标签'}</button>
             <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.relPath); setMenu(null); }}>复制相对路径</button>
+            <button class="context-menu-item" onClick={() => { const ln = menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1); void copyToClipboard(`${menu.tab.relPath}:${ln}`); setMenu(null); }}>复制带行号路径 ({menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1)})</button>
             <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.absPath); setMenu(null); }}>复制绝对路径</button>
-            <button class="context-menu-item" onClick={() => { onReveal?.(menu.tab.absPath); setMenu(null); }}>在文件树中定位</button>
+            {menu.tab.kind !== 'external-file' && menu.tab.kind !== 'search-result' && (
+              <button class="context-menu-item" onClick={() => { onReveal?.(menu.tab.absPath); setMenu(null); }}>在文件树中定位</button>
+            )}
           </div>,
           document.body,
         )}

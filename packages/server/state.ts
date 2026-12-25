@@ -220,7 +220,12 @@ export class StateStore {
     return this.getState();
   }
 
-  saveProjectSession(projectId: string, openTabs: string[], activeTabPath: string | null): PersistedState {
+  saveProjectSession(
+    projectId: string,
+    openTabs: string[],
+    activeTabPath: string | null,
+    expandedDirs?: string[],
+  ): PersistedState {
     if (!this.state.projects.some((p) => p.id === projectId)) return this.getState();
     const deduped: string[] = [];
     const seen = new Set<string>();
@@ -231,11 +236,25 @@ export class StateStore {
         if (deduped.length >= 15) break;
       }
     }
+    const prevSession = this.state.projectSessions?.[projectId];
+    let nextExpanded = prevSession?.expandedDirs;
+    if (Array.isArray(expandedDirs)) {
+      const expSeen = new Set<string>();
+      nextExpanded = [];
+      for (const d of expandedDirs) {
+        if (typeof d === 'string' && d.trim() && !expSeen.has(d)) {
+          expSeen.add(d);
+          nextExpanded.push(d);
+          if (nextExpanded.length >= 50) break;
+        }
+      }
+    }
     this.state.projectSessions = {
       ...(this.state.projectSessions ?? {}),
       [projectId]: {
         openTabs: deduped,
         activeTabPath: activeTabPath || null,
+        ...(nextExpanded ? { expandedDirs: nextExpanded } : {}),
       },
     };
     this.persist();
