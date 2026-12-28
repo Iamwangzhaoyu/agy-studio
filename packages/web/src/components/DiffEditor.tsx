@@ -64,6 +64,109 @@ interface RulerMark {
   delCount: number;
 }
 
+interface LineSelectionTarget {
+  hunkIndex?: number;
+  side: 'left' | 'right';
+  startLine: number;
+  endLine: number;
+  selectedOldLines: number[];
+  selectedNewLines: number[];
+}
+
+function computeSelectedHunkLines(
+  diff: DiffResult,
+  side: 'left' | 'right',
+  startLine: number,
+  endLine: number,
+): LineSelectionTarget | null {
+  const s = Math.min(startLine, endLine);
+  const e = Math.max(startLine, endLine);
+  const allSelectedOld: number[] = [];
+  const allSelectedNew: number[] = [];
+  const hitHunkIndices: number[] = [];
+
+  for (const h of diff.hunks) {
+    let oldLn = h.oldStart;
+    let newLn = h.newStart;
+    const selectedOld: number[] = [];
+    const selectedNew: number[] = [];
+
+    let groupOlds: number[] = [];
+    let groupNews: number[] = [];
+    let groupNewAnchor = newLn;
+
+    const flushGroup = () => {
+      if (groupOlds.length === 0 && groupNews.length === 0) return;
+      if (side === 'right') {
+        const hitIndices: number[] = [];
+        groupNews.forEach((ln, idx) => {
+          if (ln >= s && ln <= e) {
+            selectedNew.push(ln);
+            hitIndices.push(idx);
+          }
+        });
+        if (hitIndices.length > 0 && groupOlds.length > 0) {
+          if (hitIndices.length === groupNews.length) {
+            selectedOld.push(...groupOlds);
+          } else {
+            for (const idx of hitIndices) {
+              if (idx < groupOlds.length) selectedOld.push(groupOlds[idx]);
+            }
+          }
+        } else if (hitIndices.length === 0 && groupNews.length === 0 && groupOlds.length > 0) {
+          if ((s < e && groupNewAnchor > s && groupNewAnchor <= e) || (s === e && (groupNewAnchor === s || groupNewAnchor - 1 === s))) {
+            selectedOld.push(...groupOlds);
+          }
+        }
+      } else {
+        const hitOld = groupOlds.filter((ln) => ln >= s && ln <= e);
+        if (hitOld.length > 0) selectedOld.push(...hitOld);
+      }
+      groupOlds = [];
+      groupNews = [];
+    };
+
+    for (const raw of h.lines) {
+      if (raw.startsWith('\\')) continue;
+      if (raw.startsWith(' ')) {
+        flushGroup();
+        oldLn++;
+        newLn++;
+        groupNewAnchor = newLn;
+      } else if (raw.startsWith('-')) {
+        if (groupOlds.length === 0 && groupNews.length === 0) groupNewAnchor = newLn;
+        groupOlds.push(oldLn);
+        oldLn++;
+      } else if (raw.startsWith('+')) {
+        if (groupOlds.length === 0 && groupNews.length === 0) groupNewAnchor = newLn;
+        groupNews.push(newLn);
+        newLn++;
+      }
+    }
+    flushGroup();
+
+    if (selectedOld.length > 0 || selectedNew.length > 0) {
+      hitHunkIndices.push(h.index);
+      allSelectedOld.push(...selectedOld);
+      allSelectedNew.push(...selectedNew);
+    }
+  }
+
+  if (allSelectedOld.length === 0 && allSelectedNew.length === 0) return null;
+  return {
+    hunkIndex: hitHunkIndices.length === 1 ? hitHunkIndices[0] : undefined,
+    side,
+    startLine: s,
+    endLine: e,
+    selectedOldLines: allSelectedOld,
+    selectedNewLines: allSelectedNew,
+  };
+}
+
+function formatLineRangeLabel(sel: LineSelectionTarget): string {
+  return sel.startLine === sel.endLine ? `L${sel.startLine}` : `L${sel.startLine}-L${sel.endLine}`;
+}
+
 function lineRangeToPct(
   view: EditorView,
   startLine: number,
@@ -176,7 +279,8 @@ export function DiffEditor({
 
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [swapped, setSwapped] = useState(false);
-  const [diffCtxMenu, setDiffCtxMenu] = useState<{ x: number; y: number; hunkIndex: number } | null>(null);
+  const [lineSelection, setLineSelection] = useState<LineSelectionTarget | null>(null);
+  const [diffCtxMenu, setDiffCtxMenu] = useState<{ x: number; y: number; hunkIndex: number; lineSel?: LineSelectionTarget | null } | null>(null);
   const [loading, setLoading] = useState(true);
   const [dirty, setDirty] = useState(false);
   dirtyRef.current = dirty;
@@ -522,6 +626,32 @@ export function DiffEditor({
     }
   };
 
+  const handleLineAction = async (action: 'stage' | 'unstage' | 'revert', sel: LineSelectionTarget) => {
+    if (dirty && diff?.editable) {
+      onToast('右侧存在未保存编辑，请先按 ⌘S 保存后再操作选中行（避免覆盖未保存代码）', 'info');
+      return;
+    }
+    try {
+      const res = await bridge.callTool<GitActionResult>('agy_git_line_action', {
+        repoPath,
+        relPath,
+        hunkIndex: sel.hunkIndex,
+        action,
+        selectedOldLines: sel.selectedOldLines,
+        selectedNewLines: sel.selectedNewLines,
+        ignoreWhitespace: settings.diffIgnoreWhitespace,
+      });
+      if (!res.ok) throw new Error(res.message || res.stderr || 'Line action failed');
+      setLineSelection(null);
+      onMutated();
+      await loadDiff(false, true);
+      const actionLabel = action === 'stage' ? '已暂存选中行' : action === 'unstage' ? '已取消暂存选中行' : '已还原选中行';
+      onToast(`${actionLabel} (${formatLineRangeLabel(sel)})`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
   const handleResolveConflict = async (blockIndex: number, choice: 'current' | 'incoming' | 'both') => {
     try {
       const res = await bridge.callTool<{ ok: boolean; remainingConflicts?: number; error?: string }>(
@@ -772,11 +902,21 @@ export function DiffEditor({
         if (update.geometryChanged || update.docChanged) {
           scheduleRecomputeRuler(diff);
         } else if (update.selectionSet) {
-          const head = update.state.selection.main.head;
+          const sel = update.state.selection.main;
+          const head = sel.head;
           const sc = getScrollContainer();
           const totalH = Math.max(1, sc?.scrollHeight ?? 0, update.view.contentHeight);
           const block = update.view.lineBlockAt(head);
           setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
+          if (!swapped && !commitHash && !compareLeftPath && !diff.conflicted && (mode === 'working' || mode === 'staged')) {
+            const doc = update.state.doc;
+            const s = doc.lineAt(sel.from).number;
+            const endPos = sel.to > sel.from && doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
+            const e = doc.lineAt(endPos).number;
+            setLineSelection(computeSelectedHunkLines(diff, 'right', s, e));
+          } else {
+            setLineSelection(null);
+          }
         }
         if (!update.docChanged || !effectiveEditable) return;
         const text = update.state.doc.toString();
@@ -803,6 +943,7 @@ export function DiffEditor({
       }),
     ];
 
+    setLineSelection(null);
     const collapseConfig = settings.diffCollapseUnchanged ? { margin: 3, minSize: 4 } : undefined;
     const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${commitHash || ''}:${settings.diffLayout}`;
 
@@ -819,6 +960,19 @@ export function DiffEditor({
             ...sharedExtensions,
             EditorView.editable.of(false),
             EditorState.readOnly.of(true),
+            EditorView.updateListener.of((update) => {
+              if (!update.selectionSet) return;
+              if (!swapped && !commitHash && !compareLeftPath && !diff.conflicted && (mode === 'working' || mode === 'staged')) {
+                const sel = update.state.selection.main;
+                const doc = update.state.doc;
+                const s = doc.lineAt(sel.from).number;
+                const endPos = sel.to > sel.from && doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
+                const e = doc.lineAt(endPos).number;
+                setLineSelection(computeSelectedHunkLines(diff, 'left', s, e));
+              } else {
+                setLineSelection(null);
+              }
+            }),
           ],
         },
         b: {
@@ -1365,6 +1519,48 @@ export function DiffEditor({
               )}
             </span>
           ))}
+          {lineSelection && !commitHash && !compareLeftPath && !swapped && (mode === 'working' || mode === 'staged') && (
+            <span class="diff-line-action-bar">
+              <span class="diff-line-range-label">选中 {formatLineRangeLabel(lineSelection)}</span>
+              {mode === 'working' ? (
+                <>
+                  <button
+                    class="btn-secondary diff-line-action-btn"
+                    data-tip={`暂存选中行 (${formatLineRangeLabel(lineSelection)})`}
+                    onClick={() => void handleLineAction('stage', lineSelection)}
+                  >
+                    <PlusIcon size={11} />
+                    <span>暂存选中行</span>
+                  </button>
+                  <button
+                    class="btn-secondary diff-line-action-btn danger"
+                    data-tip={`还原选中行 (${formatLineRangeLabel(lineSelection)})`}
+                    onClick={() =>
+                      onRequestConfirm({
+                        title: `确认还原选中行 (${formatLineRangeLabel(lineSelection)})`,
+                        message: `确定还原 ${fileName} 中选中的改动行（${formatLineRangeLabel(lineSelection)}）吗？此部分未提交改动将无法恢复。`,
+                        confirmLabel: '确认还原',
+                        danger: true,
+                        onConfirm: () => handleLineAction('revert', lineSelection),
+                      })
+                    }
+                  >
+                    <UndoIcon size={11} />
+                    <span>还原选中行</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  class="btn-secondary diff-line-action-btn"
+                  data-tip={`取消暂存选中行 (${formatLineRangeLabel(lineSelection)})`}
+                  onClick={() => void handleLineAction('unstage', lineSelection)}
+                >
+                  <MinusIcon size={11} />
+                  <span>取消暂存选中行</span>
+                </button>
+              )}
+            </span>
+          )}
         </div>
       )}
 
@@ -1396,23 +1592,36 @@ export function DiffEditor({
             ref={hostRef}
             class="editor-stage cm-host-wrap diff-editor-stage"
             onContextMenu={(e) => {
-              if (commitHash || compareLeftPath || diff.conflicted || (mode !== 'working' && mode !== 'staged') || diff.hunks.length === 0) return;
-              const view = getRightView();
+              if (commitHash || compareLeftPath || diff.conflicted || swapped || (mode !== 'working' && mode !== 'staged') || diff.hunks.length === 0) return;
+              const isLeftPane = Boolean(mergeRef.current?.a.dom.contains(e.target as Node));
+              const view = isLeftPane ? mergeRef.current!.a : getRightView();
               if (!view) return;
               const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
               if (pos === null) return;
-              const ln = view.state.doc.lineAt(pos).number;
-              const hit = diff.hunks.find((h) => {
-                const start = Math.max(1, h.newStart || h.oldStart || 1);
-                const end = start + Math.max(1, h.newLines || 1);
-                return ln >= start - 2 && ln <= end + 2;
-              });
+              const doc = view.state.doc;
+              const clickedLn = doc.lineAt(pos).number;
+              const sel = view.state.selection.main;
+              const selStart = doc.lineAt(sel.from).number;
+              const selEndPos = sel.to > sel.from && doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
+              const selEnd = doc.lineAt(selEndPos).number;
+              const useSel = sel.to > sel.from && clickedLn >= selStart && clickedLn <= selEnd;
+              const side: 'left' | 'right' = isLeftPane ? 'left' : 'right';
+              const lineSel = computeSelectedHunkLines(diff, side, useSel ? selStart : clickedLn, useSel ? selEnd : clickedLn);
+              const hit =
+                lineSel && lineSel.hunkIndex !== undefined
+                  ? diff.hunks.find((h) => h.index === lineSel.hunkIndex)
+                  : diff.hunks.find((h) => {
+                      const start = Math.max(1, (isLeftPane ? h.oldStart : h.newStart) || h.oldStart || 1);
+                      const len = Math.max(1, (isLeftPane ? h.oldLines : h.newLines) || 1);
+                      return clickedLn >= start - 2 && clickedLn <= start + len + 2;
+                    });
               if (!hit) return;
               e.preventDefault();
               setDiffCtxMenu({
-                x: Math.min(e.clientX, Math.max(8, window.innerWidth - 200)),
-                y: Math.min(e.clientY, Math.max(8, window.innerHeight - 120)),
+                x: Math.min(e.clientX, Math.max(8, window.innerWidth - 230)),
+                y: Math.min(e.clientY, Math.max(8, window.innerHeight - 210)),
                 hunkIndex: hit.index,
+                lineSel,
               });
             }}
           />
@@ -1443,15 +1652,64 @@ export function DiffEditor({
         </div>
       )}
 
-      {/* Right-click Hunk Action Menu */}
+      {/* Right-click Line & Hunk Action Menu */}
       {diffCtxMenu &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             class="context-menu"
-            style={{ left: `${diffCtxMenu.x}px`, top: `${diffCtxMenu.y}px`, minWidth: '180px' }}
+            style={{ left: `${diffCtxMenu.x}px`, top: `${diffCtxMenu.y}px`, minWidth: '210px' }}
             onClick={(e) => e.stopPropagation()}
           >
+            {diffCtxMenu.lineSel && (
+              <>
+                {mode === 'working' ? (
+                  <>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        const sel = diffCtxMenu.lineSel!;
+                        setDiffCtxMenu(null);
+                        void handleLineAction('stage', sel);
+                      }}
+                    >
+                      <PlusIcon size={12} />
+                      <span>暂存选中行 ({formatLineRangeLabel(diffCtxMenu.lineSel)})</span>
+                    </button>
+                    <button
+                      class="context-menu-item danger"
+                      onClick={() => {
+                        const sel = diffCtxMenu.lineSel!;
+                        setDiffCtxMenu(null);
+                        onRequestConfirm({
+                          title: `确认还原选中行 (${formatLineRangeLabel(sel)})`,
+                          message: `确定还原 ${fileName} 中选中的改动行（${formatLineRangeLabel(sel)}）吗？此部分未提交改动将无法恢复。`,
+                          confirmLabel: '确认还原',
+                          danger: true,
+                          onConfirm: () => handleLineAction('revert', sel),
+                        });
+                      }}
+                    >
+                      <UndoIcon size={12} />
+                      <span>还原选中行 ({formatLineRangeLabel(diffCtxMenu.lineSel)})</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      const sel = diffCtxMenu.lineSel!;
+                      setDiffCtxMenu(null);
+                      void handleLineAction('unstage', sel);
+                    }}
+                  >
+                    <MinusIcon size={12} />
+                    <span>取消暂存选中行 ({formatLineRangeLabel(diffCtxMenu.lineSel)})</span>
+                  </button>
+                )}
+                <div class="context-menu-sep" />
+              </>
+            )}
             <button
               class="context-menu-item"
               onClick={() => {

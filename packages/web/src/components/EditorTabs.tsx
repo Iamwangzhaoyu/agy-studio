@@ -10,7 +10,7 @@ import { FileIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
 
 export interface OpenEditorTab {
   key: string;
-  kind: 'edit' | 'diff' | 'search-result' | 'external-file';
+  kind: 'edit' | 'diff' | 'search-result' | 'external-file' | 'multibuffer';
   absPath: string;
   relPath: string;
   fileName: string;
@@ -28,6 +28,7 @@ export interface OpenEditorTab {
   jumpCol?: number;
   searchResultData?: { query: string; matches: import('@shared/types').SearchMatch[] };
   externalFile?: import('./UniversalPreview').ExternalFileData;
+  multiBufferMode?: 'last-turn' | 'all-ai' | 'working';
 }
 
 interface Props {
@@ -194,8 +195,9 @@ export function EditorTabs({
               {tab.pinned && <span class="tab-pin-icon" style={{ fontSize: '10px', opacity: 0.85 }}>📌</span>}
               {tab.kind === 'external-file' && <span class="tab-ext-badge" data-tip="外部拖入文件">📎</span>}
               {tab.kind === 'search-result' && <span class="tab-ext-badge" data-tip="搜索结果页">🔍</span>}
+              {tab.kind === 'multibuffer' && <span class="tab-ext-badge" data-tip="瀑布流聚合 Diff">🌊</span>}
               {tab.repoColor && <span class="repo-dot" style={{ background: tab.repoColor }} />}
-              {tab.kind !== 'search-result' && <FileIcon name={tab.fileName} size={14} />}
+              {tab.kind !== 'search-result' && tab.kind !== 'multibuffer' && <FileIcon name={tab.fileName} size={14} />}
               <span class="editor-tab-label">{tab.fileName}</span>
               {tab.kind === 'diff' && (
                 <span class="editor-tab-disambig">
@@ -257,7 +259,7 @@ export function EditorTabs({
             <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.relPath); setMenu(null); }}>复制相对路径</button>
             <button class="context-menu-item" onClick={() => { const ln = menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1); void copyToClipboard(`${menu.tab.relPath}:${ln}`); setMenu(null); }}>复制带行号路径 ({menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1)})</button>
             <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.absPath); setMenu(null); }}>复制绝对路径</button>
-            {menu.tab.kind !== 'external-file' && menu.tab.kind !== 'search-result' && (
+            {menu.tab.kind !== 'external-file' && menu.tab.kind !== 'search-result' && menu.tab.kind !== 'multibuffer' && (
               <button class="context-menu-item" onClick={() => { onReveal?.(menu.tab.absPath); setMenu(null); }}>在文件树中定位</button>
             )}
           </div>,

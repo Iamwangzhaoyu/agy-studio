@@ -618,6 +618,16 @@ export interface StashEntry {
   message: string;
 }
 
+export interface GitReflogEntry {
+  hash: string;
+  shortHash: string;
+  selector: string;
+  action: string;
+  subject: string;
+  relativeTime: string;
+  timestamp: number;
+}
+
 export interface GlobalSearchMatchContext {
   absPath: string;
   line: number;

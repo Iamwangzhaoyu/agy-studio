@@ -35,6 +35,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
 import { FilesNavIcon, FolderIcon, GitBranchIcon, SearchNavIcon, XIcon } from './components/Icons';
+import { MultiBufferDiff, type MultiBufferMode } from './components/MultiBufferDiff';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
@@ -213,7 +214,11 @@ export function App(): JSX.Element {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; type: 'info' | 'success' | 'error' } | null>(null);
+  const [toast, setToast] = useState<{
+    msg: string;
+    type: 'info' | 'success' | 'error';
+    action?: { label: string; onClick: () => void };
+  } | null>(null);
 
   const uiStateRef = useRef({
     zenMode,
@@ -263,10 +268,16 @@ export function App(): JSX.Element {
   const lastFocusCheckRef = useRef<number>(0);
   const hydratedFromToolRef = useRef(false);
 
-  const showToast = (msg: string, type: 'info' | 'success' | 'error' = 'info') => {
-    setToast({ msg, type });
+  const showToast = (
+    msg: string,
+    type: 'info' | 'success' | 'error' = 'info',
+    action?: { label: string; onClick: () => void },
+    durationMs?: number,
+  ) => {
+    setToast({ msg, type, action });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+    const timeout = durationMs ?? (action ? 5500 : 3200);
+    toastTimer.current = window.setTimeout(() => setToast(null), timeout);
   };
 
   const settings = persisted.settings;
@@ -1240,6 +1251,7 @@ export function App(): JSX.Element {
                 jumpLine: nextTab.jumpLine ?? x.jumpLine,
                 jumpCol: nextTab.jumpCol ?? x.jumpCol,
                 preview: nextTab.preview === false ? false : x.preview,
+                multiBufferMode: nextTab.multiBufferMode ?? x.multiBufferMode,
               }
             : x,
         );
@@ -1950,6 +1962,19 @@ export function App(): JSX.Element {
     });
   };
 
+  const openMultiBufferTab = (mode: MultiBufferMode = 'working') => {
+    if (!activeProject) return;
+    openEditorTab(activeProject.id, {
+      key: 'multibuffer:waterfall',
+      kind: 'multibuffer',
+      absPath: `multibuffer://${activeProject.id}`,
+      relPath: '瀑布流 Diff',
+      fileName: '瀑布流 Diff',
+      multiBufferMode: mode,
+      preview: false,
+    });
+  };
+
   const handleFindInFolder = (includePath: string) => {
     if (!activeProject) return;
     setSidebarCollapsed(false);
@@ -2557,6 +2582,63 @@ export function App(): JSX.Element {
               onDownload={handleDownloadPreviewFile}
             />
           </ErrorBoundary>
+        ) : activeTab.kind === 'multibuffer' ? (
+          <ErrorBoundary name="MultiBufferDiff">
+            <MultiBufferDiff
+              locale={locale}
+              projectId={activeProject?.id ?? null}
+              snapshot={currentRuntime.snapshot}
+              aiItems={aiItems}
+              initialMode={activeTab.multiBufferMode || 'working'}
+              viewedPaths={viewedPaths}
+              onToggleViewed={(absPath) =>
+                setViewedPaths((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(absPath)) next.delete(absPath);
+                  else next.add(absPath);
+                  return next;
+                })
+              }
+              onOpenDiff={(repoPath, relPath, diffMode) => {
+                const repo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo;
+                const absPath = `${repoPath.replace(/[\\/]+$/, '')}/${relPath}`;
+                handleOpenDiff(
+                  {
+                    repoPath,
+                    repoName: repo?.name || repoPath.split('/').pop() || '',
+                    repoColor: repo?.color || '#3b82f6',
+                    relPath,
+                    absPath,
+                    indexStatus: ' ',
+                    worktreeStatus: 'M',
+                    staged: diffMode === 'staged',
+                    unstaged: diffMode !== 'staged',
+                    untracked: false,
+                    conflicted: false,
+                    mtimeMs: Date.now(),
+                  },
+                  diffMode,
+                );
+              }}
+              onOpenFile={(abs, rp) => {
+                const repo = rp
+                  ? currentRuntime.snapshot?.repos.find((r) => r.repo.path === rp)?.repo
+                  : currentRuntime.snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
+                handleOpenFile(abs, repo?.path, repo?.color);
+              }}
+              onAskAi={(prompt) => {
+                void bridge.sendMessageToAI(prompt, false).then((status) => {
+                  showToast(status === 'sent' ? '已发送给 AI 审查' : t(locale, 'copiedFallback'), 'success');
+                });
+              }}
+              onMutated={() => {
+                if (activeProject) void refreshProjectSnapshot(activeProject.id, true);
+                triggerReloadOpenEditors();
+              }}
+              onToast={showToast}
+              onRequestConfirm={setConfirmRequest}
+            />
+          </ErrorBoundary>
         ) : activeTab.kind === 'search-result' && activeTab.searchResultData ? (
           <div class="search-result-tab">
             <div class="search-result-tab-header">
@@ -2839,6 +2921,7 @@ export function App(): JSX.Element {
           void openAiFileRef.current(abs, matched?.workspacePaths, false);
         }}
         onStartAiReview={startAiReview}
+        onOpenMultiBuffer={openMultiBufferTab}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onToggleTerminal={() => void handleToggleTerminalPanel()}
         onToggleThemeReveal={handleToggleThemeReveal}
@@ -3131,6 +3214,7 @@ export function App(): JSX.Element {
                         commitHash,
                       });
                     }}
+                    onOpenMultiBuffer={openMultiBufferTab}
                     onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
                     onRefresh={() => refreshProjectSnapshot(activeProject.id, true)}
                     onFilesMutated={triggerReloadOpenEditors}
@@ -3433,6 +3517,7 @@ export function App(): JSX.Element {
             { id: 'files', label: '显示文件资源管理器', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'files' })); } },
             { id: 'search', label: '全局搜索 (Search)', shortcut: fmtShortcut('⌘⇧F'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
             { id: 'changes', label: '源代码管理 (Git)', shortcut: fmtShortcut('⌘⇧G'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
+            { id: 'multibuffer-diff', label: '打开瀑布流聚合 Diff (MultiBuffer)', run: () => openMultiBufferTab('working') },
             { id: 'sidebar', label: '折叠/展开侧边栏', shortcut: fmtShortcut('⌘B'), run: () => setSidebarCollapsed((v) => !v) },
             { id: 'term', label: '切换底部终端', shortcut: fmtShortcut('⌘`'), run: () => void handleToggleTerminalPanel() },
             { id: 'problems-panel', label: '切换问题面板 (Problems)', shortcut: fmtShortcut('⌘⇧M'), run: () => openBottomTab('problems') },
@@ -3883,7 +3968,27 @@ export function App(): JSX.Element {
       {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}
       <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />
 
-      {toast && <div class={`toast ${toast.type}`}>{toast.msg}</div>}
+      {toast && (
+        <div class={`toast ${toast.type}`}>
+          <span>{toast.msg}</span>
+          {toast.action && (
+            <button
+              class="toast-action-btn"
+              onClick={() => {
+                const fn = toast.action?.onClick;
+                setToast(null);
+                if (toastTimer.current) {
+                  window.clearTimeout(toastTimer.current);
+                  toastTimer.current = null;
+                }
+                fn?.();
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
+        </div>
+      )}
       <GlobalTooltip />
     </div>
   );

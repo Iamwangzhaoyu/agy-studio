@@ -10,6 +10,7 @@ import type {
   GitBlameLineInfo,
   GitChangedFile,
   GitFileStatusCode,
+  GitReflogEntry,
   GitTagInfo,
   HygieneIssue,
   ProjectSnapshot,
@@ -1574,6 +1575,113 @@ export class GitEngine {
       return toActionResult(res);
     });
   }
+
+  /**
+   * Line-level stage, unstage, or revert via `git apply` with selective patch reconstruction.
+   */
+  async applyLineAction(params: {
+    repoPath: string;
+    relPath: string;
+    action: 'stage' | 'unstage' | 'revert';
+    selectedNewLines?: number[];
+    selectedOldLines?: number[];
+    hunkIndex?: number;
+    ignoreWhitespace?: boolean;
+  }): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(params.repoPath);
+    const gitRel = params.relPath.replace(/\\/g, '/');
+
+    return this.queue.enqueue(realRepo, async () => {
+      const diffArgs = ['diff', '--unified=3', '--no-color'];
+      if (params.ignoreWhitespace) diffArgs.push('-w');
+      if (params.action === 'unstage') diffArgs.push('--cached');
+      diffArgs.push('--', gitRel);
+
+      const diffRes = await execGit({ cwd: realRepo, args: diffArgs });
+      if (diffRes.code !== 0 || !diffRes.stdout) {
+        return { ok: false, message: 'No diff hunks available for this file.' };
+      }
+
+      const patch = buildLineSelectionPatch(diffRes.stdout, {
+        action: params.action,
+        selectedNewLines: params.selectedNewLines,
+        selectedOldLines: params.selectedOldLines,
+        hunkIndex: params.hunkIndex,
+      });
+      if (!patch) {
+        return { ok: false, message: '所选范围内无可操作的变更行 / No changed lines selected.' };
+      }
+
+      const applyArgs = ['apply', '--unidiff-zero', '--recount'];
+      if (params.action === 'stage') {
+        applyArgs.push('--cached');
+      } else if (params.action === 'unstage') {
+        applyArgs.push('--cached', '--reverse');
+      } else {
+        applyArgs.push('--reverse');
+      }
+
+      const applyRes = await execGit({ cwd: realRepo, args: applyArgs, input: patch });
+      if (applyRes.code === 0 && params.action === 'revert') {
+        const { absPath } = this.ensureFileInRepo(realRepo, gitRel);
+        this.state.clearDraft(absPath);
+      }
+      return toActionResult(applyRes);
+    });
+  }
+
+  /**
+   * Lightweight Reflog Time Machine: list recent HEAD reflog entries.
+   */
+  async getReflog(repoPath: string, limit = 30): Promise<GitReflogEntry[]> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const SEP = '\x1f';
+    const res = await execGit({
+      cwd: realRepo,
+      args: ['reflog', '-n', String(safeLimit), `--format=%H${SEP}%h${SEP}%gd${SEP}%gs${SEP}%cr${SEP}%ct`],
+    });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+    return res.stdout
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const [hash, shortHash, selector, rawGs, relativeTime, ts] = line.split(SEP);
+        const gs = (rawGs || '').trim();
+        const colonIdx = gs.indexOf(':');
+        const action = colonIdx > 0 ? gs.slice(0, colonIdx).trim() : 'other';
+        const subject = colonIdx > 0 ? gs.slice(colonIdx + 1).trim() : gs;
+        return {
+          hash: hash || '',
+          shortHash: shortHash || (hash || '').slice(0, 7),
+          selector: selector || '',
+          action,
+          subject,
+          relativeTime: relativeTime || '',
+          timestamp: Number(ts) || 0,
+        };
+      })
+      .filter((e) => Boolean(e.hash));
+  }
+
+  /**
+   * Reset repository HEAD to a validated ref/commit hash with soft/mixed/hard mode.
+   */
+  async resetToRef(
+    repoPath: string,
+    targetRef: string,
+    mode: 'soft' | 'mixed' | 'hard' = 'mixed',
+  ): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const safeRef = assertSafeGitRef(targetRef, 'targetRef');
+    return this.queue.enqueue(realRepo, async () => {
+      const res = await execGit({ cwd: realRepo, args: ['reset', `--${mode}`, safeRef] });
+      if (res.code === 0 && mode === 'hard') {
+        this.state.clearDraftsUnder(realRepo);
+      }
+      return toActionResult(res);
+    });
+  }
 }
 
 export function parseUnifiedDiffHunks(diffText: string): DiffHunk[] {
@@ -1635,6 +1743,138 @@ export function buildSingleHunkPatch(fullDiff: string, hunkIndex: number): strin
     hunkLines.pop();
   }
   return `${headerLines.join('\n')}\n${hunkLines.join('\n')}\n`;
+}
+
+/**
+ * Pure function to construct a valid unified diff patch containing only the selected
+ * added/deleted lines for line-level stage (forward apply), unstage (reverse --cached),
+ * or revert (reverse working tree).
+ */
+export function buildLineSelectionPatch(
+  fullDiff: string,
+  params: {
+    action: 'stage' | 'unstage' | 'revert';
+    selectedNewLines?: number[];
+    selectedOldLines?: number[];
+    hunkIndex?: number;
+  },
+): string | null {
+  const selectedNew = new Set(params.selectedNewLines ?? []);
+  const selectedOld = new Set(params.selectedOldLines ?? []);
+  if (selectedNew.size === 0 && selectedOld.size === 0) return null;
+
+  const rawLines = fullDiff.split('\n');
+  const headerLines: string[] = [];
+  const hunkStarts: number[] = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    if (rawLines[i].startsWith('@@ ')) {
+      hunkStarts.push(i);
+    } else if (hunkStarts.length === 0) {
+      headerLines.push(rawLines[i]);
+    }
+  }
+  if (hunkStarts.length === 0) return null;
+
+  const isReverse = params.action === 'unstage' || params.action === 'revert';
+  const outHunks: string[] = [];
+  let runningDelta = 0;
+
+  for (let hIdx = 0; hIdx < hunkStarts.length; hIdx++) {
+    if (params.hunkIndex !== undefined && hIdx !== params.hunkIndex) continue;
+    const start = hunkStarts[hIdx];
+    const end = hIdx + 1 < hunkStarts.length ? hunkStarts[hIdx + 1] : rawLines.length;
+    const header = rawLines[start];
+    const hm = header.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/);
+    if (!hm) continue;
+
+    const origOldStart = Number(hm[1]);
+    const origNewStart = Number(hm[3]);
+    const tail = hm[5] || '';
+
+    const body = rawLines.slice(start + 1, end);
+    while (body.length > 0 && body[body.length - 1] === '') {
+      body.pop();
+    }
+
+    let oldLine = origOldStart;
+    let newLine = origNewStart;
+    const outLines: string[] = [];
+    let oldCount = 0;
+    let newCount = 0;
+    let hasSelectedChange = false;
+    let prevDropped = false;
+
+    for (const line of body) {
+      if (line.startsWith('\\')) {
+        // "\\ No newline at end of file" applies to the immediately preceding line
+        if (!prevDropped) {
+          outLines.push(line);
+        }
+        continue;
+      }
+      if (line.startsWith(' ')) {
+        outLines.push(line);
+        oldCount++;
+        newCount++;
+        oldLine++;
+        newLine++;
+        prevDropped = false;
+      } else if (line.startsWith('-')) {
+        if (selectedOld.has(oldLine)) {
+          outLines.push(line);
+          oldCount++;
+          hasSelectedChange = true;
+          prevDropped = false;
+        } else if (!isReverse) {
+          // Forward stage: unselected deletion remains unchanged in index (context)
+          outLines.push(' ' + line.slice(1));
+          oldCount++;
+          newCount++;
+          prevDropped = false;
+        } else {
+          // Reverse unstage/revert: unselected deletion does not exist in target (drop)
+          prevDropped = true;
+        }
+        oldLine++;
+      } else if (line.startsWith('+')) {
+        if (selectedNew.has(newLine)) {
+          outLines.push(line);
+          newCount++;
+          hasSelectedChange = true;
+          prevDropped = false;
+        } else if (isReverse) {
+          // Reverse unstage/revert: unselected addition exists in target and should stay (context)
+          outLines.push(' ' + line.slice(1));
+          oldCount++;
+          newCount++;
+          prevDropped = false;
+        } else {
+          // Forward stage: unselected addition is not in index and should not be added (drop)
+          prevDropped = true;
+        }
+        newLine++;
+      }
+    }
+
+    if (!hasSelectedChange) continue;
+
+    const nextOldStart = isReverse ? origNewStart + runningDelta : origOldStart;
+    const nextNewStart = isReverse ? origNewStart : origOldStart + runningDelta;
+    if (isReverse) {
+      runningDelta += oldCount - newCount;
+    } else {
+      runningDelta += newCount - oldCount;
+    }
+
+    const finalOldStart = oldCount === 0 ? Math.max(0, nextOldStart - 1) : nextOldStart;
+    const finalNewStart = newCount === 0 ? Math.max(0, nextNewStart - 1) : nextNewStart;
+    outHunks.push(`@@ -${finalOldStart},${oldCount} +${finalNewStart},${newCount} @@${tail}`);
+    outHunks.push(...outLines);
+  }
+
+  if (outHunks.length === 0) return null;
+  return `${headerLines.join('\n')}\n${outHunks.join('\n')}\n`;
 }
 
 export function parseConflictBlocks(content: string): ConflictBlock[] {

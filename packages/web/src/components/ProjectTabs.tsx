@@ -5,6 +5,7 @@ import { t } from '../i18n';
 import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { MoonIcon, PlusIcon, SettingsIcon, SidebarToggleIcon, SunIcon, TerminalIcon, XIcon } from './Icons';
+import { filterLastTurnAiItems } from './MultiBufferDiff';
 
 export interface ProjectBadgeInfo {
   changes: number;
@@ -25,6 +26,7 @@ interface Props {
   onToggleFollowAi?: () => void;
   onOpenAiFile?: (absPath: string) => void;
   onStartAiReview?: () => void;
+  onOpenMultiBuffer?: (mode: 'last-turn' | 'all-ai' | 'working') => void;
   onToggleSidebar: () => void;
   onToggleTerminal: () => void;
   onToggleThemeReveal: (e: MouseEvent) => void;
@@ -52,6 +54,7 @@ export function ProjectTabs({
   onToggleFollowAi,
   onOpenAiFile,
   onStartAiReview,
+  onOpenMultiBuffer,
   onToggleSidebar,
   onToggleTerminal,
   onToggleThemeReveal,
@@ -203,6 +206,19 @@ export function ProjectTabs({
               <span>跟随 AI 自动弹 Diff</span>
               <input type="checkbox" checked={followAi} onChange={() => onToggleFollowAi?.()} />
             </label>
+            {onOpenMultiBuffer && (
+              <button
+                class="context-menu-item"
+                style={{ color: 'var(--accent)', fontWeight: 600 }}
+                onClick={() => {
+                  const lt = filterLastTurnAiItems(aiItems);
+                  onOpenMultiBuffer(lt.length > 0 ? 'last-turn' : 'all-ai');
+                  setAiOpen(false);
+                }}
+              >
+                <span>🌊 瀑布流审查本轮 AI 改动 ({filterLastTurnAiItems(aiItems).length})</span>
+              </button>
+            )}
             {onStartAiReview && aiItems.some((it) => it.action !== 'read') && (
               <button
                 class="context-menu-item"

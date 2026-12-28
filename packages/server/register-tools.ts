@@ -7,18 +7,19 @@ import { z } from 'zod';
 import type { ActivityTab, FileTreeNode, GitFileStatusCode, OpenToolResult, ProjectSnapshot } from '@shared/types';
 import {
   computeProjectRev,
+  discoverReposInProject,
   invalidateDiscoveryCache,
   openTerminalInDir,
   pickFolderNative,
   resolveSmartProjectRoot,
 } from './discovery';
-import { FsEngine } from './fs-engine';
+import { FsEngine, isBinaryBuffer } from './fs-engine';
 import { FsWatcher } from './fs-watcher';
 import { GitEngine } from './git-engine';
 import type { HistoryEngine } from './history-engine';
 import type { LspEngine } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
-import { assertWithinAllowedRoots } from './security';
+import { assertWithinAllowedRoots, execGit } from './security';
 import { StateStore } from './state';
 import { TerminalEngine } from './terminal-engine';
 
@@ -2740,4 +2741,223 @@ export function registerAgyStudioCapabilities(
       }
     },
   );
+
+  // --- Batch 11: Line-Level Diff Actions, Reflog Time Machine & AI Turn Rollback (APP_ONLY_META) ---
+
+  mcp.registerTool(
+    'agy_git_line_action',
+    {
+      description: 'Stage, unstage, or revert selected diff lines via selective unified patch',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        relPath: z.string().min(1),
+        action: z.enum(['stage', 'unstage', 'revert']),
+        selectedNewLines: z.array(z.number().int().min(1)).optional(),
+        selectedOldLines: z.array(z.number().int().min(1)).optional(),
+        hunkIndex: z.number().int().min(0).optional(),
+        ignoreWhitespace: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.applyLineAction(args);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_reflog',
+    {
+      description: 'List recent Git reflog entries for lightweight Time Machine recovery',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const entries = await git.getReflog(args.repoPath, args.limit ?? 30);
+        return okResult({ entries });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_reset_ref',
+    {
+      description: 'Reset repository HEAD to a validated ref/commit hash with soft/mixed/hard mode',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        targetRef: z.string().min(1),
+        mode: z.enum(['soft', 'mixed', 'hard']).default('mixed'),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.resetToRef(args.repoPath, args.targetRef, args.mode);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_agent_rollback_turn',
+    {
+      description: 'Batch rollback files modified or created by the last AI turn (Git checkout / Trash / Local History)',
+      inputSchema: {
+        projectId: z.string().min(1),
+        files: z
+          .array(
+            z.object({
+              absPath: z.string().min(1),
+              action: z.enum(['edit', 'create', 'read']).optional(),
+              ts: z.number().optional(),
+            }),
+          )
+          .min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await rollbackAgentTurnFiles(services, args);
+        invalidateWarmCache(args.projectId);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+}
+
+export async function rollbackAgentTurnFiles(
+  services: Pick<ServerServices, 'state' | 'queue' | 'fs' | 'history'>,
+  params: {
+    projectId: string;
+    files: Array<{ absPath: string; action?: 'edit' | 'create' | 'read'; ts?: number }>;
+    trashDir?: string;
+  },
+): Promise<{ ok: true; restored: string[]; skipped: Array<{ absPath: string; reason: string }> }> {
+  const { state, queue, fs: fsEngine, history } = services;
+  const project = state.getProject(params.projectId);
+  if (!project) throw new Error(`Project not found: ${params.projectId}`);
+
+  const allowedRoots = state.getAllAllowedRoots();
+  const { repos } = discoverReposInProject(project);
+  const repoRealList = repos
+    .map((r) => {
+      try {
+        return { raw: r.path, real: fs.realpathSync(r.path) };
+      } catch {
+        return { raw: r.path, real: path.resolve(r.path) };
+      }
+    })
+    .sort((a, b) => b.real.length - a.real.length);
+
+  const restored: string[] = [];
+  const skipped: Array<{ absPath: string; reason: string }> = [];
+
+  const backupIfText = (realPath: string) => {
+    try {
+      if (!fs.existsSync(realPath) || !fs.statSync(realPath).isFile()) return;
+      const buf = fs.readFileSync(realPath);
+      if (!isBinaryBuffer(buf) && buf.length <= 512 * 1024) {
+        history.saveSnapshot(realPath, buf.toString('utf8'));
+      }
+    } catch {
+      // non-fatal backup failure
+    }
+  };
+
+  for (const item of params.files) {
+    if (item.action === 'read') {
+      skipped.push({ absPath: item.absPath, reason: '只读记录无需回滚' });
+      continue;
+    }
+    let realPath: string;
+    try {
+      realPath = assertWithinAllowedRoots(item.absPath, allowedRoots);
+    } catch (err) {
+      skipped.push({ absPath: item.absPath, reason: err instanceof Error ? err.message : '路径超出允许范围' });
+      continue;
+    }
+
+    const matchedRepo = repoRealList.find(
+      (r) => realPath === r.real || realPath.startsWith(r.real + path.sep),
+    );
+
+    if (matchedRepo) {
+      const relPath = path.relative(matchedRepo.real, realPath).replace(/\\/g, '/');
+      const trackedRes = await execGit({
+        cwd: matchedRepo.real,
+        args: ['ls-files', '--error-unmatch', '--', relPath],
+      });
+      if (trackedRes.code === 0) {
+        backupIfText(realPath);
+        const coRes = await queue.enqueue(matchedRepo.real, () =>
+          execGit({ cwd: matchedRepo.real, args: ['checkout', '--', relPath] }),
+        );
+        if (coRes.code === 0) {
+          state.clearDraft(realPath);
+          restored.push(realPath);
+        } else {
+          skipped.push({ absPath: realPath, reason: coRes.stderr.trim() || 'git checkout 失败' });
+        }
+        continue;
+      }
+
+      if (item.action === 'create') {
+        if (!fs.existsSync(realPath)) {
+          skipped.push({ absPath: realPath, reason: '文件已不存在' });
+          continue;
+        }
+        backupIfText(realPath);
+        try {
+          fsEngine.deleteEntry(realPath, { permanent: false, trashDir: params.trashDir });
+          state.clearDraft(realPath);
+          restored.push(realPath);
+        } catch (err) {
+          skipped.push({ absPath: realPath, reason: err instanceof Error ? err.message : '移入废纸篓失败' });
+        }
+        continue;
+      }
+    }
+
+    // Non-Git file (or untracked non-create file): fallback to Local History snapshot
+    const entries = history.list(realPath);
+    const target = item.ts
+      ? entries.find((e) => e.timestamp < item.ts!)
+      : entries[0];
+    if (!target) {
+      skipped.push({ absPath: realPath, reason: '无可用的本地历史快照' });
+      continue;
+    }
+    const snap = history.read(realPath, target.id);
+    if (!snap) {
+      skipped.push({ absPath: realPath, reason: '历史快照读取失败' });
+      continue;
+    }
+    try {
+      backupIfText(realPath);
+      fsEngine.writeFile({ absPath: realPath, content: snap.content, force: true });
+      state.clearDraft(realPath);
+      restored.push(realPath);
+    } catch (err) {
+      skipped.push({ absPath: realPath, reason: err instanceof Error ? err.message : '恢复快照失败' });
+    }
+  }
+
+  return { ok: true, restored, skipped };
 }

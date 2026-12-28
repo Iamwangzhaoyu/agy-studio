@@ -8,6 +8,7 @@ import type {
   CommitLogItem,
   GitActionResult,
   GitChangedFile,
+  GitReflogEntry,
   GitTagInfo,
   HygieneIssue,
   Locale,
@@ -53,11 +54,12 @@ interface Props {
   onOpenSource?: (absPath: string, repoPath?: string, repoColor?: string) => void;
   onRevealInTree?: (absPath: string) => void;
   onOpenCommitDiff?: (repoPath: string, commitHash: string, relPath: string, repoColor?: string) => void;
+  onOpenMultiBuffer?: (mode: 'last-turn' | 'all-ai' | 'working') => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
   onRefresh: () => Promise<void>;
   onFilesMutated: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
-  onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
+  onToast: (msg: string, type?: 'info' | 'success' | 'error', action?: { label: string; onClick: () => void }, durationMs?: number) => void;
 }
 
 interface PendingHygieneCommit {
@@ -94,6 +96,7 @@ export function SourceControl({
   onOpenSource,
   onRevealInTree,
   onOpenCommitDiff,
+  onOpenMultiBuffer,
   onAttachPath,
   onRefresh,
   onFilesMutated,
@@ -144,6 +147,8 @@ export function SourceControl({
   const [expandedCommitFiles, setExpandedCommitFiles] = useState<Record<string, CommitFileChange[]>>({});
   const [openTagsRepos, setOpenTagsRepos] = useState<Record<string, boolean>>({});
   const [tagsByRepo, setTagsByRepo] = useState<Record<string, GitTagInfo[]>>({});
+  const [openReflogRepos, setOpenReflogRepos] = useState<Record<string, boolean>>({});
+  const [reflogByRepo, setReflogByRepo] = useState<Record<string, GitReflogEntry[]>>({});
 
   const branchReqSeqRef = useRef(0);
   const compareSeqRef = useRef(0);
@@ -199,6 +204,7 @@ export function SourceControl({
     setCommitFilterByRepo({});
     setExpandedCommitFiles({});
     setTagsByRepo({});
+    setReflogByRepo({});
   }, [snapshot?.project.id]);
 
   useEffect(() => {
@@ -251,6 +257,44 @@ export function SourceControl({
       setTagsByRepo((prev) => ({ ...prev, [repoPath]: res.tags || [] }));
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const loadReflog = async (repoPath: string) => {
+    try {
+      const res = await bridge.callTool<{ entries: GitReflogEntry[] }>('agy_git_reflog', { repoPath, limit: 25 });
+      setReflogByRepo((prev) => ({ ...prev, [repoPath]: res.entries || [] }));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const openReflogPanel = (repoPath: string) => {
+    setOpenReflogRepos((prev) => ({ ...prev, [repoPath]: true }));
+    void loadReflog(repoPath);
+  };
+
+  const executeReflogReset = async (repoPath: string, entry: GitReflogEntry, mode: 'soft' | 'mixed' | 'hard') => {
+    setBusyRepo(repoPath);
+    try {
+      const res = await bridge.callTool<GitActionResult>('agy_git_reset_ref', {
+        repoPath,
+        targetRef: entry.hash,
+        mode,
+      });
+      if (!res.ok) throw new Error(res.message || res.stderr || 'Reset 失败');
+      await onRefresh();
+      onFilesMutated();
+      if (openHistoryRepos[repoPath]) void loadCommitHistory(repoPath);
+      if (openReflogRepos[repoPath]) void loadReflog(repoPath);
+      onToast(`已执行 git reset --${mode} ${entry.shortHash}`, 'success', {
+        label: '打开时间机器',
+        onClick: () => openReflogPanel(repoPath),
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyRepo(null);
     }
   };
 
@@ -314,6 +358,7 @@ export function SourceControl({
   };
 
   const handleCheckout = async (repoPath: string, branch: string, create = false) => {
+    const prevBranch = repos.find((r) => r.repo.path === repoPath)?.repo.branch;
     setBusyRepo(repoPath);
     try {
       const res = await bridge.callTool<GitActionResult>('agy_git_checkout', { repoPath, branch, create });
@@ -322,7 +367,15 @@ export function SourceControl({
       setNewBranchName('');
       await onRefresh();
       onFilesMutated();
-      onToast(`已切换到分支 ${res.branch || branch}`, 'success');
+      if (openReflogRepos[repoPath]) void loadReflog(repoPath);
+      const nextBranch = res.branch || branch;
+      onToast(
+        `已切换到分支 ${nextBranch}`,
+        'success',
+        prevBranch && prevBranch !== nextBranch
+          ? { label: `切回 ${prevBranch}`, onClick: () => void handleCheckout(repoPath, prevBranch, false) }
+          : undefined,
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -473,8 +526,25 @@ export function SourceControl({
       }
       commitHistIdxRef.current[repoPath] = -1;
       setCommitMsgs((prev) => ({ ...prev, [repoPath]: '' }));
-      onToast(`提交成功 ${res.commitHash || ''}`, 'success');
+      onToast(`提交成功 ${res.commitHash || ''}`, 'success', {
+        label: '撤销提交',
+        onClick: () => {
+          setBusyRepo(repoPath);
+          void bridge
+            .callTool<GitActionResult>('agy_git_undo_commit', { repoPath })
+            .then(async (undoRes) => {
+              if (!undoRes.ok) throw new Error(undoRes.message || undoRes.stderr || '撤销提交失败');
+              await onRefresh();
+              if (openHistoryRepos[repoPath]) void loadCommitHistory(repoPath);
+              if (openReflogRepos[repoPath]) void loadReflog(repoPath);
+              onToast('已撤销上次提交（改动已保留在暂存区）', 'success');
+            })
+            .catch((e) => onToast(e instanceof Error ? e.message : String(e), 'error'))
+            .finally(() => setBusyRepo(null));
+        },
+      });
       if (openHistoryRepos[repoPath]) void loadCommitHistory(repoPath);
+      if (openReflogRepos[repoPath]) void loadReflog(repoPath);
 
       if (opts.pushAfter) {
         await handlePush(repoPath, false);
@@ -836,6 +906,11 @@ export function SourceControl({
       <div class="sidebar-header">
         <span>{t(locale, 'changes')}</span>
         <div style={{ display: 'flex', gap: '2px' }}>
+          {onOpenMultiBuffer && (
+            <button class="icon-btn" data-tip="打开瀑布流聚合 Diff (MultiBuffer)" onClick={() => onOpenMultiBuffer('working')}>
+              🌊
+            </button>
+          )}
           <button class={`icon-btn ${viewMode === 'list' ? 'active' : ''}`} data-tip={t(locale, 'viewList')} onClick={() => onChangeViewMode('list')}>
             <ListIcon size={13} />
           </button>
@@ -1402,7 +1477,15 @@ export function SourceControl({
                                         onClick={async () => {
                                           const res = await bridge.callTool<GitActionResult>('agy_git_stash_pop', { repoPath: r.repo.path, index: st.index });
                                           if (!res.ok) onToast(res.message || res.stderr || 'Stash 操作失败', 'error');
-                                          else { await onRefresh(); await loadStashes(r.repo.path); onFilesMutated(); onToast('已弹出 Stash', 'success'); }
+                                          else {
+                                            await onRefresh();
+                                            await loadStashes(r.repo.path);
+                                            onFilesMutated();
+                                            onToast('已弹出 Stash', 'success', {
+                                              label: '打开时间机器',
+                                              onClick: () => openReflogPanel(r.repo.path),
+                                            });
+                                          }
                                         }}
                                       >
                                         <ArrowUpIcon size={11} />
@@ -1626,6 +1709,96 @@ export function SourceControl({
                                         <TrashIcon size={11} />
                                       </button>
                                     </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Lightweight Reflog Time Machine (Batch 11) */}
+                        <div style={{ borderTop: '1px solid var(--border-subtle)' }}>
+                          <div
+                            class="section-label"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => {
+                              const next = !openReflogRepos[r.repo.path];
+                              setOpenReflogRepos((prev) => ({ ...prev, [r.repo.path]: next }));
+                              if (next) void loadReflog(r.repo.path);
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <ChevronIcon open={!!openReflogRepos[r.repo.path]} size={10} />
+                              时间机器 (REFLOG) {(reflogByRepo[r.repo.path]?.length || 0) > 0 ? `(${reflogByRepo[r.repo.path].length})` : ''}
+                            </span>
+                            {openReflogRepos[r.repo.path] && (
+                              <button class="tab-icon-btn" data-tip="刷新 Reflog" onClick={(e) => { e.stopPropagation(); void loadReflog(r.repo.path); }}>
+                                <RefreshIcon size={10} />
+                              </button>
+                            )}
+                          </div>
+                          {openReflogRepos[r.repo.path] && (
+                            <div class="reflog-list">
+                              {(reflogByRepo[r.repo.path] || []).length === 0 ? (
+                                <div class="tree-empty-hint" style={{ paddingLeft: '12px' }}>暂无 Reflog 记录</div>
+                              ) : (
+                                (reflogByRepo[r.repo.path] || []).map((entry) => (
+                                  <div key={`${entry.selector}:${entry.hash}`} class="reflog-row">
+                                    <div class="reflog-row-top">
+                                      <span class="kbd reflog-selector">{entry.selector}</span>
+                                      <span class="kbd reflog-hash">{entry.shortHash}</span>
+                                      <span class="reflog-action-tag">{entry.action}</span>
+                                      <span class="reflog-time">{entry.relativeTime}</span>
+                                    </div>
+                                    <div class="reflog-row-subject" data-tip={entry.subject}>{entry.subject}</div>
+                                    <div class="reflog-row-actions">
+                                      <button
+                                        class="reflog-btn"
+                                        disabled={isBusy}
+                                        data-tip={`git reset --soft ${entry.shortHash}（保留更改在暂存区）`}
+                                        onClick={() => void executeReflogReset(r.repo.path, entry, 'soft')}
+                                      >
+                                        Soft
+                                      </button>
+                                      <button
+                                        class="reflog-btn"
+                                        disabled={isBusy}
+                                        data-tip={`git reset --mixed ${entry.shortHash}（保留更改在工作区）`}
+                                        onClick={() =>
+                                          onRequestConfirm({
+                                            title: `确认 Mixed Reset 到 ${entry.shortHash}`,
+                                            message: `确定将仓库 "${r.repo.name}" 重置到 ${entry.shortHash} (${entry.selector}) 吗？暂存区会被重置，但工作区文件改动会保留。`,
+                                            confirmLabel: '确认 Mixed Reset',
+                                            onConfirm: () => executeReflogReset(r.repo.path, entry, 'mixed'),
+                                          })
+                                        }
+                                      >
+                                        Mixed
+                                      </button>
+                                      <button
+                                        class="reflog-btn danger"
+                                        disabled={isBusy}
+                                        data-tip={`git reset --hard ${entry.shortHash}（丢弃工作区与暂存区全部未提交改动）`}
+                                        onClick={() =>
+                                          onRequestConfirm({
+                                            title: `确认 Hard Reset 到 ${entry.shortHash}`,
+                                            message: `危险操作：确定将仓库 "${r.repo.name}" 强制回滚到 ${entry.shortHash} (${entry.selector}) 吗？所有未提交的工作区和暂存区改动都将丢失！`,
+                                            confirmLabel: '确认 Hard Reset',
+                                            danger: true,
+                                            onConfirm: () => executeReflogReset(r.repo.path, entry, 'hard'),
+                                          })
+                                        }
+                                      >
+                                        Hard
+                                      </button>
+                                      <button
+                                        class="reflog-btn"
+                                        data-tip={`复制完整 Hash (${entry.hash})`}
+                                        onClick={() => copyText(entry.hash, '完整 Hash')}
+                                      >
+                                        复制 Hash
+                                      </button>
+                                    </div>
                                   </div>
                                 ))
                               )}
