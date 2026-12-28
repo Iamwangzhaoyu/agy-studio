@@ -1,7 +1,7 @@
 import { createPortal } from 'preact/compat';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { FileTreeNode, GitFileStatusCode, Locale, ProjectSnapshot, SymbolItem } from '@shared/types';
+import type { AgentActivityItem, FileTreeNode, GitFileStatusCode, Locale, ProjectScriptItem, ProjectSnapshot, SymbolItem } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t } from '../i18n';
 import { fmtShortcut } from '../utils/platform';
@@ -69,6 +69,8 @@ interface Props {
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
   onAddFolderToProject: () => void;
   onRefresh: () => void;
+  aiItems?: AgentActivityItem[];
+  onRunScript?: (script: ProjectScriptItem) => void;
   onEntryDeleted: (absPath: string, isDir: boolean) => void;
   onEntryRenamed: (oldPath: string, newPath: string, isDir: boolean) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
@@ -139,6 +141,8 @@ export function FileTree({
   onAttachPath,
   onAddFolderToProject,
   onRefresh,
+  aiItems = [],
+  onRunScript,
   onEntryDeleted,
   onEntryRenamed,
   onRequestConfirm,
@@ -184,6 +188,43 @@ export function FileTree({
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [outlineSymbols, setOutlineSymbols] = useState<SymbolItem[]>([]);
   const [outlineLoading, setOutlineLoading] = useState(false);
+  const [scriptsOpen, setScriptsOpen] = useState(false);
+  const [scripts, setScripts] = useState<ProjectScriptItem[]>([]);
+
+  useEffect(() => {
+    const projectId = snapshot?.project.id;
+    if (!projectId) {
+      setScripts([]);
+      return;
+    }
+    let cancelled = false;
+    void bridge
+      .callTool<{ scripts: ProjectScriptItem[] }>('agy_fs_list_scripts', { projectId })
+      .then((res) => {
+        if (!cancelled) setScripts(res.scripts || []);
+      })
+      .catch(() => {
+        if (!cancelled) setScripts([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot?.project.id, snapshot?.rev]);
+
+  const aiModifiedMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const now = Date.now();
+    for (const item of aiItems) {
+      if (!item.absPath || !item.ts) continue;
+      const ageMs = now - item.ts;
+      if (ageMs < 0 || ageMs > 30 * 60 * 1000) continue;
+      const key = item.absPath.replace(/\\/g, '/');
+      if (map.has(key)) continue;
+      const mins = Math.floor(ageMs / 60000);
+      map.set(key, mins < 1 ? '刚刚' : `${mins}m`);
+    }
+    return map;
+  }, [aiItems]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -989,6 +1030,11 @@ export function FileTree({
             </span>
           )}
 
+          {!node.isDir && aiModifiedMap.has(node.absPath.replace(/\\/g, '/')) && (
+            <span class="tree-ai-badge" data-tip="AI 最近 30 分钟内修改过此文件">
+              AI · {aiModifiedMap.get(node.absPath.replace(/\\/g, '/'))}
+            </span>
+          )}
           {node.gitStatus && !node.isDir && <span class={`git-badge ${node.gitStatus}`}>{node.gitStatus}</span>}
           {node.gitStatus && node.isDir && <span class={`git-dir-dot ${node.gitStatus}`} />}
 
@@ -1273,6 +1319,39 @@ export function FileTree({
         </div>
       )}
 
+      {(() => {
+        const ENTRY_NAMES = ['agents.md', 'claude.md', 'readme.md', 'package.json'];
+        const quickEntries: Array<{ name: string; absPath: string; repoPath?: string; repoColor?: string }> = [];
+        const seen = new Set<string>();
+        for (const target of ENTRY_NAMES) {
+          if (quickEntries.length >= 4) break;
+          for (const r of roots) {
+            const kids = childrenMap[r.path] || [];
+            const hit = kids.find((k) => !k.isDir && k.name.toLowerCase() === target);
+            if (hit && !seen.has(hit.absPath)) {
+              seen.add(hit.absPath);
+              quickEntries.push({ name: hit.name, absPath: hit.absPath, repoPath: r.repoPath, repoColor: r.color });
+              break;
+            }
+          }
+        }
+        if (quickEntries.length === 0) return null;
+        return (
+          <div class="tree-quick-chips">
+            {quickEntries.map((item) => (
+              <button
+                key={item.absPath}
+                class={`tree-quick-chip ${activeFilePath === item.absPath ? 'active' : ''}`}
+                data-tip={`快速打开 ${item.absPath}`}
+                onClick={() => onOpenFile(item.absPath, item.repoPath, item.repoColor, { preview: false })}
+              >
+                {item.name}
+              </button>
+            ))}
+          </div>
+        );
+      })()}
+
       <div
         ref={scrollContainerRef}
         class="sidebar-scroll"
@@ -1343,6 +1422,49 @@ export function FileTree({
           </div>
         )}
       </div>
+
+      {/* Collapsible Project Scripts Quick Launcher */}
+      {scripts.length > 0 && (
+        <div class={`outline-section ${scriptsOpen ? 'open' : ''}`}>
+          <button
+            class="outline-header"
+            onClick={() => setScriptsOpen((v) => !v)}
+            data-tip={scriptsOpen ? '折叠项目脚本启动器' : '展开项目脚本启动器（package.json / Makefile）'}
+          >
+            <ChevronIcon open={scriptsOpen} />
+            <span class="outline-title">脚本 (SCRIPTS)</span>
+            <span class="outline-count">{scripts.length}</span>
+          </button>
+          {scriptsOpen && (
+            <div class="outline-body">
+              {scripts.map((sc) => (
+                <div
+                  key={`${sc.cwd}:${sc.source}:${sc.name}`}
+                  class="script-item"
+                  data-tip={`${sc.command} (${sc.cwd})`}
+                  onClick={() => onRunScript?.(sc)}
+                >
+                  <span class={`script-src-tag ${sc.source === 'Makefile' ? 'makefile' : 'npm'}`}>{sc.source === 'Makefile' ? 'make' : 'npm'}</span>
+                  <span class="script-name">
+                    {sc.name}
+                    {sc.repoName ? <span style={{ opacity: 0.55, marginLeft: '5px', fontSize: '10px' }}>({sc.repoName})</span> : null}
+                  </span>
+                  <button
+                    class="tab-icon-btn script-run-btn"
+                    data-tip={`在内置终端执行：${sc.command}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRunScript?.(sc);
+                    }}
+                  >
+                    ▶
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Portaled Right-click Context Menu */}
       {ctxMenu &&

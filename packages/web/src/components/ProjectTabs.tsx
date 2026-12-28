@@ -36,6 +36,7 @@ interface Props {
   onOpenQuickOpen: () => void;
   onToggleLocale: () => void;
   onOpenSettings: () => void;
+  onOpenShortcuts?: () => void;
 }
 
 export function ProjectTabs({
@@ -61,6 +62,7 @@ export function ProjectTabs({
   onOpenAddModal,
   onOpenQuickOpen,
   onOpenSettings,
+  onOpenShortcuts,
 }: Props): JSX.Element {
   const [aiOpen, setAiOpen] = useState(false);
   const [dragProjectId, setDragProjectId] = useState<string | null>(null);
@@ -245,6 +247,15 @@ export function ProjectTabs({
         <button class="icon-btn" onClick={onOpenQuickOpen} data-tip={t(locale, 'quickOpen')}>
           <span class="kbd">{fmtShortcut('⌘P')}</span>
         </button>
+        {onOpenShortcuts && (
+          <button
+            class="icon-btn"
+            onClick={onOpenShortcuts}
+            data-tip={locale === 'zh-CN' ? `快捷键速查卡 (${fmtShortcut('⌘K ⌘S')})` : `Keyboard Shortcuts (${fmtShortcut('⌘K ⌘S')})`}
+          >
+            <span style={{ fontSize: '12px', fontWeight: 700, lineHeight: 1 }}>?</span>
+          </button>
+        )}
         <button
           class="icon-btn"
           onClick={onToggleThemeReveal}

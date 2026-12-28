@@ -250,7 +250,7 @@ export function EditorTabs({
             <button class="context-menu-item" onClick={() => { onClose(menu.tab.key); setMenu(null); }}>关闭</button>
             <button class="context-menu-item" onClick={() => { onBatchClose?.('others', menu.tab.key); setMenu(null); }}>关闭其他</button>
             <button class="context-menu-item" onClick={() => { onBatchClose?.('right', menu.tab.key); setMenu(null); }}>关闭右侧</button>
-            <button class="context-menu-item" onClick={() => { onBatchClose?.('saved', menu.tab.key); setMenu(null); }}>关闭已保存</button>
+            <button class="context-menu-item" onClick={() => { onBatchClose?.('saved', menu.tab.key); setMenu(null); }}>关闭未修改标签</button>
             <button class="context-menu-item" onClick={() => { onBatchClose?.('all', menu.tab.key); setMenu(null); }}>关闭全部</button>
             <div class="context-menu-sep" />
             <button class="context-menu-item" onClick={() => { onTogglePin?.(menu.tab.key); setMenu(null); }}>{menu.tab.pinned ? '取消固定' : '固定标签'}</button>

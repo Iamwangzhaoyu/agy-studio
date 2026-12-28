@@ -141,12 +141,93 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Guard against catastrophic backtracking (ReDoS) in user-supplied regular expressions.
+ */
+export function assertSafeRegex(pattern: string): void {
+  if (typeof pattern !== 'string') throw new Error('Invalid regex pattern');
+  if (pattern.length > 500) {
+    throw new Error('正则表达式过长（超过 500 字符上限），请精简后重试 / Regex pattern too long (max 500 chars).');
+  }
+  const nestedQuantifier = /\((?:[^()\\]|\\.)*?(?:\+|\*|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:\+|\*|\{\d+,\d*\})/;
+  const stackedWildcards = /(?:\.[*+][^.*+]*){4,}/;
+  const quantifiedAlt = /\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:\+|\*|\{\d+,\d*\})/;
+  if (nestedQuantifier.test(pattern) || stackedWildcards.test(pattern)) {
+    throw new Error('检测到高风险嵌套量词正则（可能导致 ReDoS 卡死），请简化表达式 / Unsafe nested-quantifier regex rejected to prevent ReDoS.');
+  }
+  if (quantifiedAlt.test(pattern)) {
+    for (const m of pattern.matchAll(/\(([^()]+)\)\s*(?:\+|\*|\{\d+,\d*\})/g)) {
+      const inner = m[1];
+      if (!inner || !inner.includes('|')) continue;
+      const branches = inner.split('|').map((b) => b.replace(/^\?:?/, ''));
+      const hasInnerQuant = /[+*]/.test(inner);
+      let hasPrefixOverlap = false;
+      for (let i = 0; i < branches.length && !hasPrefixOverlap; i++) {
+        for (let j = i + 1; j < branches.length; j++) {
+          const a = branches[i];
+          const b = branches[j];
+          if (a && b && (a.startsWith(b) || b.startsWith(a))) {
+            hasPrefixOverlap = true;
+            break;
+          }
+        }
+      }
+      if (hasInnerQuant || hasPrefixOverlap) {
+        throw new Error('检测到高风险回溯正则，请简化表达式 / Unsafe backtracking regex rejected.');
+      }
+    }
+  }
+}
+
+/**
+ * Atomic file write preserving existing file permissions (mode).
+ */
+function writeFileAtomic(realPath: string, data: Buffer | string): void {
+  const dir = path.dirname(realPath);
+  fs.mkdirSync(dir, { recursive: true });
+  let mode: number | undefined;
+  try {
+    mode = fs.statSync(realPath).mode;
+  } catch {
+    mode = undefined;
+  }
+  const tmpPath = path.join(
+    dir,
+    `.agy-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    if (typeof data === 'string') {
+      fs.writeFileSync(tmpPath, data, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+    } else {
+      fs.writeFileSync(tmpPath, data, mode !== undefined ? { mode } : undefined);
+    }
+    if (mode !== undefined) {
+      try {
+        fs.chmodSync(tmpPath, mode);
+      } catch {
+        // ignore chmod failure on unsupported filesystems
+      }
+    }
+    fs.renameSync(tmpPath, realPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 function buildSearchRegExp(params: {
   query: string;
   regex?: boolean;
   caseSensitive?: boolean;
   wholeWord?: boolean;
 }): RegExp {
+  if (params.regex) {
+    assertSafeRegex(params.query);
+  }
   const normalized = params.regex ? params.query : params.query.replace(/\r\n?/g, '\n');
   const source = params.regex
     ? normalized
@@ -700,9 +781,8 @@ export class FsEngine {
       }
     }
 
-    fs.mkdirSync(path.dirname(realPath), { recursive: true });
     const nextBuf = Buffer.from(params.content, 'utf8');
-    fs.writeFileSync(realPath, nextBuf);
+    writeFileAtomic(realPath, nextBuf);
     const stat = fs.statSync(realPath);
     const sha256 = crypto.createHash('sha256').update(nextBuf).digest('hex');
     this.state.clearDraft(realPath);
@@ -2487,7 +2567,10 @@ export class FsEngine {
     matchLength: number;
     replacement: string;
     preserveCase?: boolean;
-  }): { ok: boolean; updated: boolean; error?: string } {
+    query?: string;
+    regex?: boolean;
+    caseSensitive?: boolean;
+  }): { ok: boolean; updated: boolean; replacedLength?: number; error?: string } {
     const real = assertWithinAllowedRoots(params.absPath, this.getAllowedRoots());
     const src = fs.readFileSync(real, 'utf8');
     const lines = src.split('\n');
@@ -2501,13 +2584,128 @@ export class FsEngine {
     const start = Math.max(0, params.column - 1);
     const end = Math.min(lineText.length, start + Math.max(0, params.matchLength));
     const matched = lineText.slice(start, end);
-    const rep = params.preserveCase ? applyPreserveCase(matched, params.replacement) : params.replacement;
+    let rawRep = params.replacement;
+    if (params.regex && params.query) {
+      assertSafeRegex(params.query);
+      const re = new RegExp(params.query, params.caseSensitive ? '' : 'i');
+      rawRep = matched.replace(re, params.replacement);
+    }
+    const rep = params.preserveCase ? applyPreserveCase(matched, rawRep) : rawRep;
     lines[idx] = lineText.slice(0, start) + rep + lineText.slice(end) + (hasCr ? '\r' : '');
     const next = lines.join('\n');
-    if (next === src) return { ok: true, updated: false };
-    fs.writeFileSync(real, next, 'utf8');
+    if (next === src) return { ok: true, updated: false, replacedLength: rep.length };
+    writeFileAtomic(real, next);
     this.state.clearDraft(real);
-    return { ok: true, updated: true };
+    return { ok: true, updated: true, replacedLength: rep.length };
+  }
+
+  /**
+   * Scan project roots and 1-level subdirectories for runnable package.json scripts and Makefile targets.
+   */
+  listProjectScripts(project: ProjectTabConfig): Array<{
+    name: string;
+    command: string;
+    cwd: string;
+    source: 'package.json' | 'Makefile';
+    repoName?: string;
+  }> {
+    const results: Array<{
+      name: string;
+      command: string;
+      cwd: string;
+      source: 'package.json' | 'Makefile';
+      repoName?: string;
+    }> = [];
+    const visitedDirs = new Set<string>();
+
+    const scanDir = (dir: string, repoName?: string) => {
+      let realDir: string;
+      try {
+        realDir = fs.realpathSync(dir);
+      } catch {
+        return;
+      }
+      if (visitedDirs.has(realDir)) return;
+      visitedDirs.add(realDir);
+
+      const pkgPath = path.join(realDir, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, unknown> };
+          if (pkg?.scripts && typeof pkg.scripts === 'object') {
+            const runner = fs.existsSync(path.join(realDir, 'pnpm-lock.yaml'))
+              ? 'pnpm run'
+              : fs.existsSync(path.join(realDir, 'yarn.lock'))
+                ? 'yarn'
+                : fs.existsSync(path.join(realDir, 'bun.lockb')) || fs.existsSync(path.join(realDir, 'bun.lock'))
+                  ? 'bun run'
+                  : 'npm run';
+            for (const [name, cmdVal] of Object.entries(pkg.scripts)) {
+              if (!name || typeof cmdVal !== 'string') continue;
+              results.push({
+                name,
+                command: `${runner} ${name}`,
+                cwd: realDir,
+                source: 'package.json',
+                repoName,
+              });
+            }
+          }
+        } catch {
+          // ignore malformed package.json
+        }
+      }
+
+      for (const mkName of ['Makefile', 'makefile']) {
+        const mkPath = path.join(realDir, mkName);
+        if (!fs.existsSync(mkPath)) continue;
+        try {
+          const text = fs.readFileSync(mkPath, 'utf8');
+          const seenTargets = new Set<string>();
+          for (const line of text.split(/\r?\n/)) {
+            const m = /^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)/.exec(line);
+            if (!m) continue;
+            const target = m[1];
+            if (target.startsWith('.') || seenTargets.has(target)) continue;
+            seenTargets.add(target);
+            results.push({
+              name: target,
+              command: `make ${target}`,
+              cwd: realDir,
+              source: 'Makefile',
+              repoName,
+            });
+            if (seenTargets.size >= 40) break;
+          }
+        } catch {
+          // ignore
+        }
+        break;
+      }
+    };
+
+    const multiRoot = project.roots.length > 1;
+    for (const root of project.roots) {
+      if (!root || !fs.existsSync(root)) continue;
+      const rootLabel = multiRoot ? path.basename(root) : undefined;
+      scanDir(root, rootLabel);
+      try {
+        const entries = fs.readdirSync(root, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'build') {
+            continue;
+          }
+          const sub = path.join(root, entry.name);
+          if (fs.existsSync(path.join(sub, 'package.json')) || fs.existsSync(path.join(sub, 'Makefile'))) {
+            scanDir(sub, entry.name);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return results.slice(0, 120);
   }
 
   /**

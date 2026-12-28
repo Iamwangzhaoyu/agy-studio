@@ -558,6 +558,15 @@ export interface AgentActivityItem {
   action: 'edit' | 'create' | 'read';
   workspacePaths?: string[];
   ts: number;
+  turnId?: string;
+}
+
+export interface ProjectScriptItem {
+  name: string;
+  command: string;
+  cwd: string;
+  source: 'package.json' | 'Makefile';
+  repoName?: string;
 }
 
 export interface AgentActivityResult {

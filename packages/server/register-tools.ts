@@ -705,22 +705,83 @@ export function registerAgyStudioCapabilities(
 
   // --- Polling & Project Snapshot ---
 
-  let activityLatestCache: { mtimeMs: number; latestTs: number } = { mtimeMs: -1, latestTs: 0 };
+  type RawActivityItem = { ts: number; absPath: string; action: string; workspacePaths?: string[]; turnId?: string };
+
+  const readAgentActivityItems = (): { items: RawActivityItem[]; latestTs: number } => {
+    try {
+      const dataDir = process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'agy-studio-data');
+      const jsonlPath = path.join(dataDir, 'agent-activity.jsonl');
+      const legacyPath = path.join(dataDir, 'agent-activity.json');
+      const collected: RawActivityItem[] = [];
+
+      if (fs.existsSync(jsonlPath)) {
+        const lines = fs.readFileSync(jsonlPath, 'utf8').split('\n');
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const obj = JSON.parse(trimmed) as RawActivityItem;
+            if (obj && typeof obj.absPath === 'string') collected.push(obj);
+          } catch {
+            // skip partial/corrupt line
+          }
+        }
+      }
+      if (fs.existsSync(legacyPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(legacyPath, 'utf8')) as { items?: RawActivityItem[] };
+          if (Array.isArray(parsed?.items)) {
+            for (const obj of parsed.items) {
+              if (obj && typeof obj.absPath === 'string') collected.push(obj);
+            }
+          }
+        } catch {
+          // ignore legacy parse errors
+        }
+      }
+      if (collected.length === 0) return { items: [], latestTs: 0 };
+
+      collected.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      const seen = new Set<string>();
+      const deduped: RawActivityItem[] = [];
+      for (const it of collected) {
+        if (seen.has(it.absPath)) continue;
+        seen.add(it.absPath);
+        deduped.push(it);
+        if (deduped.length >= 30) break;
+      }
+      const latestTs = deduped.reduce((mx, x) => Math.max(mx, x.ts || 0), 0);
+      return { items: deduped, latestTs };
+    } catch {
+      return { items: [], latestTs: 0 };
+    }
+  };
+
+  let activityLatestCache: { key: string; latestTs: number } = { key: '', latestTs: 0 };
   const readAgentActivityLatestTs = (): number => {
     try {
       const dataDir = process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'agy-studio-data');
-      const activityPath = path.join(dataDir, 'agent-activity.json');
-      if (!fs.existsSync(activityPath)) return 0;
-      const st = fs.statSync(activityPath);
-      if (st.mtimeMs === activityLatestCache.mtimeMs) return activityLatestCache.latestTs;
-      const parsed = JSON.parse(fs.readFileSync(activityPath, 'utf8')) as { items?: Array<{ ts?: number }> };
-      const all = Array.isArray(parsed.items) ? parsed.items : [];
-      const latestTs = all.reduce((mx, x) => Math.max(mx, x.ts || 0), 0);
-      activityLatestCache = { mtimeMs: st.mtimeMs, latestTs };
+      const jsonlPath = path.join(dataDir, 'agent-activity.jsonl');
+      const legacyPath = path.join(dataDir, 'agent-activity.json');
+      const k1 = fs.existsSync(jsonlPath) ? (() => { const s = fs.statSync(jsonlPath); return `${s.mtimeMs}:${s.size}`; })() : '0';
+      const k2 = fs.existsSync(legacyPath) ? (() => { const s = fs.statSync(legacyPath); return `${s.mtimeMs}:${s.size}`; })() : '0';
+      const key = `${k1}|${k2}`;
+      if (key === '0|0') return 0;
+      if (key === activityLatestCache.key) return activityLatestCache.latestTs;
+      const { latestTs } = readAgentActivityItems();
+      activityLatestCache = { key, latestTs };
       return latestTs;
     } catch {
       return 0;
     }
+  };
+
+  const computePollRev = (project: import('@shared/types').ProjectTabConfig): string => {
+    watcher.watchProject(project.id, project.roots);
+    const wRev = watcher.getRev(project.id);
+    const skipDirScan = watcher.hasHealthyWatchers(project.id);
+    const diskRev = computeProjectRev(project, skipDirScan);
+    return `${diskRev}:${wRev}`;
   };
 
   mcp.registerTool(
@@ -736,12 +797,8 @@ export function registerAgyStudioCapabilities(
       try {
         const project = state.getProject(args.projectId);
         if (!project) return okResult({ rev: '', exists: false, agentActivityLatestTs: 0 });
-        watcher.watchProject(project.id, project.roots);
-        const wRev = watcher.getRev(project.id);
-        const skipDirScan = watcher.hasHealthyWatchers(project.id);
-        const diskRev = computeProjectRev(project, skipDirScan);
         return okResult({
-          rev: `${diskRev}:${wRev}`,
+          rev: computePollRev(project),
           exists: true,
           recentChanges: watcher.getRecentChanges(project.id),
           agentActivityLatestTs: readAgentActivityLatestTs(),
@@ -768,12 +825,13 @@ export function registerAgyStudioCapabilities(
         if (!project) throw new Error(`Project not found: ${args.projectId}`);
         if (args.forceRefresh) invalidateDiscoveryCache(args.projectId);
         const snapshot = await git.getProjectSnapshot(project);
+        const pollRev = computePollRev(project);
         warmCache.set(project.id, {
           ts: Date.now(),
           snapshot,
           rootDirs: buildRootDirsForSnapshot(snapshot),
         });
-        return okResult({ snapshot });
+        return okResult({ snapshot, pollRev });
       } catch (err) {
         return errResult(err);
       }
@@ -1861,15 +1919,7 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        const dataDir = process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'agy-studio-data');
-        const activityPath = path.join(dataDir, 'agent-activity.json');
-        if (!fs.existsSync(activityPath)) {
-          return okResult({ items: [], latestTs: 0 });
-        }
-        const raw = fs.readFileSync(activityPath, 'utf8');
-        const parsed = JSON.parse(raw) as { items?: Array<{ ts: number; absPath: string; action: string; workspacePaths?: string[] }> };
-        const all = Array.isArray(parsed.items) ? parsed.items : [];
-        const latestTs = all.reduce((mx, x) => Math.max(mx, x.ts || 0), 0);
+        const { items: all, latestTs } = readAgentActivityItems();
         const items = args.sinceTs ? all.filter((x) => (x.ts || 0) > args.sinceTs!) : all;
         return okResult({ items, latestTs });
       } catch {
@@ -1974,6 +2024,9 @@ export function registerAgyStudioCapabilities(
         matchLength: z.number().int().min(0),
         replacement: z.string(),
         preserveCase: z.boolean().optional(),
+        query: z.string().optional(),
+        regex: z.boolean().optional(),
+        caseSensitive: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1982,6 +2035,27 @@ export function registerAgyStudioCapabilities(
         const res = fsEngine.replaceSingleInFile(args);
         invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_fs_list_scripts',
+    {
+      description: 'List runnable package.json scripts and Makefile targets for a project',
+      inputSchema: {
+        projectId: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const project = state.getProject(args.projectId);
+        if (!project) throw new Error(`Project not found: ${args.projectId}`);
+        const scripts = fsEngine.listProjectScripts(project);
+        return okResult({ scripts });
       } catch (err) {
         return errResult(err);
       }

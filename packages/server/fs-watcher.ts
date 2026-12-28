@@ -49,6 +49,7 @@ interface ProjectWatchState {
   timer: NodeJS.Timeout | null;
   maxWaitTimer: NodeJS.Timeout | null;
   degraded: boolean;
+  recursiveSupported: boolean;
 }
 
 export class FsWatcher {
@@ -145,6 +146,8 @@ export class FsWatcher {
     }
     if (validRoots.length === 0) return;
 
+    const useRecursive = process.platform === 'darwin' || process.platform === 'win32';
+
     const state: ProjectWatchState = {
       rootsKey,
       roots: validRoots,
@@ -155,6 +158,7 @@ export class FsWatcher {
       timer: null,
       maxWaitTimer: null,
       degraded: false,
+      recursiveSupported: useRecursive,
     };
 
     const removeWatcher = (w: fs.FSWatcher) => {
@@ -192,8 +196,6 @@ export class FsWatcher {
 
     this.projects.set(projectId, state);
 
-    const useRecursive = process.platform === 'darwin' || process.platform === 'win32';
-
     for (const root of validRoots) {
       if (useRecursive) {
         attachWatcher(root, root, true);
@@ -224,7 +226,7 @@ export class FsWatcher {
 
   hasHealthyWatchers(projectId: string): boolean {
     const state = this.projects.get(projectId);
-    return Boolean(state && !state.degraded && state.watchers.length > 0);
+    return Boolean(state && !state.degraded && state.recursiveSupported && state.watchers.length > 0);
   }
 
   getRev(projectId: string): number {

@@ -338,9 +338,22 @@ export async function pickFolderNative(promptTitle = 'Select Project Folder'): P
 }> {
   const platform = process.platform;
   if (platform === 'darwin') {
-    const safePrompt = promptTitle.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const script = `POSIX path of (choose folder with prompt "${safePrompt}")`;
-    const res = await execSafeBinary('osascript', ['-e', script], process.cwd(), 120000);
+    const safePrompt = promptTitle.replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').trim() || 'Select Project Folder';
+    const res = await execSafeBinary(
+      'osascript',
+      [
+        '-e',
+        'on run argv',
+        '-e',
+        'return POSIX path of (choose folder with prompt (item 1 of argv))',
+        '-e',
+        'end run',
+        '--',
+        safePrompt,
+      ],
+      process.cwd(),
+      120000,
+    );
     if (res.code === 0 && res.stdout.trim()) {
       return { path: res.stdout.trim().replace(/\/+$/, '') || '/' };
     }

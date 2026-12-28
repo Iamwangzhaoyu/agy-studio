@@ -33,6 +33,26 @@ import {
 } from './fs-engine';
 import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots, execGit } from './security';
+
+/**
+ * Validate user-supplied Git ref / branch / tag names to prevent Git option/argument injection.
+ * Rejects empty strings, leading '-', whitespace, NUL/control chars, and '..' traversal.
+ */
+export function assertSafeGitRef(ref: string, label = 'ref'): string {
+  const clean = typeof ref === 'string' ? ref.trim() : '';
+  if (
+    !clean ||
+    clean.startsWith('-') ||
+    clean.includes('..') ||
+    clean.includes('@{') ||
+    /[\s\x00-\x1f\x7f:?*\[\\]/.test(clean) ||
+    clean.endsWith('/') ||
+    clean.endsWith('.lock')
+  ) {
+    throw new Error(`Invalid Git ${label}: ${ref}`);
+  }
+  return clean;
+}
 import type { StateStore } from './state';
 
 export class GitEngine {
@@ -360,7 +380,7 @@ export class GitEngine {
         sha256 = crypto.createHash('sha256').update(modifiedContent).digest('hex');
       }
     } else {
-      const ref = params.compareRef || 'main';
+      const ref = assertSafeGitRef(params.compareRef || 'main', 'compareRef');
       if (params.twoDot) {
         baseRef = ref;
       } else {
@@ -479,18 +499,19 @@ export class GitEngine {
   }): Promise<{ files: GitChangedFile[]; baseRef: string }> {
     const realRepo = this.ensureRepoAllowed(params.repoPath);
     const repoName = path.basename(realRepo);
-    let baseRef = params.targetRef;
+    const safeTargetRef = assertSafeGitRef(params.targetRef, 'targetRef');
+    let baseRef = safeTargetRef;
 
     if (!params.twoDot) {
-      const mb = await execGit({ cwd: realRepo, args: ['merge-base', params.targetRef, 'HEAD'] });
+      const mb = await execGit({ cwd: realRepo, args: ['merge-base', safeTargetRef, 'HEAD'] });
       if (mb.code === 0 && mb.stdout.trim()) {
         baseRef = mb.stdout.trim();
       }
     }
 
     const args = params.includeWorkingTree
-      ? ['diff', '--name-status', '-z', baseRef]
-      : ['diff', '--name-status', '-z', baseRef, 'HEAD'];
+      ? ['diff', '--name-status', '-z', baseRef, '--']
+      : ['diff', '--name-status', '-z', baseRef, 'HEAD', '--'];
 
     const res = await execGit({ cwd: realRepo, args });
     const files: GitChangedFile[] = [];
@@ -971,20 +992,22 @@ export class GitEngine {
     startPoint?: string;
   }): Promise<GitActionResult> {
     const realRepo = this.ensureRepoAllowed(params.repoPath);
+    const safeBranch = assertSafeGitRef(params.branch, 'branch');
+    const safeStartPoint = params.startPoint ? assertSafeGitRef(params.startPoint, 'startPoint') : undefined;
     return this.queue.enqueue(realRepo, async () => {
       if (params.create) {
-        const args = params.startPoint
-          ? ['checkout', '-b', params.branch, params.startPoint]
-          : ['checkout', '-b', params.branch];
+        const args = safeStartPoint
+          ? ['checkout', '-b', safeBranch, safeStartPoint, '--']
+          : ['checkout', '-b', safeBranch, '--'];
         const res = await execGit({ cwd: realRepo, args });
-        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: params.branch } : classifyGitError(res);
+        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: safeBranch } : classifyGitError(res);
       }
 
-      const target = params.branch.trim();
+      const target = safeBranch;
       // 1. If local branch exists, switch to it directly
       const isLocal = (await execGit({ cwd: realRepo, args: ['show-ref', '--verify', '--quiet', `refs/heads/${target}`] })).code === 0;
       if (isLocal) {
-        const res = await execGit({ cwd: realRepo, args: ['checkout', target] });
+        const res = await execGit({ cwd: realRepo, args: ['checkout', target, '--'] });
         return res.code === 0 ? { ok: true, stdout: res.stdout, branch: target } : classifyGitError(res);
       }
 
@@ -1009,25 +1032,27 @@ export class GitEngine {
         if (localName === target && target.includes('/')) {
           localName = target.slice(target.indexOf('/') + 1);
         }
+        const safeLocalName = assertSafeGitRef(localName, 'branch');
 
-        const localExists = (await execGit({ cwd: realRepo, args: ['show-ref', '--verify', '--quiet', `refs/heads/${localName}`] })).code === 0;
+        const localExists = (await execGit({ cwd: realRepo, args: ['show-ref', '--verify', '--quiet', `refs/heads/${safeLocalName}`] })).code === 0;
         const args = localExists
-          ? ['checkout', localName]
-          : ['checkout', '-b', localName, '--track', target];
+          ? ['checkout', safeLocalName, '--']
+          : ['checkout', '-b', safeLocalName, '--track', target, '--'];
         const res = await execGit({ cwd: realRepo, args });
-        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: localName } : classifyGitError(res);
+        return res.code === 0 ? { ok: true, stdout: res.stdout, branch: safeLocalName } : classifyGitError(res);
       }
 
       // 3. Fallback (e.g. DWIM branch name that exists on a single remote, or tag/commit)
-      const res = await execGit({ cwd: realRepo, args: ['checkout', target] });
+      const res = await execGit({ cwd: realRepo, args: ['checkout', target, '--'] });
       return res.code === 0 ? { ok: true, stdout: res.stdout, branch: target } : classifyGitError(res);
     });
   }
 
   async deleteBranch(repoPath: string, branch: string, force = false): Promise<GitActionResult> {
     const realRepo = this.ensureRepoAllowed(repoPath);
+    const safeBranch = assertSafeGitRef(branch, 'branch');
     return this.queue.enqueue(realRepo, async () => {
-      const res = await execGit({ cwd: realRepo, args: ['branch', force ? '-D' : '-d', branch] });
+      const res = await execGit({ cwd: realRepo, args: ['branch', force ? '-D' : '-d', '--', safeBranch] });
       return toActionResult(res);
     });
   }

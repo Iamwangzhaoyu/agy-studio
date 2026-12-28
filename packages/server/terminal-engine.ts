@@ -30,9 +30,12 @@ interface TerminalSession {
   stdoutDecoder: StringDecoder;
   stderrDecoder: StringDecoder;
   createdAt: number;
+  exitedAt?: number;
   waiters: Set<() => void>;
 }
 
+export const MAX_SESSIONS = 12;
+export const EXITED_SESSION_TTL_MS = 5 * 60 * 1000;
 const MAX_BUFFER_CHARS = 180_000;
 const CWD_MARKER_PREFIX = '__AGY_TERM_CWD__=';
 
@@ -275,8 +278,37 @@ export class TerminalEngine {
   private readonly sessions = new Map<string, TerminalSession>();
   private python3Path: string | null | undefined = undefined;
   private cachedFontFamily: string | null = null;
+  private readonly maxSessions: number;
+  private readonly exitedTtlMs: number;
 
-  constructor(private readonly state: StateStore) {}
+  constructor(
+    private readonly state: StateStore,
+    opts?: { maxSessions?: number; exitedTtlMs?: number },
+  ) {
+    this.maxSessions = opts?.maxSessions ?? MAX_SESSIONS;
+    this.exitedTtlMs = opts?.exitedTtlMs ?? EXITED_SESSION_TTL_MS;
+  }
+
+  pruneExitedSessions(now = Date.now(), forceOldest = false): number {
+    let pruned = 0;
+    for (const [sid, sess] of [...this.sessions.entries()]) {
+      if (!sess.running && sess.exitedAt !== undefined && now - sess.exitedAt >= this.exitedTtlMs) {
+        this.closeSession(sid);
+        pruned++;
+      }
+    }
+    if (forceOldest && this.sessions.size >= this.maxSessions) {
+      const exited = [...this.sessions.values()]
+        .filter((s) => !s.running && s.exitedAt !== undefined)
+        .sort((a, b) => (a.exitedAt ?? a.createdAt) - (b.exitedAt ?? b.createdAt));
+      for (const s of exited) {
+        if (this.sessions.size < this.maxSessions) break;
+        this.closeSession(s.id);
+        pruned++;
+      }
+    }
+    return pruned;
+  }
 
   private getPython3(): string | null {
     if (this.python3Path === undefined) {
@@ -375,6 +407,12 @@ export class TerminalEngine {
     title?: string,
     opts?: { cols?: number; rows?: number; preferPty?: boolean },
   ): TerminalSessionInfo {
+    this.pruneExitedSessions(Date.now(), true);
+    if (this.sessions.size >= this.maxSessions) {
+      throw new Error(
+        `终端会话数量已达上限 (${this.maxSessions})，请先关闭不用的终端 / Terminal session limit (${this.maxSessions}) reached.`,
+      );
+    }
     const safeCwd = this.resolveSafeCwd(cwd);
     const id = `term_${crypto.randomBytes(4).toString('hex')}`;
     const displayTitle = title?.trim() || path.basename(safeCwd) || 'Terminal';
@@ -455,6 +493,7 @@ export class TerminalEngine {
       child.on('error', (err) => {
         sess.running = false;
         sess.exitCode = 1;
+        sess.exitedAt = Date.now();
         sess.child = null;
         this.appendOutput(sess, `\r\n\x1b[31m[PTY Error] ${err.message}\x1b[0m\r\n`);
       });
@@ -471,6 +510,7 @@ export class TerminalEngine {
         }
         sess.running = false;
         sess.exitCode = code ?? 0;
+        sess.exitedAt = Date.now();
         sess.child = null;
         this.appendOutput(sess, `\r\n\x1b[90m[进程已退出，退出码 ${sess.exitCode}]\x1b[0m\r\n`);
       });
@@ -637,6 +677,7 @@ export class TerminalEngine {
     child.on('error', (err) => {
       sess.running = false;
       sess.exitCode = 1;
+      sess.exitedAt = Date.now();
       sess.child = null;
       this.appendOutput(sess, `\n[error] ${err.message}\n`);
     });
@@ -644,6 +685,7 @@ export class TerminalEngine {
     child.on('close', (code) => {
       sess.running = false;
       sess.exitCode = code ?? 0;
+      sess.exitedAt = Date.now();
       sess.child = null;
       this.notifyWaiters(sess);
     });

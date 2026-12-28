@@ -264,6 +264,8 @@ export function CodeEditor({
   const [dirty, setDirty] = useState(false);
   dirtyRef.current = dirty;
   const [saving, setSaving] = useState(false);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [compactToolbar, setCompactToolbar] = useState(false);
   const [formatting, setFormatting] = useState(false);
   const [diagCount, setDiagCount] = useState({ errors: 0, warnings: 0 });
   const [mdMode, setMdMode] = useState<'edit' | 'split' | 'preview'>('edit');
@@ -912,6 +914,18 @@ export function CodeEditor({
     onDirtyChange(true);
     onToast(`换行符已切换为 ${next}（保存后生效）`, 'info');
   }, [lineEndingToggleNonce]);
+
+  // Responsive toolbar ResizeObserver (< 640px collapses secondary controls into More menu)
+  useEffect(() => {
+    const el = toolbarRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? el.clientWidth;
+      setCompactToolbar(w > 0 && w < 640);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loading, fileInfo?.absPath]);
 
   // Cleanup any in-flight image drag window listeners on unmount
   useEffect(() => {
@@ -2246,7 +2260,7 @@ export function CodeEditor({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       {/* Minimal 24-26px Cursor-style Breadcrumb Bar */}
-      <div class="editor-toolbar">
+      <div ref={toolbarRef} class={`editor-toolbar ${compactToolbar ? 'toolbar-compact' : ''}`}>
         <div class="breadcrumb" data-tip={absPath}>
           {onNavBack && (
             <button class="icon-btn" style={{ width: '18px', height: '18px', fontSize: '11px' }} data-tip={`后退 (${fmtShortcut('⌃-')})`} onClick={onNavBack}>←</button>
@@ -2274,7 +2288,7 @@ export function CodeEditor({
                     e.stopPropagation();
                     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                     const x = Math.max(8, Math.min(rect.left, window.innerWidth - 220));
-                    const y = Math.min(rect.bottom + 4, window.innerHeight - 280);
+                    const y = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 280));
                     if (isLast) {
                       try {
                         const res = await bridge.callTool<{ symbols: Array<{ name: string; kind: string; line: number }> }>('agy_fs_list_symbols', { absPath });
@@ -2285,8 +2299,9 @@ export function CodeEditor({
                       }
                     } else {
                       try {
-                        const res = await bridge.callTool<{ entries: Array<{ name: string; absPath: string; isDir: boolean }> }>('agy_fs_list_dir', { dirPath: targetDir });
-                        setCrumbMenu({ x, y, items: res.entries || [] });
+                        const res = await bridge.callTool<{ nodes?: Array<{ name: string; absPath: string; isDir: boolean }>; entries?: Array<{ name: string; absPath: string; isDir: boolean }> }>('agy_fs_list_dir', { dirPath: targetDir });
+                        const list = res.nodes || res.entries || [];
+                        setCrumbMenu({ x, y, items: list.map((n) => ({ name: n.name, absPath: n.absPath, isDir: Boolean(n.isDir) })) });
                         setSymbolMenu(null);
                       } catch {
                         setCrumbMenu(null);
@@ -2341,7 +2356,7 @@ export function CodeEditor({
               {saving ? t(locale, 'saving') : t(locale, 'save')}
             </button>
           )}
-          {isMarkdown && !fileInfo?.isBinary && (
+          {!compactToolbar && isMarkdown && !fileInfo?.isBinary && (
             <button
               class={`icon-btn ${mdMode !== 'edit' ? 'active' : ''}`}
               data-tip={mdMode === 'edit' ? '切换到 Markdown 分栏实时预览' : mdMode === 'split' ? '切换到 Markdown 纯预览' : '返回纯源码编辑'}
@@ -2352,7 +2367,7 @@ export function CodeEditor({
               </span>
             </button>
           )}
-          {isCsv && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
+          {!compactToolbar && isCsv && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
             <button
               class={`icon-btn ${csvPreviewMode ? 'active' : ''}`}
               data-tip={csvPreviewMode ? '返回纯文本编辑' : '切换为 CSV/TSV 表格预览'}
@@ -2363,7 +2378,7 @@ export function CodeEditor({
               </span>
             </button>
           )}
-          {isJson && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
+          {!compactToolbar && isJson && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
             <button
               class="icon-btn"
               data-tip="压缩 JSON 为单行 (Minify)"
@@ -2372,7 +2387,7 @@ export function CodeEditor({
               <span style={{ fontSize: '10px', fontWeight: 600 }}>压缩</span>
             </button>
           )}
-          {fileInfo?.isImage && !fileInfo?.isBinary && (
+          {!compactToolbar && fileInfo?.isImage && !fileInfo?.isBinary && (
             <button
               class={`icon-btn ${imgPreviewMode ? 'active' : ''}`}
               data-tip={imgPreviewMode ? t(locale, 'viewSource') : t(locale, 'viewPreviewTip')}
@@ -2381,7 +2396,7 @@ export function CodeEditor({
               <span style={{ fontSize: '11px', fontWeight: 600 }}>{imgPreviewMode ? '</>' : '预'}</span>
             </button>
           )}
-          {onOpenDiff && repoPath && (
+          {!compactToolbar && onOpenDiff && repoPath && (
             <button
               class="icon-btn"
               data-tip={t(locale, 'viewDiffTip')}
@@ -3176,6 +3191,71 @@ export function CodeEditor({
             style={{ left: `${moreMenuPos.x}px`, top: `${moreMenuPos.y}px` }}
             onClick={(e) => e.stopPropagation()}
           >
+            {compactToolbar && (
+              <>
+                {isMarkdown && !fileInfo?.isBinary && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      setMdMode((m) => (m === 'edit' ? 'split' : m === 'split' ? 'preview' : 'edit'));
+                    }}
+                  >
+                    <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>M↓</span>
+                    <span>Markdown: {mdMode === 'edit' ? '分栏预览' : mdMode === 'split' ? '纯预览' : '源码编辑'}</span>
+                  </button>
+                )}
+                {isCsv && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      toggleCsvPreview();
+                    }}
+                  >
+                    <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>⊞</span>
+                    <span>{csvPreviewMode ? '返回纯文本编辑' : 'CSV/TSV 表格预览'}</span>
+                  </button>
+                )}
+                {isJson && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      handleJsonTransform('minify');
+                    }}
+                  >
+                    <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>{'{}'}</span>
+                    <span>压缩 JSON 为单行 (Minify)</span>
+                  </button>
+                )}
+                {fileInfo?.isImage && !fileInfo?.isBinary && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      setImgPreviewMode(!imgPreviewMode);
+                    }}
+                  >
+                    <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>🖼</span>
+                    <span>{imgPreviewMode ? t(locale, 'viewSource') : t(locale, 'viewPreviewTip')}</span>
+                  </button>
+                )}
+                {onOpenDiff && repoPath && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setMoreMenuPos(null);
+                      onOpenDiff();
+                    }}
+                  >
+                    <DiffIcon size={13} />
+                    <span>{t(locale, 'viewDiffTip')}</span>
+                  </button>
+                )}
+                <div class="context-menu-sep" />
+              </>
+            )}
             {!fileInfo?.isBinary && !fileInfo?.tooLarge && (
               <>
                 <button

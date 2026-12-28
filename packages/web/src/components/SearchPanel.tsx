@@ -49,6 +49,39 @@ function matchKey(m: SearchMatch): string {
   return `${m.absPath}:${m.line}:${m.column}`;
 }
 
+function isUnsafeRegexPattern(pattern: string): string | null {
+  if (pattern.length > 500) return '正则表达式过长（超过 500 字符上限）';
+  const nestedQuantifier = /\((?:[^()\\]|\\.)*?(?:\+|\*|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:\+|\*|\{\d+,\d*\})/;
+  const stackedWildcards = /(?:\.[*+][^.*+]*){4,}/;
+  if (nestedQuantifier.test(pattern) || stackedWildcards.test(pattern)) {
+    return '检测到高风险嵌套量词正则（可能导致 ReDoS 卡死），请简化表达式';
+  }
+  const quantifiedAlt = /\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:\+|\*|\{\d+,\d*\})/;
+  if (quantifiedAlt.test(pattern)) {
+    for (const m of pattern.matchAll(/\(([^()]+)\)\s*(?:\+|\*|\{\d+,\d*\})/g)) {
+      const inner = m[1];
+      if (!inner || !inner.includes('|')) continue;
+      const branches = inner.split('|').map((b) => b.replace(/^\?:?/, ''));
+      const hasInnerQuant = /[+*]/.test(inner);
+      let hasPrefixOverlap = false;
+      for (let i = 0; i < branches.length && !hasPrefixOverlap; i++) {
+        for (let j = i + 1; j < branches.length; j++) {
+          const a = branches[i];
+          const b = branches[j];
+          if (a && b && (a.startsWith(b) || b.startsWith(a))) {
+            hasPrefixOverlap = true;
+            break;
+          }
+        }
+      }
+      if (hasInnerQuant || hasPrefixOverlap) {
+        return '检测到高风险回溯正则（可能导致 ReDoS 卡死），请简化表达式';
+      }
+    }
+  }
+  return null;
+}
+
 const SEARCH_HIST_KEY = 'agy_search_query_hist';
 const REPLACE_HIST_KEY = 'agy_search_replace_hist';
 function loadHist(key: string): string[] {
@@ -228,6 +261,11 @@ export function SearchPanel({
     if (!projectId || !activeQuery) return;
     const useRe = overrides?.regexOverride ?? regex;
     if (useRe) {
+      const unsafeMsg = isUnsafeRegexPattern(activeQuery);
+      if (unsafeMsg) {
+        onToast(unsafeMsg, 'error');
+        return;
+      }
       try {
         new RegExp(activeQuery);
       } catch (e) {
@@ -275,16 +313,20 @@ export function SearchPanel({
   const handleReplaceSingle = async (m: SearchMatch) => {
     try {
       const matchLen = Math.max(0, m.matchLength || m.matchText.length);
-      const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_fs_replace_one', {
+      const res = await bridge.callTool<{ ok: boolean; replacedLength?: number; error?: string }>('agy_fs_replace_one', {
         absPath: m.absPath,
         line: m.line,
         column: m.column,
         matchLength: matchLen,
         replacement: replaceText,
         preserveCase,
+        query: regex ? query : undefined,
+        regex,
+        caseSensitive,
       });
       if (!res.ok) throw new Error(res.error || '替换失败');
-      const delta = replaceText.length - matchLen;
+      const actualReplLen = typeof res.replacedLength === 'number' ? res.replacedLength : replaceText.length;
+      const delta = actualReplLen - matchLen;
       const prefix = `${m.absPath}:${m.line}:`;
       setDismissedMatches((prev) => {
         const next: Record<string, boolean> = {};
@@ -454,12 +496,13 @@ export function SearchPanel({
     const hitSlice = trimmed.slice(adjStart, adjEnd);
     const showDiff = showReplace && replaceText.length > 0;
     let previewRepl = replaceText;
-    if (showDiff && regex && query) {
+    if (showDiff && regex && query && !isUnsafeRegexPattern(query)) {
       try {
+        const safeRaw = raw.length > 1000 ? raw.slice(0, 1000) : raw;
         const re = new RegExp(query, caseSensitive ? 'g' : 'gi');
         let computed: string | null = null;
         let mExec: RegExpExecArray | null;
-        while ((mExec = re.exec(raw)) !== null) {
+        while ((mExec = re.exec(safeRaw)) !== null) {
           const mStart = mExec.index;
           const mEnd = mStart + mExec[0].length;
           if (mStart === start || (mStart <= start && mEnd >= start + len)) {

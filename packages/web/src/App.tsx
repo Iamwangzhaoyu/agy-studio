@@ -12,6 +12,7 @@ import {
   type GlobalSearchMatchContext,
   type HistoryEntry,
   type PersistedState,
+  type ProjectScriptItem,
   type ProjectSnapshot,
   type ProjectTabConfig,
   type SearchMatch,
@@ -38,6 +39,7 @@ import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
+import { ShortcutsModal, type ShortcutEntry } from './components/ShortcutsModal';
 import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
 import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
@@ -210,12 +212,14 @@ export function App(): JSX.Element {
   );
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'info' | 'success' | 'error' } | null>(null);
 
   const uiStateRef = useRef({
     zenMode,
     quickOpenVisible,
     settingsOpen,
+    shortcutsOpen,
     confirmRequest,
     historyModal,
     addModalOpen,
@@ -228,6 +232,7 @@ export function App(): JSX.Element {
     zenMode,
     quickOpenVisible,
     settingsOpen,
+    shortcutsOpen,
     confirmRequest,
     historyModal,
     addModalOpen,
@@ -315,12 +320,12 @@ export function App(): JSX.Element {
     if (!forceRefresh && snapshotInFlightRef.current.has(projectId)) return;
     snapshotInFlightRef.current.add(projectId);
     try {
-      const res = await bridge.callTool<{ snapshot: ProjectSnapshot }>('agy_project_snapshot', {
+      const res = await bridge.callTool<{ snapshot: ProjectSnapshot; pollRev?: string }>('agy_project_snapshot', {
         projectId,
         forceRefresh,
       });
       if (res.snapshot) {
-        revByProjectRef.current[projectId] = res.snapshot.rev;
+        revByProjectRef.current[projectId] = res.pollRev || res.snapshot.rev;
         const changedBranches = recordProjectBranches(projectId, res.snapshot);
         updateProjectRuntime(projectId, (cur) => ({ ...cur, snapshot: res.snapshot }));
         if (changedBranches.length > 0) {
@@ -1007,6 +1012,12 @@ export function App(): JSX.Element {
 
       if (e.key === 'Escape') {
         const ui = uiStateRef.current;
+        if (ui.shortcutsOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setShortcutsOpen(false);
+          return;
+        }
         if (ui.historyModal) {
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -1017,6 +1028,7 @@ export function App(): JSX.Element {
           ui.zenMode &&
           !ui.quickOpenVisible &&
           !ui.settingsOpen &&
+          !ui.shortcutsOpen &&
           !ui.confirmRequest &&
           !ui.addModalOpen &&
           !ui.defPicker
@@ -1033,6 +1045,10 @@ export function App(): JSX.Element {
       }
 
       if (mod && e.altKey && (keyLower === 's' || e.code === 'KeyS')) {
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.closest?.('.diff-editor-root')) {
+          return;
+        }
         e.preventDefault();
         setSaveAllNonce((n) => n + 1);
         showToast(`已触发全部保存 (${fmtShortcut('⌥⌘S')})`, 'success');
@@ -1084,8 +1100,21 @@ export function App(): JSX.Element {
         return;
       }
 
+      const targetElForChord = e.target as HTMLElement | null;
+      const inXterm = Boolean(targetElForChord?.closest?.('.xterm'));
       if (mod && !e.shiftKey && !e.altKey && (keyLower === 'k' || e.code === 'KeyK')) {
-        zenChordRef.current = Date.now();
+        if (!inXterm) zenChordRef.current = Date.now();
+      } else if (
+        !e.shiftKey &&
+        !e.altKey &&
+        (keyLower === 's' || e.code === 'KeyS') &&
+        Date.now() - zenChordRef.current < 1200 &&
+        (mod || (!inXterm && !['INPUT', 'TEXTAREA'].includes(targetElForChord?.tagName || '')))
+      ) {
+        e.preventDefault();
+        zenChordRef.current = 0;
+        setShortcutsOpen(true);
+        return;
       } else if (!mod && !e.shiftKey && !e.altKey && (keyLower === 'z' || e.code === 'KeyZ') && Date.now() - zenChordRef.current < 1200) {
         e.preventDefault();
         zenChordRef.current = 0;
@@ -1149,6 +1178,23 @@ export function App(): JSX.Element {
       } else if (mod && (keyLower === 'b' || e.code === 'KeyB')) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
+      } else if (e.ctrlKey && !e.metaKey && !e.altKey && (e.code === 'Backquote' || e.key === '`')) {
+        e.preventDefault();
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl?.closest?.('.terminal-panel')) {
+          const editorEl = document.querySelector('.editor-pane .cm-content') as HTMLElement | null;
+          editorEl?.focus();
+        } else {
+          setBottomTab('terminal');
+          setTerminalOpen(true);
+          if (terminalGroupsRef.current.length === 0 && !creatingTerminal) {
+            void handleOpenTerminal(activeProject?.roots[0]);
+          }
+          window.setTimeout(() => {
+            const termInput = document.querySelector('.terminal-panel .xterm-helper-textarea') as HTMLElement | null;
+            termInput?.focus();
+          }, 40);
+        }
       } else if ((mod && (keyLower === 'j' || e.code === 'KeyJ')) || (mod && e.code === 'Backquote')) {
         e.preventDefault();
         void handleToggleTerminalPanel();
@@ -1959,6 +2005,51 @@ export function App(): JSX.Element {
     }
   };
 
+  const handleAskAiPrompt = async (prompt: string) => {
+    const status = await bridge.sendMessageToAI(prompt, false);
+    showToast(status === 'sent' ? '已发送给 AI 协助分析' : '已复制上下文到剪贴板', 'success');
+  };
+
+  const handleRunScript = async (script: ProjectScriptItem) => {
+    setBottomTab('terminal');
+    setTerminalOpen(true);
+    let targetPane: TerminalPaneState | null = null;
+    for (const grp of terminalGroupsRef.current) {
+      const matched = grp.panes.find((p) => p.running && p.cwd === script.cwd);
+      if (matched) {
+        targetPane = matched;
+        setActiveTermGroupId(grp.id);
+        setTerminalGroups((prev) =>
+          prev.map((g) => (g.id === grp.id ? { ...g, focusedSessionId: matched.sessionId } : g)),
+        );
+        break;
+      }
+    }
+    if (!targetPane) {
+      setCreatingTerminal(true);
+      try {
+        const pane = await createTerminalPane(script.cwd);
+        if (!pane) return;
+        const gid = `tgrp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        setTerminalGroups((prev) => [...prev, { id: gid, panes: [pane], focusedSessionId: pane.sessionId }]);
+        setActiveTermGroupId(gid);
+        targetPane = pane;
+      } finally {
+        setCreatingTerminal(false);
+      }
+    }
+    try {
+      if (targetPane.mode === 'pty') {
+        await bridge.callTool('agy_term_write', { sessionId: targetPane.sessionId, data: `${script.command}\r` });
+      } else {
+        await bridge.callTool('agy_term_exec', { sessionId: targetPane.sessionId, command: script.command });
+      }
+      showToast(`正在运行: ${script.name}`, 'info');
+    } catch (err) {
+      showToast(`启动脚本失败: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
   const handleSplitTerminal = async (groupId: string, cwd?: string) => {
     setTerminalOpen(true);
     setCreatingTerminal(true);
@@ -2668,7 +2759,9 @@ export function App(): JSX.Element {
                   }
                   onCloseSelf={() => closeEditorTab(activeProject.id, pane, activeTab.key)}
                   isViewed={viewedPaths.has(activeTab.absPath)}
+                  viewedCount={viewedPaths.size}
                   onToggleViewed={() => toggleViewedPath(activeTab.absPath)}
+                  onAskAi={(prompt) => void handleAskAiPrompt(prompt)}
                   onRequestConfirm={setConfirmRequest}
                   onToast={showToast}
                 />
@@ -2801,6 +2894,7 @@ export function App(): JSX.Element {
           void handleUpdateSettings({ locale: locale === 'zh-CN' ? 'en-US' : 'zh-CN' })
         }
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
       {booting ? (
@@ -2918,6 +3012,8 @@ export function App(): JSX.Element {
                       scheduleSaveProjectSession(activeProject.id);
                     }}
                     revealSignal={revealSignal}
+                    aiItems={aiItems}
+                    onRunScript={(sc) => void handleRunScript(sc)}
                     onOpenFile={(abs, rp, color, opts) =>
                       handleOpenFile(abs, rp, color, undefined, undefined, undefined, opts?.preview)
                     }
@@ -3215,6 +3311,7 @@ export function App(): JSX.Element {
                       'success',
                     );
                   }}
+                  onAskAi={(prompt) => void handleAskAiPrompt(prompt)}
                   onOpenFile={(absPath, line, col) => {
                     const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
                     handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
@@ -3362,6 +3459,7 @@ export function App(): JSX.Element {
             { id: 'refresh-git', label: '刷新项目目录与 Git 状态', run: () => void refreshProjectSnapshot(activeProject.id, true, { notifyBranchChange: true }) },
             { id: 'zen-mode', label: zenMode ? '退出禅模式 (Exit Zen Mode)' : '切换禅模式 (Toggle Zen Mode)', shortcut: fmtShortcut('⌘K Z'), run: () => setZenMode((v) => !v) },
             { id: 'ws-symbols', label: '搜索工作区符号 (#symbol)', shortcut: fmtShortcut('⌘T'), run: () => { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } },
+            { id: 'shortcuts', label: '快捷键速查卡 (Keyboard Shortcuts)', shortcut: fmtShortcut('⌘K ⌘S'), run: () => setShortcutsOpen(true) },
             { id: 'settings', label: '打开设置抽屉', run: () => setSettingsOpen(true) },
           ]}
           onClose={() => setQuickOpenVisible(false)}
@@ -3752,6 +3850,35 @@ export function App(): JSX.Element {
           </div>
         </div>
       )}
+
+      <ShortcutsModal
+        open={shortcutsOpen}
+        locale={locale}
+        onClose={() => setShortcutsOpen(false)}
+        entries={([
+          { id: 'quick-open', group: 'nav', labelZh: '快速打开文件', labelEn: 'Quick Open File', keys: fmtShortcut('⌘P'), onTrigger: () => { if (activeProject) { setQuickOpenPrefix(''); setQuickOpenVisible(true); } } },
+          { id: 'cmd-palette', group: 'nav', labelZh: '命令面板', labelEn: 'Command Palette', keys: fmtShortcut('⌘⇧P'), onTrigger: () => { if (activeProject) { setQuickOpenPrefix('>'); setQuickOpenVisible(true); } } },
+          { id: 'ws-sym', group: 'nav', labelZh: '工作区符号搜索', labelEn: 'Workspace Symbols', keys: fmtShortcut('⌘T'), onTrigger: () => { if (activeProject) { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } } },
+          { id: 'global-search', group: 'nav', labelZh: '跨仓库全局搜索', labelEn: 'Global Search', keys: fmtShortcut('⌘⇧F'), onTrigger: () => { if (activeProject) { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' })); } } },
+          { id: 'goto-line', group: 'nav', labelZh: '跳转到指定行', labelEn: 'Go to Line', keys: fmtShortcut('⌃G') },
+          { id: 'save', group: 'editor', labelZh: '保存当前文件', labelEn: 'Save File', keys: fmtShortcut('⌘S') },
+          { id: 'goto-def', group: 'editor', labelZh: '跳转到定义 / 引用', labelEn: 'Go to Definition / References', keys: 'F12 / ⌘Click' },
+          { id: 'find-refs', group: 'editor', labelZh: '查找全部引用', labelEn: 'Find All References', keys: '⇧F12' },
+          { id: 'rename', group: 'editor', labelZh: '重命名符号', labelEn: 'Rename Symbol', keys: 'F2' },
+          { id: 'format', group: 'editor', labelZh: '格式化文档', labelEn: 'Format Document', keys: fmtShortcut('⌥⇧F') },
+          { id: 'multi-cursor', group: 'editor', labelZh: '选中下一个相同词', labelEn: 'Select Next Occurrence', keys: fmtShortcut('⌘D') },
+          { id: 'diff-file-nav', group: 'diff', labelZh: '上 / 下一个修改文件', labelEn: 'Prev / Next Changed File', keys: '⌥↑ / ⌥↓' },
+          { id: 'diff-hunk-nav', group: 'diff', labelZh: '上 / 下一个变更块', labelEn: 'Prev / Next Diff Hunk', keys: '⇧⌥F5 / ⌥F5' },
+          { id: 'diff-stage', group: 'diff', labelZh: '暂存当前变更块', labelEn: 'Stage Current Hunk', keys: fmtShortcut('⌘⌥S') },
+          { id: 'diff-revert', group: 'diff', labelZh: '撤销当前变更块', labelEn: 'Revert Current Hunk', keys: fmtShortcut('⌘⌥Z') },
+          { id: 'focus-term', group: 'workbench', labelZh: '编辑器 ↔ 终端焦点切换', labelEn: 'Switch Editor ↔ Terminal Focus', keys: '⌃`' },
+          { id: 'toggle-term', group: 'workbench', labelZh: '打开 / 收起底部终端', labelEn: 'Toggle Terminal Panel', keys: fmtShortcut('⌘J'), onTrigger: () => { setBottomTab('terminal'); setTerminalOpen((v) => !v); } },
+          { id: 'toggle-sidebar', group: 'workbench', labelZh: '展开 / 收起侧边栏', labelEn: 'Toggle Sidebar', keys: fmtShortcut('⌘B'), onTrigger: () => setSidebarCollapsed((v) => !v) },
+          { id: 'problems', group: 'workbench', labelZh: '打开诊断问题面板', labelEn: 'Open Problems Panel', keys: fmtShortcut('⌘⇧M'), onTrigger: () => openBottomTab('problems') },
+          { id: 'zen', group: 'workbench', labelZh: '切换禅模式', labelEn: 'Toggle Zen Mode', keys: fmtShortcut('⌘K Z'), onTrigger: () => setZenMode((v) => !v) },
+          { id: 'shortcuts', group: 'workbench', labelZh: '打开快捷键速查卡', labelEn: 'Keyboard Shortcuts', keys: fmtShortcut('⌘K ⌘S') },
+        ] as ShortcutEntry[])}
+      />
 
       {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}
       <ConfirmDialog request={confirmRequest} onClose={() => setConfirmRequest(null)} />

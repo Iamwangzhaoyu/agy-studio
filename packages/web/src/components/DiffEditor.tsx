@@ -40,7 +40,9 @@ interface Props {
   diffFileCounter?: { current: number; total: number };
   onNavigateDiffFile?: (delta: -1 | 1) => void;
   isViewed?: boolean;
+  viewedCount?: number;
   onToggleViewed?: () => void;
+  onAskAi?: (prompt: string) => void;
   isDark: boolean;
   settings: EditorFeatureSettings;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
@@ -137,7 +139,9 @@ export function DiffEditor({
   diffFileCounter,
   onNavigateDiffFile,
   isViewed = false,
+  viewedCount,
   onToggleViewed,
+  onAskAi,
   isDark,
   settings,
   onUpdateSettings,
@@ -150,8 +154,12 @@ export function DiffEditor({
 }: Props): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
   const rulerRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [compactToolbar, setCompactToolbar] = useState(false);
   const onCloseSelfRef = useRef(onCloseSelf);
   onCloseSelfRef.current = onCloseSelf;
+  const onNavigateDiffFileRef = useRef(onNavigateDiffFile);
+  onNavigateDiffFileRef.current = onNavigateDiffFile;
   const mergeRef = useRef<MergeView | null>(null);
   const unifiedRef = useRef<EditorView | null>(null);
   const shaRef = useRef<string>('');
@@ -188,6 +196,7 @@ export function DiffEditor({
   const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
   const handleQuoteRightRef = useRef<() => Promise<void>>(async () => {});
   const jumpChunkRef = useRef<(delta: 1 | -1) => void>(() => {});
+  const handleKeyboardHunkRef = useRef<(action: 'stage' | 'revert') => void>(() => {});
 
   const fileName = relPath.split('/').pop() || relPath;
 
@@ -572,8 +581,54 @@ export function DiffEditor({
     onToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
   };
 
+  const handleAskAiReviewHunk = async (h: DiffResult['hunks'][number]) => {
+    const fence = '```';
+    const endLine = h.newStart + Math.max(0, (h.newLines || 1) - 1);
+    const prompt = `请审查以下 Diff 修改块（文件: ${absPath}，行 L${h.newStart}-L${endLine}），指出潜在问题或优化建议：\n${fence}diff\n${h.header}\n${h.lines.join('\n')}\n${fence}`;
+    if (onAskAi) {
+      onAskAi(prompt);
+      return;
+    }
+    const status = await bridge.sendMessageToAI(prompt, false);
+    onToast(status === 'sent' ? `已发送 Hunk #${h.index + 1} 给 AI 审查` : t(locale, 'copiedFallback'), 'success');
+  };
+
+  const handleKeyboardHunk = (action: 'stage' | 'revert') => {
+    if (!diff || diff.conflicted || commitHash || compareLeftPath || mode !== 'working' || diff.hunks.length === 0) return;
+    const curLine = getCurrentSourceLine() || 1;
+    const hit = diff.hunks.find((h) => {
+      const start = Math.max(1, h.newStart || h.oldStart || 1);
+      const end = start + Math.max(1, h.newLines || 1);
+      return curLine >= start - 2 && curLine <= end + 2;
+    }) || diff.hunks[Math.min(activeChunkIdxRef.current, diff.hunks.length - 1)];
+    if (!hit) return;
+    if (action === 'stage') {
+      void handleHunkAction(hit.index, 'stage');
+    } else {
+      onRequestConfirm({
+        title: `确认还原修改块 #${hit.index + 1}`,
+        message: `确定还原 ${fileName} 第 ${hit.newStart} 行附近的修改块吗？此块改动将无法恢复。`,
+        confirmLabel: '确认还原',
+        danger: true,
+        onConfirm: () => handleHunkAction(hit.index, 'revert'),
+      });
+    }
+  };
+
   handleSaveRef.current = handleSave;
   handleQuoteRightRef.current = handleQuoteRightSelection;
+  handleKeyboardHunkRef.current = handleKeyboardHunk;
+
+  useEffect(() => {
+    const el = toolbarRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? el.clientWidth;
+      setCompactToolbar(w > 0 && w < 640);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loading, diff?.absPath]);
 
   // Close more menu & diff context menu on outside click / Escape
   useEffect(() => {
@@ -675,6 +730,36 @@ export function DiffEditor({
             key: 'Shift-Alt-F5',
             run: () => {
               jumpChunkRef.current(-1);
+              return true;
+            },
+          },
+          {
+            key: 'Alt-ArrowDown',
+            run: () => {
+              if (!onNavigateDiffFileRef.current) return false;
+              onNavigateDiffFileRef.current(1);
+              return true;
+            },
+          },
+          {
+            key: 'Alt-ArrowUp',
+            run: () => {
+              if (!onNavigateDiffFileRef.current) return false;
+              onNavigateDiffFileRef.current(-1);
+              return true;
+            },
+          },
+          {
+            key: 'Mod-Alt-s',
+            run: () => {
+              handleKeyboardHunkRef.current('stage');
+              return true;
+            },
+          },
+          {
+            key: 'Mod-Alt-z',
+            run: () => {
+              handleKeyboardHunkRef.current('revert');
               return true;
             },
           },
@@ -913,9 +998,9 @@ export function DiffEditor({
   const approxBytes = Math.max(diff.baseContent.length, diff.modifiedContent.length);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+    <div class="diff-editor-root" style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       {/* Minimal Cursor-style Diff Breadcrumb Bar */}
-      <div class="editor-toolbar">
+      <div ref={toolbarRef} class={`editor-toolbar ${compactToolbar ? 'toolbar-compact' : ''}`}>
         <div class="breadcrumb" data-tip={absPath}>
           <span>{relPath}</span>
           <span class="kbd">
@@ -928,10 +1013,10 @@ export function DiffEditor({
 
         <div class="editor-toolbar-actions">
           {onNavigateDiffFile && diffFileCounter && diffFileCounter.total > 1 && (
-            <span class="diff-nav-pill" data-tip="切换上一个/下一个修改文件">
-              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => onNavigateDiffFile(-1)} data-tip="上一个修改文件">‹</button>
+            <span class="diff-nav-pill" data-tip="切换上一个/下一个修改文件 (Alt+↑ / Alt+↓)">
+              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => onNavigateDiffFile(-1)} data-tip="上一个修改文件 (Alt+↑)">‹</button>
               <span class="diff-nav-count">{diffFileCounter.current}/{diffFileCounter.total}</span>
-              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => onNavigateDiffFile(1)} data-tip="下一个修改文件">›</button>
+              <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => onNavigateDiffFile(1)} data-tip="下一个修改文件 (Alt+↓)">›</button>
             </span>
           )}
           {rulerMarks.length > 0 && (
@@ -958,32 +1043,36 @@ export function DiffEditor({
               data-tip="标记当前文件是否已审阅"
               onClick={onToggleViewed}
             >
-              {isViewed ? '✓ 已审阅' : '已审阅'}
+              {isViewed ? '✓ ' : ''}已审阅{typeof viewedCount === 'number' && diffFileCounter && diffFileCounter.total > 0 ? ` ${viewedCount}/${diffFileCounter.total}` : ''}
             </button>
           )}
-          <button
-            class={`icon-btn ${swapped ? 'active' : ''}`}
-            data-tip={swapped ? '还原左右对比顺序' : '左右互换 (Swap Left/Right，只读预览)'}
-            onClick={() => setSwapped((v) => !v)}
-          >
-            ⇄
-          </button>
-          <button
-            class={`icon-btn ${settings.diffLayout === 'split' ? 'active' : ''}`}
-            data-tip={t(locale, 'diffLayoutTip')}
-            onClick={() =>
-              onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' })
-            }
-          >
-            <SplitHIcon size={13} />
-          </button>
-          <button
-            class="icon-btn"
-            data-tip={t(locale, 'aiReviewDiff')}
-            onClick={() => void handleAIReview(false)}
-          >
-            <SparklesIcon size={13} />
-          </button>
+          {!compactToolbar && (
+            <>
+              <button
+                class={`icon-btn ${swapped ? 'active' : ''}`}
+                data-tip={swapped ? '还原左右对比顺序' : '左右互换 (Swap Left/Right，只读预览)'}
+                onClick={() => setSwapped((v) => !v)}
+              >
+                ⇄
+              </button>
+              <button
+                class={`icon-btn ${settings.diffLayout === 'split' ? 'active' : ''}`}
+                data-tip={t(locale, 'diffLayoutTip')}
+                onClick={() =>
+                  onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' })
+                }
+              >
+                <SplitHIcon size={13} />
+              </button>
+              <button
+                class="icon-btn"
+                data-tip={t(locale, 'aiReviewDiff')}
+                onClick={() => void handleAIReview(false)}
+              >
+                <SparklesIcon size={13} />
+              </button>
+            </>
+          )}
           <button
             class={`icon-btn ${moreMenuPos ? 'active' : ''}`}
             data-tip="更多 Diff 选项（折叠未改行 / 忽略空白 / 新对话 Review / 打开源文件）"
@@ -1232,6 +1321,13 @@ export function DiffEditor({
               >
                 <span style={{ fontSize: '10.5px' }}>📎</span>
               </button>
+              <button
+                class="tab-icon-btn"
+                data-tip="问 AI 审查此块"
+                onClick={() => void handleAskAiReviewHunk(h)}
+              >
+                <span style={{ fontSize: '10.5px' }}>🤖</span>
+              </button>
               {!commitHash && mode === 'working' && (
                 <>
                   <button
@@ -1356,6 +1452,18 @@ export function DiffEditor({
             style={{ left: `${diffCtxMenu.x}px`, top: `${diffCtxMenu.y}px`, minWidth: '180px' }}
             onClick={(e) => e.stopPropagation()}
           >
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                const h = diff.hunks.find((item) => item.index === diffCtxMenu.hunkIndex);
+                setDiffCtxMenu(null);
+                if (h) void handleAskAiReviewHunk(h);
+              }}
+            >
+              <span>🤖</span>
+              <span>问 AI 审查此块 (#{diffCtxMenu.hunkIndex + 1})</span>
+            </button>
+            <div class="context-menu-sep" />
             {mode === 'working' ? (
               <>
                 <button
@@ -1413,6 +1521,40 @@ export function DiffEditor({
             style={{ left: `${moreMenuPos.x}px`, top: `${moreMenuPos.y}px`, minWidth: '200px' }}
             onClick={(e) => e.stopPropagation()}
           >
+            {compactToolbar && (
+              <>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setMoreMenuPos(null);
+                    setSwapped((v) => !v);
+                  }}
+                >
+                  <span>⇄ {swapped ? '还原左右对比' : '左右互换 (只读)'}</span>
+                </button>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setMoreMenuPos(null);
+                    onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' });
+                  }}
+                >
+                  <SplitHIcon size={12} />
+                  <span>{settings.diffLayout === 'split' ? '切换为单栏 Diff' : '切换为分栏 Diff'}</span>
+                </button>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setMoreMenuPos(null);
+                    void handleAIReview(false);
+                  }}
+                >
+                  <SparklesIcon size={12} />
+                  <span>{t(locale, 'aiReviewDiff')}</span>
+                </button>
+                <div class="context-menu-sep" />
+              </>
+            )}
             <button
               class="context-menu-item"
               onClick={() => {

@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const MAX_ITEMS = 30;
+const MAX_JSONL_BYTES = 128 * 1024;
+const KEEP_RECENT_LINES = 200;
+const TURN_WINDOW_MS = 8000;
 
 function extractPaths(toolName, args, cwd) {
   const out = [];
@@ -36,11 +38,32 @@ function classifyAction(toolName) {
   return 'edit';
 }
 
-function safeWriteJsonAtomic(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+function resolveTurnId(payload, now) {
+  const explicit =
+    payload.turnId ||
+    payload.turn_id ||
+    payload.sessionId ||
+    payload.session_id ||
+    payload.conversationId ||
+    payload.conversation_id;
+  if (typeof explicit === 'string' && explicit.trim()) {
+    return `${explicit.trim()}:${Math.floor(now / TURN_WINDOW_MS)}`;
+  }
+  return `turn-${Math.floor(now / TURN_WINDOW_MS)}`;
+}
+
+function maybeCompactJsonl(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (st.size <= MAX_JSONL_BYTES) return;
+    const lines = fs.readFileSync(filePath, 'utf8').split('\n').filter(Boolean);
+    const tail = lines.slice(-KEEP_RECENT_LINES).join('\n') + '\n';
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, tail, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // non-fatal compaction failure
+  }
 }
 
 try {
@@ -66,30 +89,29 @@ try {
       const dataDir =
         process.env.PLUGIN_DATA ||
         path.join(os.homedir(), '.gemini', 'agy-studio-data');
-      const activityFile = path.join(dataDir, 'agent-activity.json');
-
-      let existing = [];
-      try {
-        if (fs.existsSync(activityFile)) {
-          const parsed = JSON.parse(fs.readFileSync(activityFile, 'utf8'));
-          if (Array.isArray(parsed?.items)) existing = parsed.items;
-        }
-      } catch {
-        existing = [];
-      }
+      const jsonlFile = path.join(dataDir, 'agent-activity.jsonl');
+      fs.mkdirSync(dataDir, { recursive: true });
 
       const action = classifyAction(toolName);
       const now = Date.now();
-      const newSet = new Set(paths);
-      const filtered = existing.filter((item) => item && !newSet.has(item.absPath));
-      const added = paths.map((absPath) => ({
-        absPath,
-        action,
-        ...(workspacePaths && workspacePaths.length > 0 ? { workspacePaths } : {}),
-        ts: now,
-      }));
-      const nextItems = [...added, ...filtered].slice(0, MAX_ITEMS);
-      safeWriteJsonAtomic(activityFile, { items: nextItems, latestTs: now });
+      const turnId = resolveTurnId(payload, now);
+
+      const chunk =
+        paths
+          .map((absPath) =>
+            JSON.stringify({
+              absPath,
+              action,
+              ...(workspacePaths && workspacePaths.length > 0 ? { workspacePaths } : {}),
+              ts: now,
+              turnId,
+            }),
+          )
+          .join('\n') + '\n';
+
+      // POSIX O_APPEND for small writes (<4KB) is atomic across concurrent hook processes
+      fs.appendFileSync(jsonlFile, chunk, 'utf8');
+      maybeCompactJsonl(jsonlFile);
     }
   }
 } catch {

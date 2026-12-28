@@ -61,6 +61,7 @@ interface Props {
   onOpenExternal: (cwd?: string) => void;
   onUpdatePane: (sessionId: string, updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
+  onAskAi?: (prompt: string) => void;
   onOpenFile?: (absPath: string, line?: number, col?: number) => void;
   onCommandFinished: () => void;
   onHidePanel: () => void;
@@ -132,6 +133,8 @@ function XtermPane({
   onRestartSelf,
   onUpdatePane,
   onAttachText,
+  onAskAi,
+  onSelectionChange,
   onOpenFile,
   onCommandFinished,
   onToast,
@@ -149,6 +152,8 @@ function XtermPane({
   onRestartSelf?: () => void;
   onUpdatePane: (updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
+  onAskAi?: (prompt: string) => void;
+  onSelectionChange?: (sessionId: string, text: string) => void;
   onOpenFile?: (absPath: string, line?: number, col?: number) => void;
   onCommandFinished: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
@@ -403,6 +408,7 @@ function XtermPane({
     const onSelDisp = term.onSelectionChange(() => {
       const sel = term.getSelection().trim();
       setSelectedText(sel);
+      onSelectionChange?.(pane.sessionId, sel);
     });
 
     const linkDisp = term.registerLinkProvider({
@@ -460,6 +466,9 @@ function XtermPane({
       const key = e.key.toLowerCase();
 
       if (e.metaKey && (key === 'j' || key === 'b' || key === 'p' || key === 'w')) {
+        return false;
+      }
+      if (mod && (e.code === 'Backquote' || e.key === '`')) {
         return false;
       }
 
@@ -765,6 +774,23 @@ function XtermPane({
             >
               粘贴
             </button>
+            {onAskAi && selectedText && (
+              <button
+                class="context-menu-item"
+                style={{ color: 'var(--accent)' }}
+                onClick={() => {
+                  setTermCtxMenu(null);
+                  const snippet = stripAnsiCodes(selectedText).slice(0, 3000);
+                  const fence = '```';
+                  onAskAi(`请帮我排查以下终端输出（目录：${pane.cwd}）：\n${fence}bash\n${snippet}\n${fence}`);
+                  termRef.current?.clearSelection();
+                  setSelectedText('');
+                  onSelectionChange?.(pane.sessionId, '');
+                }}
+              >
+                🤖 问 AI 排查选中日志
+              </button>
+            )}
             <div class="context-menu-sep" />
             <button
               class="context-menu-item"
@@ -830,6 +856,7 @@ export function TerminalPanel({
   onOpenExternal,
   onUpdatePane,
   onAttachText,
+  onAskAi,
   onOpenFile,
   onCommandFinished,
   onHidePanel,
@@ -843,6 +870,7 @@ export function TerminalPanel({
   const [paneWeights, setPaneWeights] = useState<Record<string, Record<string, number>>>({});
   const [draggingPaneKey, setDraggingPaneKey] = useState<string | null>(null);
   const [errorSessions, setErrorSessions] = useState<Record<string, boolean>>({});
+  const [selectionBySession, setSelectionBySession] = useState<Record<string, string>>({});
   const clearHandlersRef = useRef<Map<string, () => void>>(new Map());
   const tailReadersRef = useRef<Map<string, (maxLines?: number) => string>>(new Map());
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -1012,6 +1040,20 @@ export function TerminalPanel({
         </div>
 
         <div class="terminal-actions">
+          {focusedPane && onAskAi && selectionBySession[focusedPane.sessionId] && (
+            <button
+              class="ai-pill-btn"
+              data-tip="将当前选中的终端日志（最多 3000 字符）发送给 AI 排查"
+              onClick={() => {
+                const raw = selectionBySession[focusedPane.sessionId] || '';
+                const snippet = stripAnsiCodes(raw).slice(0, 3000);
+                const fence = '```';
+                onAskAi(`请帮我排查以下终端输出（目录：${focusedPane.cwd}）：\n${fence}bash\n${snippet}\n${fence}`);
+              }}
+            >
+              🤖 问 AI 排查选中日志
+            </button>
+          )}
           {focusedPane && ((focusedPane.exitCode !== null && focusedPane.exitCode !== 0) || errorSessions[focusedPane.sessionId]) && (
             <button
               class="ai-pill-btn"
@@ -1144,6 +1186,10 @@ export function TerminalPanel({
                         onRestartSelf={onRestartPane ? () => onRestartPane(group.id, pane.sessionId) : undefined}
                         onUpdatePane={(updater) => onUpdatePane(pane.sessionId, updater)}
                         onAttachText={onAttachText}
+                        onAskAi={onAskAi}
+                        onSelectionChange={(sid, text) =>
+                          setSelectionBySession((prev) => (prev[sid] === text ? prev : { ...prev, [sid]: text }))
+                        }
                         onOpenFile={onOpenFile}
                         onCommandFinished={onCommandFinished}
                         onToast={onToast}
