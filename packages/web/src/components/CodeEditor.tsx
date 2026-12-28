@@ -214,6 +214,11 @@ export function CodeEditor({
       onDirtyChange(false);
       setDiskConflict(null);
       setRecoveredDraft(false);
+    } else {
+      const nextDirty = docSyncIn.content !== diskContentRef.current;
+      setDirty(nextDirty);
+      dirtyRef.current = nextDirty;
+      onDirtyChange(nextDirty);
     }
     if (v) {
       const curDoc = v.state.doc.toString();
@@ -2249,8 +2254,15 @@ export function CodeEditor({
           )}
           {relPath.split('/').map((seg, i, arr) => {
             const isLast = i === arr.length - 1;
-            const baseDir = absPath.slice(0, Math.max(0, absPath.length - relPath.length));
-            const targetDir = isLast ? absPath : `${baseDir}${arr.slice(0, i + 1).join('/')}`;
+            const normAbs = absPath.replace(/\\/g, '/');
+            const normRel = relPath.replace(/\\/g, '/');
+            const hasExactSuffix = normAbs === normRel || normAbs.endsWith(`/${normRel}`);
+            const baseDir = hasExactSuffix ? normAbs.slice(0, normAbs.length - normRel.length) : '';
+            const targetDir = isLast
+              ? absPath
+              : hasExactSuffix
+                ? `${baseDir}${arr.slice(0, i + 1).join('/')}`
+                : normAbs.split('/').slice(0, -(arr.length - 1 - i)).join('/') || '/';
             return (
               <span key={`${i}:${seg}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
                 {i > 0 && <span style={{ opacity: 0.45 }}>/</span>}
@@ -2648,7 +2660,7 @@ export function CodeEditor({
             setEditorCtxMenu({ x, y });
           }}
         >
-          <div class={isMarkdown && mdMode === 'split' ? 'md-split-wrap' : 'cm-host-wrap'} style={{ flex: 1, minHeight: 0, position: 'relative' }}>
+          <div class={isMarkdown && mdMode === 'split' ? 'md-split-wrap' : 'cm-host-wrap'} style={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative' }}>
             <div
               class={isMarkdown && mdMode === 'split' ? 'md-split-pane' : 'cm-host-wrap'}
               style={{

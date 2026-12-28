@@ -125,6 +125,7 @@ export function SearchPanel({
   const [selectedKey, setSelectedKey] = useState<string>('');
   const searchSeqRef = useRef(0);
   const debounceTimerRef = useRef<number | null>(null);
+  const skipNextDebounceRef = useRef(false);
   const lastProjectIdRef = useRef<string | null>(projectId);
 
   useEffect(() => {
@@ -161,6 +162,7 @@ export function SearchPanel({
 
   useEffect(() => {
     if (!queryPreset?.query) return;
+    skipNextDebounceRef.current = true;
     setQuery(queryPreset.query);
     window.setTimeout(() => {
       queryRef.current?.focus();
@@ -172,6 +174,10 @@ export function SearchPanel({
     if (debounceTimerRef.current) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
+    }
+    if (skipNextDebounceRef.current) {
+      skipNextDebounceRef.current = false;
+      return;
     }
     if (!projectId || !query) {
       searchSeqRef.current++;
@@ -216,6 +222,7 @@ export function SearchPanel({
     regexOverride?: boolean;
     onlyOpenOverride?: boolean;
     useIgnoreOverride?: boolean;
+    repoOverride?: string;
   }) => {
     const activeQuery = overrides?.queryOverride ?? query;
     if (!projectId || !activeQuery) return;
@@ -236,6 +243,7 @@ export function SearchPanel({
     setDismissedFiles({});
     setDismissedMatches({});
     const effectiveInclude = (overrides?.includeOverride ?? includePattern).trim();
+    const effectiveRepo = overrides?.repoOverride !== undefined ? overrides.repoOverride : selectedRepo;
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
@@ -248,6 +256,7 @@ export function SearchPanel({
         useIgnoreFiles: overrides?.useIgnoreOverride ?? useIgnoreFiles,
         onlyOpenFiles: overrides?.onlyOpenOverride ?? onlyOpenFiles,
         openFilePaths: (overrides?.onlyOpenOverride ?? onlyOpenFiles) ? openFilePaths : undefined,
+        repoPath: effectiveRepo || undefined,
       });
       if (seq !== searchSeqRef.current) return;
       setResult(res.result);
@@ -338,7 +347,8 @@ export function SearchPanel({
   navStateRef.current = { matches: allActiveMatches, selectedKey, emitOpenMatch };
   useEffect(() => {
     const onNav = (e: Event) => {
-      const dir = (e as CustomEvent<{ dir: 1 | -1 }>).detail?.dir ?? 1;
+      const detail = (e as CustomEvent<{ dir?: 1 | -1; delta?: 1 | -1 }>).detail;
+      const dir = detail?.dir ?? detail?.delta ?? 1;
       const { matches, selectedKey: sk, emitOpenMatch: open } = navStateRef.current;
       if (matches.length === 0) return;
       const idx = matches.findIndex((m) => matchKey(m) === sk);
@@ -391,7 +401,17 @@ export function SearchPanel({
     const len = Math.max(1, m.matchLength || firstLineNeedle.length);
     let adjStart = Math.max(0, start - trimOffset);
     let adjEnd = Math.min(trimmed.length, adjStart + len);
-    if (
+    if (raw.startsWith('…') && firstLineNeedle) {
+      const approxOffset = Math.max(0, 62 - trimOffset);
+      const lowerTrimmed = trimmed.toLowerCase();
+      const lowerNeedle = firstLineNeedle.toLowerCase();
+      let idx = lowerTrimmed.indexOf(lowerNeedle, approxOffset);
+      if (idx < 0) idx = lowerTrimmed.indexOf(lowerNeedle);
+      if (idx >= 0) {
+        adjStart = idx;
+        adjEnd = Math.min(trimmed.length, idx + firstLineNeedle.length);
+      }
+    } else if (
       firstLineNeedle &&
       trimmed.slice(adjStart, adjEnd).toLowerCase() !== firstLineNeedle.toLowerCase()
     ) {
@@ -656,6 +676,41 @@ export function SearchPanel({
           </button>
         </div>
 
+        {(selectedRepo || includePattern.trim() || excludePattern.trim() || onlyOpenFiles || !useIgnoreFiles) && (
+          <div class="search-active-filters">
+            {selectedRepo && (
+              <span class="search-filter-pill">
+                <span>仓库: {repos.find((r) => r.path === selectedRepo)?.name || selectedRepo}</span>
+                <button type="button" onClick={() => { setSelectedRepo(''); if (query) void runSearch({ repoOverride: '' }); }}>×</button>
+              </span>
+            )}
+            {includePattern.trim() && (
+              <span class="search-filter-pill">
+                <span>包含: {includePattern.trim()}</span>
+                <button type="button" onClick={() => { skipNextDebounceRef.current = true; setIncludePattern(''); if (query) void runSearch({ includeOverride: '' }); }}>×</button>
+              </span>
+            )}
+            {excludePattern.trim() && (
+              <span class="search-filter-pill">
+                <span>排除: {excludePattern.trim()}</span>
+                <button type="button" onClick={() => { skipNextDebounceRef.current = true; setExcludePattern(''); if (query) void runSearch({ excludeOverride: '' }); }}>×</button>
+              </span>
+            )}
+            {onlyOpenFiles && (
+              <span class="search-filter-pill">
+                <span>仅打开文件</span>
+                <button type="button" onClick={() => { setOnlyOpenFiles(false); if (query) void runSearch({ onlyOpenOverride: false }); }}>×</button>
+              </span>
+            )}
+            {!useIgnoreFiles && (
+              <span class="search-filter-pill">
+                <span>含忽略文件</span>
+                <button type="button" onClick={() => { setUseIgnoreFiles(true); if (query) void runSearch({ useIgnoreOverride: true }); }}>×</button>
+              </span>
+            )}
+          </div>
+        )}
+
         {showDetails && (
           <div class="search-details-wrap">
             {repos.length > 1 && (
@@ -665,7 +720,11 @@ export function SearchPanel({
                   class="sc-input"
                   style={{ height: '24px', padding: '0 6px', fontSize: '11px' }}
                   value={selectedRepo}
-                  onChange={(e) => setSelectedRepo((e.target as HTMLSelectElement).value)}
+                  onChange={(e) => {
+                    const next = (e.target as HTMLSelectElement).value;
+                    setSelectedRepo(next);
+                    if (query) void runSearch({ repoOverride: next });
+                  }}
                 >
                   <option value="">全部仓库 ({repos.length})</option>
                   {repos.map((r) => (

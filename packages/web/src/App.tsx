@@ -1089,7 +1089,7 @@ export function App(): JSX.Element {
 
       if (e.key === 'F4') {
         e.preventDefault();
-        window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { delta: e.shiftKey ? -1 : 1 } }));
+        window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { dir: e.shiftKey ? -1 : 1 } }));
         return;
       }
 
@@ -1838,8 +1838,10 @@ export function App(): JSX.Element {
     direction?: SplitDirection,
     preview?: boolean,
     jumpCol?: number,
+    preserveSearchHighlight?: boolean,
   ) => {
     if (!activeProject) return;
+    if (!preserveSearchHighlight) setSearchHighlight(null);
     openEditorTab(
       activeProject.id,
       makeFileTab(absPath, repoPath, repoColor, jumpLine, preview, jumpCol),
@@ -2586,10 +2588,10 @@ export function App(): JSX.Element {
                 });
               }}
               onNextSearchMatch={() =>
-                window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { delta: 1 } }))
+                window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { dir: 1 } }))
               }
               onPrevSearchMatch={() =>
-                window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { delta: -1 } }))
+                window.dispatchEvent(new CustomEvent('agy:search-nav', { detail: { dir: -1 } }))
               }
               docSyncIn={
                 docSyncPacket && docSyncPacket.sourcePane !== pane && docSyncPacket.absPath === activeTab.absPath
@@ -2730,6 +2732,7 @@ export function App(): JSX.Element {
         onToggleTerminal={() => void handleToggleTerminalPanel()}
         onToggleThemeReveal={handleToggleThemeReveal}
         onSelectProject={async (id) => {
+          setSearchHighlight(null);
           setPersisted((prev) => ({ ...prev, activeProjectId: id }));
           try {
             const res = await bridge.callTool<{ state: PersistedState }>('agy_set_active_project', {
@@ -2968,7 +2971,7 @@ export function App(): JSX.Element {
                           activeLength: ctx.matchLength,
                         },
                       });
-                      handleOpenFile(ctx.absPath, ctx.repoPath, ctx.repoColor, ctx.line);
+                      handleOpenFile(ctx.absPath, ctx.repoPath, ctx.repoColor, ctx.line, undefined, undefined, undefined, ctx.column, true);
                     }}
                     onExportResults={handleExportSearchResults}
                     onClearHighlight={() => setSearchHighlight(null)}

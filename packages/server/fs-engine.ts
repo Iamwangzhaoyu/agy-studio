@@ -147,16 +147,25 @@ function buildSearchRegExp(params: {
   caseSensitive?: boolean;
   wholeWord?: boolean;
 }): RegExp {
-  const source = params.regex ? params.query : escapeRegExp(params.query);
+  const normalized = params.regex ? params.query : params.query.replace(/\r\n?/g, '\n');
+  const source = params.regex
+    ? normalized
+    : escapeRegExp(normalized).replace(/\n/g, '\\r?\\n');
   const baseFlags = params.caseSensitive ? 'gm' : 'gim';
   if (!params.wholeWord) {
     return new RegExp(source, baseFlags);
   }
-  const unicodeWrapped = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
+  const leftWord = params.regex
+    ? !/^[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/.test(normalized)
+    : /^[A-Za-z0-9_]/.test(normalized);
+  const rightWord = params.regex
+    ? !/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]$/.test(normalized)
+    : /[A-Za-z0-9_]$/.test(normalized);
+  const wrapped = `${leftWord ? '(?<![A-Za-z0-9_])' : ''}(?:${source})${rightWord ? '(?![A-Za-z0-9_])' : ''}`;
   try {
-    return new RegExp(unicodeWrapped, `${baseFlags}u`);
+    return new RegExp(wrapped, `${baseFlags}u`);
   } catch {
-    return new RegExp(`(?<![A-Za-z0-9_])(?:${source})(?![A-Za-z0-9_])`, baseFlags);
+    return new RegExp(wrapped, baseFlags);
   }
 }
 
@@ -1158,11 +1167,20 @@ export class FsEngine {
     useIgnoreFiles?: boolean;
     onlyOpenFiles?: boolean;
     openFilePaths?: string[];
+    repoPath?: string;
     maxMatches?: number;
   }): Promise<SearchResult> {
     const query = params.query;
     const maxMatches = Math.min(params.maxMatches ?? 500, 2000);
     if (!query) return { matches: [], truncated: false, totalFiles: 0, engine: 'node' };
+
+    const normReal = (p: string): string => {
+      try {
+        return fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
 
     const re = buildSearchRegExp({
       query,
@@ -1174,11 +1192,14 @@ export class FsEngine {
     const includeMatchers = parseFilterList(params.includePattern);
     const excludeMatchers = parseFilterList(params.excludePattern);
     const useIgnoreFiles = params.useIgnoreFiles !== false;
+    const filterRepoReal = params.repoPath ? normReal(params.repoPath) : null;
 
     const { repos, nonGitRoots } = discoverReposInProject(params.project);
-    const targets: Array<{
+    const allTargets: Array<{
       dir: string;
+      realDir: string;
       rootPath: string;
+      realRootPath: string;
       repoPath?: string;
       name: string;
       color: string;
@@ -1186,7 +1207,9 @@ export class FsEngine {
     }> = [
       ...repos.map((r) => ({
         dir: r.path,
+        realDir: normReal(r.path),
         rootPath: r.rootPath,
+        realRootPath: normReal(r.rootPath),
         repoPath: r.path,
         name: r.name,
         color: r.color,
@@ -1194,12 +1217,17 @@ export class FsEngine {
       })),
       ...nonGitRoots.map((d) => ({
         dir: d,
+        realDir: normReal(d),
         rootPath: d,
+        realRootPath: normReal(d),
         name: path.basename(d),
         color: pickRepoColor(d),
         isGit: false,
       })),
     ];
+    const targets = filterRepoReal
+      ? allTargets.filter((t) => t.realDir === filterRepoReal)
+      : allTargets;
 
     const matches: SearchMatch[] = [];
     const fileSet = new Set<string>();
@@ -1207,15 +1235,7 @@ export class FsEngine {
     let engine: SearchResult['engine'] = 'node';
 
     const openSet = params.onlyOpenFiles && params.openFilePaths
-      ? new Set(
-          params.openFilePaths.map((p) => {
-            try {
-              return fs.realpathSync(p);
-            } catch {
-              return path.resolve(p);
-            }
-          }),
-        )
+      ? new Set(params.openFilePaths.map((p) => normReal(p)))
       : null;
 
     const MAX_SEARCH_FILE_BYTES = 10 * 1024 * 1024; // 10 MB (covers large data/JS/JSON files like mcpData.js)
@@ -1326,11 +1346,11 @@ export class FsEngine {
 
       if (openSet) {
         for (const fp of openSet) {
-          if (!fp.startsWith(target.dir + path.sep) && fp !== target.dir) continue;
-          const relFromTarget = path.relative(target.dir, fp).replace(/\\/g, '/');
+          if (!fp.startsWith(target.realDir + path.sep) && fp !== target.realDir) continue;
+          const relFromTarget = path.relative(target.realDir, fp).replace(/\\/g, '/');
           const relFromProject =
-            target.rootPath !== target.dir
-              ? path.relative(target.rootPath, fp).replace(/\\/g, '/')
+            target.realRootPath !== target.realDir
+              ? path.relative(target.realRootPath, fp).replace(/\\/g, '/')
               : `${target.name}/${relFromTarget}`;
           scanFile(fp, relFromTarget, relFromProject, target.repoPath, target.name, target.color);
         }
@@ -1341,7 +1361,7 @@ export class FsEngine {
         engine = 'git-grep';
         const ls = await execGit({
           cwd: target.dir,
-          args: ['ls-files', '-co', '--exclude-standard', '-z'],
+          args: ['-c', 'core.quotepath=false', 'ls-files', '-co', '--exclude-standard', '-z'],
         });
         if (ls.code === 0 && ls.stdout) {
           const files = ls.stdout.split('\0').filter(Boolean);
@@ -1412,8 +1432,23 @@ export class FsEngine {
       walk(target.dir);
     }
 
+    // Also scan open files sitting directly under project.roots (outside discovered sub-repos)
+    if (openSet && !filterRepoReal && matches.length < maxMatches) {
+      for (const rootDir of params.project.roots) {
+        const realRoot = normReal(rootDir);
+        const rootName = path.basename(rootDir);
+        const rootColor = pickRepoColor(rootDir);
+        for (const fp of openSet) {
+          if (scannedPaths.has(fp)) continue;
+          if (!fp.startsWith(realRoot + path.sep) && fp !== realRoot) continue;
+          const rel = path.relative(realRoot, fp).replace(/\\/g, '/');
+          scanFile(fp, rel, rel, undefined, rootName, rootColor);
+        }
+      }
+    }
+
     // Also scan top-level/non-repo files sitting directly under project.roots (outside discovered sub-repos)
-    if (!openSet && matches.length < maxMatches) {
+    if (!openSet && !filterRepoReal && matches.length < maxMatches) {
       const repoDirSet = new Set(repos.map((r) => r.path));
       for (const rootDir of params.project.roots) {
         if (repoDirSet.has(rootDir) || nonGitRoots.includes(rootDir)) continue;
@@ -2445,12 +2480,14 @@ export class FsEngine {
     if (idx < 0 || idx >= lines.length) {
       return { ok: false, updated: false, error: 'Target line out of range' };
     }
-    const lineText = lines[idx];
+    const rawLine = lines[idx];
+    const hasCr = rawLine.endsWith('\r');
+    const lineText = hasCr ? rawLine.slice(0, -1) : rawLine;
     const start = Math.max(0, params.column - 1);
     const end = Math.min(lineText.length, start + Math.max(0, params.matchLength));
     const matched = lineText.slice(start, end);
     const rep = params.preserveCase ? applyPreserveCase(matched, params.replacement) : params.replacement;
-    lines[idx] = lineText.slice(0, start) + rep + lineText.slice(end);
+    lines[idx] = lineText.slice(0, start) + rep + lineText.slice(end) + (hasCr ? '\r' : '');
     const next = lines.join('\n');
     if (next === src) return { ok: true, updated: false };
     fs.writeFileSync(real, next, 'utf8');

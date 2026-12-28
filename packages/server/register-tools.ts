@@ -1364,6 +1364,7 @@ export function registerAgyStudioCapabilities(
         useIgnoreFiles: z.boolean().optional(),
         onlyOpenFiles: z.boolean().optional(),
         openFilePaths: z.array(z.string()).optional(),
+        repoPath: z.string().optional(),
         maxMatches: z.number().int().min(1).max(2000).optional(),
       },
       _meta: APP_ONLY_META,
@@ -1383,6 +1384,7 @@ export function registerAgyStudioCapabilities(
           useIgnoreFiles: args.useIgnoreFiles,
           onlyOpenFiles: args.onlyOpenFiles,
           openFilePaths: args.openFilePaths,
+          repoPath: args.repoPath,
           maxMatches: args.maxMatches,
         });
         return okResult({ result });

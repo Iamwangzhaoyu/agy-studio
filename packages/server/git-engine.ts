@@ -840,8 +840,8 @@ export class GitEngine {
     const diffRes = await execGit({
       cwd: realRepo,
       args: scanWorktree
-        ? ['diff', '--unified=0', '--no-color']
-        : ['diff', '--cached', '--unified=0', '--no-color'],
+        ? ['-c', 'core.quotepath=false', 'diff', '--unified=0', '--no-color']
+        : ['-c', 'core.quotepath=false', 'diff', '--cached', '--unified=0', '--no-color'],
     });
     if (diffRes.code === 0 && diffRes.stdout) {
       let currentFile = '';
@@ -1387,17 +1387,17 @@ export class GitEngine {
     const hasParent = parentCheck.code === 0;
     const baseRef = hasParent ? `${commitHash.slice(0, 7)}~1` : 'empty';
     const baseObj = hasParent
-      ? await this.readGitObjectSafe(realRepo, `${commitHash}~1:${relPath}`)
+      ? await this.readGitObjectSafe(realRepo, `${commitHash}~1:${cleanRel}`)
       : { content: '', isBinary: false, exists: false, tooLarge: false, largeFileMode: false, superLongLine: false };
-    const modObj = await this.readGitObjectSafe(realRepo, `${commitHash}:${relPath}`);
+    const modObj = await this.readGitObjectSafe(realRepo, `${commitHash}:${cleanRel}`);
     const diffRes = hasParent
-      ? await execGit({ cwd: realRepo, args: ['diff', '--unified=3', '--no-color', `${commitHash}~1`, commitHash, '--', relPath] })
-      : await execGit({ cwd: realRepo, args: ['show', '--format=', '--unified=3', '--no-color', commitHash, '--', relPath] });
+      ? await execGit({ cwd: realRepo, args: ['diff', '--unified=3', '--no-color', `${commitHash}~1`, commitHash, '--', cleanRel] })
+      : await execGit({ cwd: realRepo, args: ['show', '--format=', '--unified=3', '--no-color', commitHash, '--', cleanRel] });
     const hunks = parseUnifiedDiffHunks(diffRes.stdout || '');
     const sha256 = crypto.createHash('sha256').update(modObj.content).digest('hex');
     return {
       repoPath: realRepo,
-      relPath,
+      relPath: cleanRel,
       absPath,
       mode: 'branch',
       baseRef: `${baseRef} → ${commitHash.slice(0, 7)}`,
@@ -1405,7 +1405,7 @@ export class GitEngine {
       modifiedContent: modObj.content,
       sha256,
       mtimeMs: safeMtime(absPath),
-      language: detectLanguage(relPath),
+      language: detectLanguage(cleanRel),
       isBinary: baseObj.isBinary || modObj.isBinary,
       tooLarge: baseObj.tooLarge || modObj.tooLarge || modObj.content.length > HARD_LARGE_BYTES || baseObj.content.length > HARD_LARGE_BYTES,
       isUntracked: !baseObj.exists && modObj.exists,

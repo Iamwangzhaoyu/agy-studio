@@ -1567,17 +1567,19 @@ button:disabled {
 .editor-stage {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   width: 100%;
   height: 100%;
   position: relative;
   overflow: hidden;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
 }
 
 .cm-host-wrap {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   width: 100%;
   height: 100%;
   overflow: hidden;
@@ -2844,7 +2846,12 @@ button:disabled {
 .cm-sticky-line:hover { background: var(--bg-hover); color: var(--text-primary); }
 .cm-sticky-ln { min-width: 30px; text-align: right; color: var(--text-muted); font-size: 10.5px; user-select: none; }
 .cm-todo-tag { font-weight: 700; padding: 0 3px; border-radius: 3px; background: rgba(234, 179, 8, 0.22); color: var(--warning); }
-.md-split-wrap { flex: 1; min-height: 0; display: flex; flex-direction: row; overflow: hidden; }
+.md-split-wrap { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: row; overflow: hidden; }
+.search-active-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 0 0 22px; }
+.search-filter-pill { display: inline-flex; align-items: center; gap: 4px; height: 19px; padding: 0 6px; border-radius: 99px; font-size: 10.5px; background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(74, 168, 255, 0.28); max-width: 100%; }
+.search-filter-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-filter-pill button { width: 13px; height: 13px; border-radius: 50%; font-size: 10px; line-height: 1; color: var(--accent); padding: 0; }
+.search-filter-pill button:hover { background: rgba(74, 168, 255, 0.25); }
 .md-split-pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .md-split-pane + .md-split-pane { border-left: 1px solid var(--border-primary); }
 .compact-folder-seg { border-radius: 3px; padding: 0 2px; }

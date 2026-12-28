@@ -1277,8 +1277,19 @@ export function compileGlobalSearchRegex(spec: {
 }): RegExp | null {
   if (!spec.query) return null;
   try {
-    let src = spec.regex ? spec.query : spec.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (spec.wholeWord) src = `(?<![\\p{L}\\p{N}_$])(?:${src})(?![\\p{L}\\p{N}_$])`;
+    const normalized = spec.regex ? spec.query : spec.query.replace(/\r\n?/g, '\n');
+    let src = spec.regex
+      ? normalized
+      : normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\n/g, '\\r?\\n');
+    if (spec.wholeWord) {
+      const leftWord = spec.regex
+        ? !/^[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]/.test(normalized)
+        : /^[A-Za-z0-9_]/.test(normalized);
+      const rightWord = spec.regex
+        ? !/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]$/.test(normalized)
+        : /[A-Za-z0-9_]$/.test(normalized);
+      src = `${leftWord ? '(?<![A-Za-z0-9_])' : ''}(?:${src})${rightWord ? '(?![A-Za-z0-9_])' : ''}`;
+    }
     return new RegExp(src, spec.caseSensitive ? 'gu' : 'giu');
   } catch {
     return null;
