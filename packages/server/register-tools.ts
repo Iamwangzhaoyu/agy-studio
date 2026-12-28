@@ -87,7 +87,7 @@ function resolveDefaultHtmlPath(): string {
   return candidates[0];
 }
 
-function sanitizeWorkspaceCandidate(raw?: string): string | undefined {
+export function sanitizeWorkspaceCandidate(raw?: string): string | undefined {
   if (!raw || typeof raw !== 'string') return undefined;
   let candidate = raw.trim();
   if (!candidate) return undefined;
@@ -122,22 +122,47 @@ function sanitizeWorkspaceCandidate(raw?: string): string | undefined {
 function extractWorkspaceFromMeta(extra?: unknown): string | undefined {
   const meta = (extra as { _meta?: Record<string, unknown> } | undefined)?._meta;
   if (!meta || typeof meta !== 'object') return undefined;
-  for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri']) {
+  for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri', 'projectPath']) {
     const val = meta[key];
     if (typeof val === 'string') {
       const ok = sanitizeWorkspaceCandidate(val);
       if (ok) return ok;
     }
   }
-  const uris = meta.workspaceUris;
-  if (Array.isArray(uris) && typeof uris[0] === 'string') {
-    const ok = sanitizeWorkspaceCandidate(uris[0]);
-    if (ok) return ok;
+  const nested = meta.workspace;
+  if (nested && typeof nested === 'object') {
+    const obj = nested as Record<string, unknown>;
+    for (const k of ['path', 'uri', 'rootPath']) {
+      const val = obj[k];
+      if (typeof val === 'string') {
+        const ok = sanitizeWorkspaceCandidate(val);
+        if (ok) return ok;
+      }
+    }
+  }
+  for (const arrKey of ['workspaceUris', 'workspaceFolders', 'roots']) {
+    const arr = meta[arrKey];
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (typeof item === 'string') {
+        const ok = sanitizeWorkspaceCandidate(item);
+        if (ok) return ok;
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        for (const k of ['uri', 'path', 'rootPath']) {
+          const val = rec[k];
+          if (typeof val === 'string') {
+            const ok = sanitizeWorkspaceCandidate(val);
+            if (ok) return ok;
+          }
+        }
+      }
+    }
   }
   return undefined;
 }
 
-async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 400): Promise<string | undefined> {
+async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 600): Promise<string | undefined> {
   // Only invoke listRoots() if the client advertised `roots` capability to avoid hanging hosts.
   const caps = mcp.server.getClientCapabilities();
   if (!caps?.roots) return undefined;
@@ -147,20 +172,42 @@ async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 400): Promise<
       mcp.server.listRoots(),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
     ]);
-    const firstRoot = rootsResult?.roots?.[0]?.uri;
-    return sanitizeWorkspaceCandidate(firstRoot);
+    for (const root of rootsResult?.roots ?? []) {
+      const ok = sanitizeWorkspaceCandidate(root?.uri);
+      if (ok) return ok;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
 }
 
 function detectEnvWorkspace(): string | undefined {
-  const envKeys = ['ANTIGRAVITY_WORKSPACE_PATH', 'ANTIGRAVITY_WORKSPACE_URI', 'WORKSPACE_FOLDER'];
+  const envKeys = [
+    'ANTIGRAVITY_WORKSPACE_PATH',
+    'ANTIGRAVITY_WORKSPACE_URI',
+    'WORKSPACE_FOLDER',
+    'WORKSPACE_PATH',
+  ];
   for (const k of envKeys) {
     const ok = sanitizeWorkspaceCandidate(process.env[k]);
     if (ok) return ok;
   }
   return undefined;
+}
+
+async function resolveCurrentWorkspace(
+  explicitCandidate: string | undefined,
+  extra: unknown,
+  mcp: McpServer,
+  timeoutMs = 600,
+): Promise<string | undefined> {
+  return (
+    sanitizeWorkspaceCandidate(explicitCandidate) ||
+    extractWorkspaceFromMeta(extra) ||
+    (await tryListClientRootsFast(mcp, timeoutMs)) ||
+    detectEnvWorkspace()
+  );
 }
 
 export function registerAgyStudioCapabilities(
@@ -361,17 +408,7 @@ export function registerAgyStudioCapabilities(
     },
     async (args, extra) => {
       try {
-        let resolvedWorkspace = sanitizeWorkspaceCandidate(args.workspacePath);
-
-        if (!resolvedWorkspace) {
-          resolvedWorkspace = extractWorkspaceFromMeta(extra);
-        }
-        if (!resolvedWorkspace) {
-          resolvedWorkspace = await tryListClientRootsFast(mcp, 400);
-        }
-        if (!resolvedWorkspace) {
-          resolvedWorkspace = detectEnvWorkspace();
-        }
+        const resolvedWorkspace = await resolveCurrentWorkspace(args.workspacePath, extra, mcp, 600);
 
         if (resolvedWorkspace) {
           state.addOrActivateProject(resolvedWorkspace);
@@ -421,15 +458,29 @@ export function registerAgyStudioCapabilities(
     'agy_get_state',
     {
       description: 'Return persisted projects, active tab, settings, and pre-warmed active project snapshot if available',
-      inputSchema: {},
+      inputSchema: {
+        detectWorkspace: z.boolean().optional(),
+        hostWorkspace: z.string().optional(),
+      },
       _meta: APP_ONLY_META,
     },
-    async () => {
+    async (args, extra) => {
+      let detectedWorkspace: string | undefined;
+      if (args.detectWorkspace) {
+        detectedWorkspace = await resolveCurrentWorkspace(args.hostWorkspace, extra, mcp, 600);
+        if (detectedWorkspace) {
+          state.addOrActivateProject(detectedWorkspace);
+        }
+      }
       const st = state.getState();
       const freshWarm = getFreshWarmForProject(st.activeProjectId);
+      if (st.activeProjectId && !freshWarm) {
+        warmActiveProjectAsync(st.activeProjectId);
+      }
       return okResult({
         state: st,
         drafts: state.listDrafts(),
+        detectedWorkspace,
         initialSnapshot: freshWarm?.snapshot ?? null,
         initialRootDirs: freshWarm?.rootDirs,
       });

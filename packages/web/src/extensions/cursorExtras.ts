@@ -39,7 +39,7 @@ import {
   EditorView,
   gutter,
   GutterMarker,
-  highlightWhitespace,
+  highlightTrailingWhitespace,
   keymap,
   rectangularSelection,
   scrollPastEnd,
@@ -1683,8 +1683,48 @@ export function sortSelectedLinesDesc(view: EditorView): boolean {
   return true;
 }
 
+const wsSelSpaceMark = Decoration.mark({ class: 'cm-ws-sel-space' });
+const wsSelTabMark = Decoration.mark({ class: 'cm-ws-sel-tab' });
+
+function buildSelectionWhitespaceHighlight(): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.selectionSet || update.viewportChanged) {
+          this.decorations = this.compute(update.view);
+        }
+      }
+      compute(view: EditorView): DecorationSet {
+        const nonEmpty = view.state.selection.ranges.filter((r) => !r.empty);
+        if (nonEmpty.length === 0) return Decoration.none;
+        const builder = new RangeSetBuilder<Decoration>();
+        const doc = view.state.doc;
+        for (const vis of view.visibleRanges) {
+          for (const sel of nonEmpty) {
+            const from = Math.max(vis.from, sel.from);
+            const to = Math.min(vis.to, sel.to);
+            if (from >= to || to - from > 10000) continue;
+            const text = doc.sliceString(from, to);
+            for (let i = 0; i < text.length; i++) {
+              const ch = text[i];
+              if (ch === ' ') builder.add(from + i, from + i + 1, wsSelSpaceMark);
+              else if (ch === '\t') builder.add(from + i, from + i + 1, wsSelTabMark);
+            }
+          }
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
+
 export function buildWhitespaceExtension(enabled: boolean): Extension {
-  return enabled ? highlightWhitespace() : [];
+  return enabled ? [highlightTrailingWhitespace(), buildSelectionWhitespaceHighlight()] : [];
 }
 
 export function dedupSelectedLines(view: EditorView): boolean {
@@ -1743,10 +1783,11 @@ export function buildCursorExtras(params: {
   absPath?: string;
   repoRoot?: string;
   largeFileMode?: boolean;
+  disableScrollPastEnd?: boolean;
 }): Extension[] {
-  const { settings, language, absPath, repoRoot, largeFileMode } = params;
+  const { settings, language, absPath, repoRoot, largeFileMode, disableScrollPastEnd } = params;
   const exts: Extension[] = [
-    scrollPastEnd(),
+    ...(disableScrollPastEnd ? [] : [scrollPastEnd()]),
     rectangularSelection(),
     crosshairCursor(),
     buildAutoSurround(),

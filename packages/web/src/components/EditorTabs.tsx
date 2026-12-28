@@ -242,8 +242,8 @@ export function EditorTabs({
           <div
             class="context-menu"
             style={{
-              left: `${Math.min(menu.x, (window.innerWidth || 960) - 180)}px`,
-              top: `${Math.min(menu.y, (window.innerHeight || 720) - 240)}px`,
+              left: `${Math.max(8, Math.min(menu.x, (window.innerWidth || 960) - 220))}px`,
+              top: `${Math.max(8, Math.min(menu.y, (window.innerHeight || 720) - 315))}px`,
             }}
             onClick={(e) => e.stopPropagation()}
           >

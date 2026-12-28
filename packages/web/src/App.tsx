@@ -650,6 +650,29 @@ export function App(): JSX.Element {
       }
     });
 
+    const offWorkspace = bridge.onHostWorkspaceChange((ws) => {
+      if (!bridge.capabilities.canCallServer) return;
+      void bridge
+        .callTool<{
+          state: PersistedState;
+          detectedWorkspace?: string;
+          initialSnapshot?: ProjectSnapshot | null;
+          initialRootDirs?: Record<string, FileTreeNode[]>;
+        }>('agy_get_state', {
+          detectWorkspace: true,
+          hostWorkspace: ws,
+        })
+        .then((res) => {
+          if (res?.detectedWorkspace && res.state) {
+            setPersisted(res.state);
+            if (res.state.activeProjectId) {
+              void refreshProjectSnapshot(res.state.activeProjectId);
+            }
+          }
+        })
+        .catch(() => {});
+    });
+
     bridge
       .init()
       .then(async () => {
@@ -658,26 +681,20 @@ export function App(): JSX.Element {
         if (bridge.capabilities.canCallServer && !hydratedFromToolRef.current && !bridge.hasInitialPayload()) {
           try {
             const hostWorkspace = bridge.getDetectedHostWorkspace();
-            if (hostWorkspace) {
-              setBootStage({ label: '已检测到当前项目，正在自动关联...', percent: 82, step: 2 });
-              const added = await bridge.callTool<{ project: ProjectTabConfig; state: PersistedState }>(
-                'agy_add_project',
-                { dirPath: hostWorkspace },
-              );
-              if (added.state && !hydratedFromToolRef.current) {
-                setPersisted(added.state);
-                if (added.state.activeProjectId) {
-                  void refreshProjectSnapshot(added.state.activeProjectId);
-                }
-                return;
-              }
-            }
-            setBootStage({ label: '正在加载项目目录与 Git 仓库状态...', percent: 86, step: 3 });
+            setBootStage({
+              label: hostWorkspace ? '已检测到当前项目，正在自动关联...' : '正在加载项目目录与 Git 仓库状态...',
+              percent: 84,
+              step: 3,
+            });
             const res = await bridge.callTool<{
               state: PersistedState;
+              detectedWorkspace?: string;
               initialSnapshot?: ProjectSnapshot | null;
               initialRootDirs?: Record<string, FileTreeNode[]>;
-            }>('agy_get_state');
+            }>('agy_get_state', {
+              detectWorkspace: true,
+              ...(hostWorkspace ? { hostWorkspace } : {}),
+            });
             if (res.state && !hydratedFromToolRef.current) {
               setPersisted(res.state);
               if (res.state.activeProjectId) {
@@ -709,6 +726,7 @@ export function App(): JSX.Element {
       offStage();
       offTheme();
       offTool();
+      offWorkspace();
     };
   }, []);
 

@@ -741,15 +741,30 @@ export class FsEngine {
   renameEntry(absPath: string, newName: string): { absPath: string } {
     const realOld = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
     const cleanName = newName.trim();
-    if (!cleanName || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
+    if (!cleanName || cleanName === '.' || cleanName === '..') {
       throw new Error('Invalid target name');
     }
-    const newPath = assertWithinAllowedRoots(
-      path.join(path.dirname(realOld), cleanName),
-      this.getAllowedRoots(),
-    );
+    let newPath: string;
+    if (path.isAbsolute(cleanName)) {
+      newPath = assertWithinAllowedRoots(cleanName, this.getAllowedRoots());
+      const parentDir = path.dirname(newPath);
+      if (!fs.existsSync(parentDir) || !fs.statSync(parentDir).isDirectory()) {
+        throw new Error('Target parent directory does not exist');
+      }
+      if (newPath === realOld || newPath.startsWith(realOld + path.sep)) {
+        throw new Error('Cannot move a directory into itself or its descendant');
+      }
+    } else {
+      if (cleanName.includes('/') || cleanName.includes('\\')) {
+        throw new Error('Invalid target name');
+      }
+      newPath = assertWithinAllowedRoots(
+        path.join(path.dirname(realOld), cleanName),
+        this.getAllowedRoots(),
+      );
+    }
     if (fs.existsSync(newPath)) {
-      throw new Error(`Target already exists: ${cleanName}`);
+      throw new Error(`Target already exists: ${path.basename(newPath)}`);
     }
     fs.renameSync(realOld, newPath);
     this.state.moveDrafts(realOld, newPath);

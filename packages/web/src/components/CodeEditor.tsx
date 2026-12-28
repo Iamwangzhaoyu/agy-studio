@@ -974,6 +974,8 @@ export function CodeEditor({
     setSymbolMenu(null);
     setRenameBox(null);
     setSigHelp(null);
+    setHoverDef(null);
+    hoverSeqRef.current++;
     setSearchRulerMarks([]);
     setStickyScopes([]);
   }, [absPath]);

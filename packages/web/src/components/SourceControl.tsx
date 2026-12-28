@@ -102,6 +102,9 @@ export function SourceControl({
 }: Props): JSX.Element {
   const [filterText, setFilterText] = useState('');
   const [collapsedRepos, setCollapsedRepos] = useState<Record<string, boolean>>({});
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const toggleSection = (key: string) =>
+    setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
   const [commitMsgs, setCommitMsgs] = useState<Record<string, string>>({});
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
   const [aiBusyRepo, setAiBusyRepo] = useState<string | null>(null);
@@ -1097,12 +1100,31 @@ export function SourceControl({
 
                     {compareMode === 'branch' ? (
                       <div style={{ paddingTop: '4px' }}>
-                        <div class="section-label"><span>vs {compareRef} ({branchDiffFiles.length})</span></div>
-                        {branchDiffFiles.length === 0 ? (
-                          <div style={{ padding: '8px 14px', color: 'var(--text-muted)', fontSize: '11.5px' }}>{t(locale, 'cleanRepo')}</div>
-                        ) : (
-                          renderFileRows(branchDiffFiles, 'branch')
-                        )}
+                        {(() => {
+                          const secKey = `${r.repo.path}:branch`;
+                          const secCollapsed = !!collapsedSections[secKey];
+                          return (
+                            <>
+                              <div
+                                class="section-label"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => toggleSection(secKey)}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                  <ChevronIcon open={!secCollapsed} size={10} />
+                                  vs {compareRef} ({branchDiffFiles.length})
+                                </span>
+                              </div>
+                              {!secCollapsed && (
+                                branchDiffFiles.length === 0 ? (
+                                  <div style={{ padding: '8px 14px', color: 'var(--text-muted)', fontSize: '11.5px' }}>{t(locale, 'cleanRepo')}</div>
+                                ) : (
+                                  renderFileRows(branchDiffFiles, 'branch')
+                                )
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                     ) : (
                       <>
@@ -1213,41 +1235,88 @@ export function SourceControl({
                           </div>
                         )}
 
-                        {r.conflicts.length > 0 && (
-                          <div>
-                            <div class="section-label" style={{ color: 'var(--danger)' }}><span>{t(locale, 'mergeConflicts')} ({r.conflicts.length})</span></div>
-                            {renderFileRows(r.conflicts, 'conflicts')}
-                          </div>
-                        )}
-
-                        {r.staged.length > 0 && (
-                          <div>
-                            <div class="section-label">
-                              <span>{t(locale, 'stagedChanges')} ({r.staged.length})</span>
-                              <button class="tab-icon-btn" data-tip={t(locale, 'unstageAll')} onClick={() => void handleUnstage(r.repo.path, [])}>
-                                <MinusIcon size={12} />
-                              </button>
+                        {r.conflicts.length > 0 && (() => {
+                          const secKey = `${r.repo.path}:conflicts`;
+                          const secCollapsed = !!collapsedSections[secKey];
+                          return (
+                            <div>
+                              <div
+                                class="section-label"
+                                style={{ color: 'var(--danger)', cursor: 'pointer' }}
+                                onClick={() => toggleSection(secKey)}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                  <ChevronIcon open={!secCollapsed} size={10} />
+                                  {t(locale, 'mergeConflicts')} ({r.conflicts.length})
+                                </span>
+                              </div>
+                              {!secCollapsed && renderFileRows(r.conflicts, 'conflicts')}
                             </div>
-                            {renderFileRows(r.staged, 'staged')}
-                          </div>
-                        )}
+                          );
+                        })()}
 
-                        {r.changes.length > 0 && (
-                          <div>
-                            <div class="section-label">
-                              <span>{t(locale, 'workingChanges')} ({r.changes.length})</span>
-                              <div style={{ display: 'flex', gap: '2px' }}>
-                                <button class="tab-icon-btn" data-tip={t(locale, 'stageAll')} onClick={() => void handleStage(r.repo.path, [])}>
-                                  <PlusIcon size={12} />
-                                </button>
-                                <button class="tab-icon-btn danger" data-tip={t(locale, 'discardAll')} onClick={() => requestDiscard(r.repo.path, r.repo.name, [])}>
-                                  <UndoIcon size={12} />
+                        {r.staged.length > 0 && (() => {
+                          const secKey = `${r.repo.path}:staged`;
+                          const secCollapsed = !!collapsedSections[secKey];
+                          return (
+                            <div>
+                              <div
+                                class="section-label"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => toggleSection(secKey)}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                  <ChevronIcon open={!secCollapsed} size={10} />
+                                  {t(locale, 'stagedChanges')} ({r.staged.length})
+                                </span>
+                                <button
+                                  class="tab-icon-btn"
+                                  data-tip={t(locale, 'unstageAll')}
+                                  onClick={(e) => { e.stopPropagation(); void handleUnstage(r.repo.path, []); }}
+                                >
+                                  <MinusIcon size={12} />
                                 </button>
                               </div>
+                              {!secCollapsed && renderFileRows(r.staged, 'staged')}
                             </div>
-                            {renderFileRows(r.changes, 'changes')}
-                          </div>
-                        )}
+                          );
+                        })()}
+
+                        {r.changes.length > 0 && (() => {
+                          const secKey = `${r.repo.path}:changes`;
+                          const secCollapsed = !!collapsedSections[secKey];
+                          return (
+                            <div>
+                              <div
+                                class="section-label"
+                                style={{ cursor: 'pointer' }}
+                                onClick={() => toggleSection(secKey)}
+                              >
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                  <ChevronIcon open={!secCollapsed} size={10} />
+                                  {t(locale, 'workingChanges')} ({r.changes.length})
+                                </span>
+                                <div style={{ display: 'flex', gap: '2px' }} onClick={(e) => e.stopPropagation()}>
+                                  <button
+                                    class="tab-icon-btn"
+                                    data-tip={t(locale, 'stageAll')}
+                                    onClick={(e) => { e.stopPropagation(); void handleStage(r.repo.path, []); }}
+                                  >
+                                    <PlusIcon size={12} />
+                                  </button>
+                                  <button
+                                    class="tab-icon-btn danger"
+                                    data-tip={t(locale, 'discardAll')}
+                                    onClick={(e) => { e.stopPropagation(); requestDiscard(r.repo.path, r.repo.name, []); }}
+                                  >
+                                    <UndoIcon size={12} />
+                                  </button>
+                                </div>
+                              </div>
+                              {!secCollapsed && renderFileRows(r.changes, 'changes')}
+                            </div>
+                          );
+                        })()}
 
                         {totalCount === 0 && (
                           <div style={{ padding: '4px 12px 6px', color: 'var(--text-muted)', fontSize: '11.5px' }}>{t(locale, 'cleanRepo')}</div>
@@ -1961,7 +2030,7 @@ export function SourceControl({
                     const res = await bridge.callTool<GitActionResult>('agy_git_create_tag', {
                       repoPath: target.repoPath,
                       tagName: name,
-                      ref: target.hash,
+                      targetRef: target.hash,
                       message: msg,
                     });
                     if (!res.ok) throw new Error(res.message || res.stderr || '创建标签失败');

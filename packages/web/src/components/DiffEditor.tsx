@@ -62,9 +62,14 @@ interface RulerMark {
   delCount: number;
 }
 
-function lineRangeToPct(view: EditorView, startLine: number, endLine: number): { topPct: number; heightPct: number } {
+function lineRangeToPct(
+  view: EditorView,
+  startLine: number,
+  endLine: number,
+  totalHeightOverride?: number,
+): { topPct: number; heightPct: number } {
   const doc = view.state.doc;
-  const totalH = Math.max(1, view.contentHeight);
+  const totalH = Math.max(1, totalHeightOverride ?? view.contentHeight);
   const sLine = Math.max(1, Math.min(doc.lines, startLine));
   const eLine = Math.max(sLine, Math.min(doc.lines, endLine));
   const topBlock = view.lineBlockAt(doc.line(sLine).from);
@@ -76,9 +81,10 @@ function lineRangeToPct(view: EditorView, startLine: number, endLine: number): {
   return { topPct, heightPct };
 }
 
-function computeMarksFromMergeView(mv: MergeView): RulerMark[] {
+function computeMarksFromMergeView(mv: MergeView, totalHeightOverride?: number): RulerMark[] {
   const docA = mv.a.state.doc;
   const docB = mv.b.state.doc;
+  const totalH = Math.max(1, totalHeightOverride ?? Math.max(mv.dom.scrollHeight, mv.b.contentHeight));
   return mv.chunks.map((c, idx) => {
     const startA = docA.lineAt(Math.min(c.fromA, docA.length)).number;
     const endA =
@@ -95,12 +101,13 @@ function computeMarksFromMergeView(mv: MergeView): RulerMark[] {
     const kind: RulerMark['kind'] = addCount > 0 && delCount > 0 ? 'mod' : addCount > 0 ? 'add' : 'del';
     const targetLine = Math.max(1, Math.min(docB.lines, startB));
     const endLineB = Math.max(targetLine, Math.min(docB.lines, endB >= startB ? endB : startB));
-    const { topPct, heightPct } = lineRangeToPct(mv.b, targetLine, endLineB);
+    const { topPct, heightPct } = lineRangeToPct(mv.b, targetLine, endLineB, totalH);
     return { id: idx, kind, topPct, heightPct, targetLine, addCount, delCount };
   });
 }
 
-function computeMarksFromHunks(diff: DiffResult, view: EditorView): RulerMark[] {
+function computeMarksFromHunks(diff: DiffResult, view: EditorView, totalHeightOverride?: number): RulerMark[] {
+  const totalH = Math.max(1, totalHeightOverride ?? Math.max(view.scrollDOM.scrollHeight, view.contentHeight));
   return diff.hunks.map((h, idx) => {
     let addCount = 0;
     let delCount = 0;
@@ -111,7 +118,7 @@ function computeMarksFromHunks(diff: DiffResult, view: EditorView): RulerMark[] 
     const kind: RulerMark['kind'] = addCount > 0 && delCount > 0 ? 'mod' : addCount > 0 ? 'add' : 'del';
     const targetLine = Math.max(1, h.newStart || h.oldStart || 1);
     const endLine = targetLine + Math.max(0, (h.newLines || addCount || 1) - 1);
-    const { topPct, heightPct } = lineRangeToPct(view, targetLine, endLine);
+    const { topPct, heightPct } = lineRangeToPct(view, targetLine, endLine, totalH);
     return { id: idx, kind, topPct, heightPct, targetLine, addCount, delCount };
   });
 }
@@ -190,13 +197,7 @@ export function DiffEditor({
   };
 
   const getScrollContainer = (): HTMLElement | null => {
-    if (mergeRef.current) {
-      const mv = mergeRef.current;
-      if (mv.dom.scrollHeight > mv.dom.clientHeight + 1) return mv.dom;
-      if (mv.b.scrollDOM.scrollHeight > mv.b.scrollDOM.clientHeight + 1) return mv.b.scrollDOM;
-      if (mv.a.scrollDOM.scrollHeight > mv.a.scrollDOM.clientHeight + 1) return mv.a.scrollDOM;
-      return mv.dom;
-    }
+    if (mergeRef.current) return mergeRef.current.dom;
     if (unifiedRef.current) return unifiedRef.current.scrollDOM;
     return null;
   };
@@ -219,15 +220,15 @@ export function DiffEditor({
   const recomputeRuler = (curDiff?: DiffResult | null) => {
     const view = getRightView();
     if (!view) return;
+    const sc = getScrollContainer();
+    const totalH = Math.max(1, sc?.scrollHeight ?? 0, view.contentHeight);
     if (mergeRef.current) {
-      setRulerMarks(computeMarksFromMergeView(mergeRef.current));
+      setRulerMarks(computeMarksFromMergeView(mergeRef.current, totalH));
     } else if (curDiff || diff) {
-      setRulerMarks(computeMarksFromHunks((curDiff || diff)!, view));
+      setRulerMarks(computeMarksFromHunks((curDiff || diff)!, view, totalH));
     }
-    const doc = view.state.doc;
     const head = view.state.selection.main.head;
     const block = view.lineBlockAt(head);
-    const totalH = Math.max(1, view.contentHeight);
     setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
     syncViewportFromScroll();
   };
@@ -250,6 +251,7 @@ export function DiffEditor({
     // Step 1: initial jump so CodeMirror mounts and measures target viewport
     const block1 = view.lineBlockAt(lineObj.from);
     sc.scrollTop = Math.max(0, block1.top - sc.clientHeight * bufferRatio);
+    syncViewportFromScroll();
 
     // Step 2: calibrated second pass after CM6 finishes wrapping/layout measurement
     view.requestMeasure({
@@ -637,6 +639,7 @@ export function DiffEditor({
         absPath,
         repoRoot: repoPath,
         largeFileMode: Boolean(diff.largeFileMode),
+        disableScrollPastEnd: true,
       }),
       Prec.highest(
         keymap.of([
@@ -685,7 +688,8 @@ export function DiffEditor({
           scheduleRecomputeRuler(diff);
         } else if (update.selectionSet) {
           const head = update.state.selection.main.head;
-          const totalH = Math.max(1, update.view.contentHeight);
+          const sc = getScrollContainer();
+          const totalH = Math.max(1, sc?.scrollHeight ?? 0, update.view.contentHeight);
           const block = update.view.lineBlockAt(head);
           setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
         }
@@ -750,7 +754,8 @@ export function DiffEditor({
       let raf2 = 0;
       const raf = requestAnimationFrame(() => {
         raf2 = requestAnimationFrame(() => {
-          const marks = computeMarksFromMergeView(mv);
+          const totalH = Math.max(1, mv.dom.scrollHeight, mv.b.contentHeight);
+          const marks = computeMarksFromMergeView(mv, totalH);
           setRulerMarks(marks);
           setActiveChunkIdx(0);
           if (scrolledKeyRef.current !== scrollKey) {
@@ -759,10 +764,10 @@ export function DiffEditor({
             if (firstLine > 1) {
               scrollToLineBuffered(firstLine, 0.25);
             } else {
-              syncViewportFromScroll();
+              recomputeRuler(diff);
             }
           } else {
-            syncViewportFromScroll();
+            recomputeRuler(diff);
           }
         });
       });
@@ -810,7 +815,8 @@ export function DiffEditor({
       let raf2 = 0;
       const raf = requestAnimationFrame(() => {
         raf2 = requestAnimationFrame(() => {
-          const marks = computeMarksFromHunks(diff, view);
+          const totalH = Math.max(1, view.scrollDOM.scrollHeight, view.contentHeight);
+          const marks = computeMarksFromHunks(diff, view, totalH);
           setRulerMarks(marks);
           setActiveChunkIdx(0);
           if (scrolledKeyRef.current !== scrollKey) {
@@ -819,10 +825,10 @@ export function DiffEditor({
             if (firstLine > 1) {
               scrollToLineBuffered(firstLine, 0.25);
             } else {
-              syncViewportFromScroll();
+              recomputeRuler(diff);
             }
           } else {
-            syncViewportFromScroll();
+            recomputeRuler(diff);
           }
         });
       });

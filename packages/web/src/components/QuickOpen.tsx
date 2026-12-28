@@ -178,7 +178,11 @@ export function QuickOpen({
   }, [projectId, cacheKey]);
 
   useEffect(() => {
-    if (mode !== 'symbol' || !activeFilePath) return;
+    if (mode !== 'symbol') return;
+    if (!activeFilePath) {
+      setSymbols([]);
+      return;
+    }
     bridge
       .callTool<{ symbols: SymbolItem[] }>('agy_fs_list_symbols', { absPath: activeFilePath })
       .then((res) => setSymbols(res.symbols || []))
@@ -324,6 +328,10 @@ export function QuickOpen({
           : mode === 'cmd'
             ? filteredCmds.length
             : 1;
+
+  useEffect(() => {
+    setSelectedIdx((i) => Math.min(i, Math.max(0, listLen - 1)));
+  }, [listLen]);
 
   useEffect(() => {
     const el = listRef.current?.querySelector('.tree-row.selected') as HTMLElement | null;

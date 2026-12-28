@@ -274,16 +274,46 @@ export function SearchPanel({
 
   const handleReplaceSingle = async (m: SearchMatch) => {
     try {
+      const matchLen = Math.max(0, m.matchLength || m.matchText.length);
       const res = await bridge.callTool<{ ok: boolean; error?: string }>('agy_fs_replace_one', {
         absPath: m.absPath,
         line: m.line,
         column: m.column,
-        matchLength: Math.max(0, m.matchLength || m.matchText.length),
+        matchLength: matchLen,
         replacement: replaceText,
         preserveCase,
       });
       if (!res.ok) throw new Error(res.error || '替换失败');
-      setDismissedMatches((prev) => ({ ...prev, [matchKey(m)]: true }));
+      const delta = replaceText.length - matchLen;
+      const prefix = `${m.absPath}:${m.line}:`;
+      setDismissedMatches((prev) => {
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (delta !== 0 && k.startsWith(prefix)) {
+            const col = Number(k.slice(prefix.length));
+            if (Number.isFinite(col) && col > m.column) {
+              next[`${prefix}${Math.max(1, col + delta)}`] = v;
+              continue;
+            }
+          }
+          next[k] = v;
+        }
+        next[matchKey(m)] = true;
+        return next;
+      });
+      if (delta !== 0) {
+        setResult((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            matches: prev.matches.map((item) =>
+              item.absPath === m.absPath && item.line === m.line && item.column > m.column
+                ? { ...item, column: Math.max(1, item.column + delta) }
+                : item,
+            ),
+          };
+        });
+      }
       onReplaced();
       onToast('已替换 1 处匹配', 'success');
     } catch (err) {

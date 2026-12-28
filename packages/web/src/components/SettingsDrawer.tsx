@@ -247,7 +247,11 @@ export function SettingsDrawer({
             </div>
 
             <label class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
-              <span>{locale === 'zh-CN' ? '显示空白字符 (点/箭头)' : 'Render Whitespace'}</span>
+              <span>
+                {locale === 'zh-CN'
+                  ? '高亮行尾与选中空白字符（默认关闭）'
+                  : 'Highlight Trailing & Selected Whitespace (Off by Default)'}
+              </span>
               <span class={`mac-switch ${settings.renderWhitespace ? 'on' : ''}`}>
                 <input
                   type="checkbox"

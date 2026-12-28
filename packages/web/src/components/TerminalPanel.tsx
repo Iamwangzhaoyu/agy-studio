@@ -660,8 +660,13 @@ function XtermPane({
           e.preventDefault();
           e.stopPropagation();
           try {
-            const parsed = JSON.parse(raw) as { absPath?: string; filePath?: string };
-            const targetPath = parsed.absPath || parsed.filePath;
+            const parsed = JSON.parse(raw) as {
+              absPath?: string;
+              filePath?: string;
+              tab?: { absPath?: string };
+              roots?: string[];
+            };
+            const targetPath = parsed.absPath || parsed.filePath || parsed.tab?.absPath || parsed.roots?.[0];
             if (targetPath) {
               enqueueInput(`${shellEscapePath(targetPath)} `);
               termRef.current?.focus();

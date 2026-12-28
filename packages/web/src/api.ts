@@ -96,6 +96,8 @@ class AgyBridge {
   private pollInFlight = 0;
   private pollWaitQueue: Array<() => void> = [];
   private dedupeMap = new Map<string, Promise<unknown>>();
+  private workspaceListeners = new Set<(ws: string) => void>();
+  private lastDetectedWorkspace: string | undefined;
   public capabilities: HostCapabilitiesSummary = {
     canCallServer: false,
     canUpdateContext: false,
@@ -108,14 +110,44 @@ class AgyBridge {
     return Math.round(now - this.bootStartedAt);
   }
 
-  getDetectedHostWorkspace(): string | undefined {
-    const ctx = this.app?.getHostContext() as Record<string, unknown> | undefined;
-    if (!ctx) return undefined;
-    for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri']) {
+  private extractWorkspaceFromContext(raw: unknown): string | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const ctx = raw as Record<string, unknown>;
+    for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri', 'projectPath']) {
       const v = ctx[key];
       if (typeof v === 'string' && v.trim()) return v.trim();
     }
+    const nested = ctx.workspace;
+    if (nested && typeof nested === 'object') {
+      const obj = nested as Record<string, unknown>;
+      for (const k of ['path', 'uri', 'rootPath']) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.trim()) return v.trim();
+      }
+    }
+    for (const arrKey of ['workspaceFolders', 'roots', 'workspaceUris']) {
+      const arr = ctx[arrKey];
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      const first = arr[0];
+      if (typeof first === 'string' && first.trim()) return first.trim();
+      if (first && typeof first === 'object') {
+        const rec = first as Record<string, unknown>;
+        for (const k of ['uri', 'path', 'rootPath']) {
+          const v = rec[k];
+          if (typeof v === 'string' && v.trim()) return v.trim();
+        }
+      }
+    }
     return undefined;
+  }
+
+  getDetectedHostWorkspace(): string | undefined {
+    return this.extractWorkspaceFromContext(this.app?.getHostContext());
+  }
+
+  onHostWorkspaceChange(cb: (ws: string) => void): () => void {
+    this.workspaceListeners.add(cb);
+    return () => this.workspaceListeners.delete(cb);
   }
 
   private emitStage(label: string, percent: number, step: number) {
@@ -171,6 +203,11 @@ class AgyBridge {
       if (ctx.styles?.variables) {
         applyHostStyleVariables(ctx.styles.variables);
       }
+      const ws = this.extractWorkspaceFromContext(ctx);
+      if (ws && ws !== this.lastDetectedWorkspace) {
+        this.lastDetectedWorkspace = ws;
+        for (const fn of this.workspaceListeners) fn(ws);
+      }
     };
 
     try {
@@ -178,6 +215,7 @@ class AgyBridge {
       this.connected = true;
       this.emitStage('已连接宿主，正在探测当前项目与文件树...', 72, 2);
       const ctx = app.getHostContext();
+      this.lastDetectedWorkspace = this.extractWorkspaceFromContext(ctx);
       if (ctx?.theme) {
         this.capabilities.theme = ctx.theme === 'light' ? 'light' : 'dark';
       }

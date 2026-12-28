@@ -1597,27 +1597,42 @@ button:disabled {
 /* Diff Merge View overrides: MergeView is the sole vertical scroll container */
 .cm-host-wrap .cm-mergeView,
 .diff-editor-stage .cm-mergeView {
+  width: 100%;
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+  position: relative;
 }
 
 .cm-host-wrap .cm-mergeViewEditors,
 .diff-editor-stage .cm-mergeViewEditors {
+  display: flex;
+  align-items: flex-start;
   height: auto !important;
-  min-height: 100%;
+}
+
+.cm-host-wrap .cm-mergeViewEditor,
+.diff-editor-stage .cm-mergeViewEditor {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .cm-host-wrap .cm-mergeView .cm-editor,
 .diff-editor-stage .cm-mergeView .cm-editor {
   height: auto !important;
-  min-height: 100%;
+  min-height: 0 !important;
 }
 
 .cm-host-wrap .cm-mergeView .cm-scroller,
 .diff-editor-stage .cm-mergeView .cm-scroller {
-  overflow-x: auto !important;
-  overflow-y: visible !important;
+  overflow: visible !important;
+  height: auto !important;
+}
+
+.diff-editor-stage .cm-mergeView .cm-content {
+  padding-bottom: 28px !important;
 }
 
 /* Diff Overview Ruler (1:1 Cursor/VS Code style) */
@@ -1632,6 +1647,10 @@ button:disabled {
 .diff-editor-stage {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .diff-overview-ruler {
@@ -1735,6 +1754,24 @@ button:disabled {
 
 .cm-indent-guide-active {
   box-shadow: inset 1.5px 0 0 rgba(56, 189, 248, 0.65);
+}
+
+/* Subtle Trailing & Selected Whitespace */
+.cm-trailingSpace {
+  background: rgba(248, 81, 73, 0.22);
+  border-radius: 2px;
+}
+.cm-ws-sel-space {
+  background-image: radial-gradient(circle, rgba(148, 163, 184, 0.36) 0.9px, transparent 1.1px);
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.cm-ws-sel-tab {
+  box-shadow: inset 0 -1px 0 rgba(148, 163, 184, 0.38);
+  background: rgba(148, 163, 184, 0.1);
+}
+[data-theme='light'] .cm-ws-sel-space {
+  background-image: radial-gradient(circle, rgba(71, 85, 105, 0.34) 0.9px, transparent 1.1px);
 }
 
 /* GitLens Current-Line Inline Blame */
