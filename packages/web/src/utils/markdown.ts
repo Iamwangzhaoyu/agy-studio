@@ -42,17 +42,60 @@ function parseTableAlignments(sepLine: string): Array<'left' | 'center' | 'right
   return aligns;
 }
 
+export interface MarkdownTocItem {
+  level: number;
+  text: string;
+  id: string;
+  line: number;
+}
+
+function makeHeadingId(rawText: string, index: number): string {
+  const slug = rawText
+    .toLowerCase()
+    .replace(/[`*_~[\]()]/g, '')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .slice(0, 48);
+  return `md-h-${index}-${slug || 'sec'}`;
+}
+
+export function extractMarkdownToc(md: string): MarkdownTocItem[] {
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  const toc: MarkdownTocItem[] = [];
+  let inCode = false;
+  let idx = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    const m = line.match(/^(#{1,4})\s+(.*)$/);
+    if (m) {
+      const text = m[2].replace(/[`*_~]/g, '').trim();
+      if (text) {
+        toc.push({ level: m[1].length, text, id: makeHeadingId(text, idx++), line: i + 1 });
+      }
+    }
+  }
+  return toc;
+}
+
 /**
  * Lightweight XSS-safe Markdown-to-HTML renderer (zero external deps).
- * Supports headings (h1-h6), GFM tables, ordered/unordered/task lists,
- * strikethrough, bold/italic/code, links (https? only), blockquotes, and hr.
+ * Supports headings (h1-h6 with stable anchor IDs), GFM tables, ordered/unordered/task lists,
+ * strikethrough, bold/italic/code, code blocks with lang header + copy button, links (https? only), blockquotes, and hr.
  */
 export function renderMarkdownSafe(md: string): string {
   const lines = md.replace(/\r\n/g, '\n').split('\n');
   const html: string[] = [];
   let inCode = false;
+  let codeLang = '';
   let codeLines: string[] = [];
   let listType: 'ul' | 'ol' | null = null;
+  let headingIdx = 0;
 
   const flushList = () => {
     if (listType) {
@@ -61,15 +104,23 @@ export function renderMarkdownSafe(md: string): string {
     }
   };
 
+  const renderCodeBlock = (lang: string, bodyLines: string[]): string => {
+    const safeLang = escapeHtml(lang.trim().slice(0, 24) || 'code');
+    const safeBody = escapeHtml(bodyLines.join('\n'));
+    return `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${safeLang}</span><button type="button" class="md-code-copy-btn" data-md-copy="1">复制</button></div><pre><code>${safeBody}</code></pre></div>`;
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.trim().startsWith('```')) {
       flushList();
       if (inCode) {
-        html.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+        html.push(renderCodeBlock(codeLang, codeLines));
         codeLines = [];
+        codeLang = '';
         inCode = false;
       } else {
+        codeLang = line.trim().slice(3).trim();
         inCode = true;
       }
       continue;
@@ -97,7 +148,10 @@ export function renderMarkdownSafe(md: string): string {
     if (heading) {
       flushList();
       const lvl = heading[1].length;
-      html.push(`<h${lvl}>${renderInline(heading[2])}</h${lvl}>`);
+      const cleanText = heading[2].replace(/[`*_~]/g, '').trim();
+      const hid = lvl <= 4 ? makeHeadingId(cleanText, headingIdx++) : '';
+      const idAttr = hid ? ` id="${hid}"` : '';
+      html.push(`<h${lvl}${idAttr}>${renderInline(heading[2])}</h${lvl}>`);
       continue;
     }
 
@@ -182,7 +236,7 @@ export function renderMarkdownSafe(md: string): string {
 
   flushList();
   if (inCode) {
-    html.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+    html.push(renderCodeBlock(codeLang, codeLines));
   }
 
   return html.join('\n');

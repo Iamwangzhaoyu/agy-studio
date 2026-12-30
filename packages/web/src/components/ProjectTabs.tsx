@@ -203,7 +203,7 @@ export function ProjectTabs({
             onClick={(e) => e.stopPropagation()}
           >
             <label class="context-menu-item" style={{ justifyContent: 'space-between' }}>
-              <span>跟随 AI 自动弹 Diff</span>
+              <span>{locale === 'zh-CN' ? '跟随 AI 自动弹 Diff' : 'Follow AI Auto-Diff'}</span>
               <input type="checkbox" checked={followAi} onChange={() => onToggleFollowAi?.()} />
             </label>
             {onOpenMultiBuffer && (
@@ -216,7 +216,7 @@ export function ProjectTabs({
                   setAiOpen(false);
                 }}
               >
-                <span>🌊 瀑布流审查本轮 AI 改动 ({filterLastTurnAiItems(aiItems).length})</span>
+                <span>🌊 {locale === 'zh-CN' ? '瀑布流审查本轮 AI 改动' : 'MultiBuffer Last-Turn AI Diff'} ({filterLastTurnAiItems(aiItems).length})</span>
               </button>
             )}
             {onStartAiReview && aiItems.some((it) => it.action !== 'read') && (
@@ -228,12 +228,12 @@ export function ProjectTabs({
                   setAiOpen(false);
                 }}
               >
-                <span>📋 审阅 AI 改动 ({aiItems.filter((it) => it.action !== 'read').length})</span>
+                <span>📋 {locale === 'zh-CN' ? '审阅 AI 改动' : 'Review AI Changes'} ({aiItems.filter((it) => it.action !== 'read').length})</span>
               </button>
             )}
             <div class="context-menu-sep" />
             {aiItems.length === 0 ? (
-              <div style={{ padding: '6px 10px', fontSize: '11px', color: 'var(--text-muted)' }}>暂无近期 AI 文件改动</div>
+              <div style={{ padding: '6px 10px', fontSize: '11px', color: 'var(--text-muted)' }}>{locale === 'zh-CN' ? '暂无近期 AI 文件改动' : 'No recent AI file changes'}</div>
             ) : (
               aiItems.slice(0, 10).map((it) => (
                 <button

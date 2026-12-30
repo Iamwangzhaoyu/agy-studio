@@ -490,6 +490,57 @@ export interface LspRenameResult {
   error?: string;
 }
 
+export interface LspCodeActionItem {
+  id: string;
+  title: string;
+  kind?: string;
+  isPreferred?: boolean;
+  hasEdit: boolean;
+  hasCommand: boolean;
+}
+
+export interface LspCodeActionsResult {
+  lspActive: boolean;
+  actions: LspCodeActionItem[];
+}
+
+export interface LspApplyActionResult {
+  ok: boolean;
+  title?: string;
+  totalFiles: number;
+  totalEdits: number;
+  files: LspRenameFileChange[];
+  updatedContent?: string;
+  error?: string;
+}
+
+export interface LspCallHierarchyEntry {
+  name: string;
+  kind: string;
+  detail?: string;
+  absPath: string;
+  relPath: string;
+  line: number;
+  col: number;
+  preview: string;
+  callSites: Array<{ line: number; col: number; preview: string }>;
+}
+
+export interface LspCallHierarchyResult {
+  lspActive: boolean;
+  root?: {
+    name: string;
+    kind: string;
+    detail?: string;
+    absPath: string;
+    relPath: string;
+    line: number;
+    col: number;
+  };
+  direction: 'incoming' | 'outgoing';
+  items: LspCallHierarchyEntry[];
+}
+
 export interface FormatFileResult {
   ok: boolean;
   formatted?: string;
@@ -536,7 +587,7 @@ export interface DefinitionLocation {
 export interface DefinitionResult {
   locations: DefinitionLocation[];
   symbol?: string;
-  mode?: 'definition' | 'references';
+  mode?: 'definition' | 'references' | 'implementation' | 'typeDefinition';
   engine?: 'lsp' | 'heuristic';
 }
 
@@ -626,6 +677,24 @@ export interface GitReflogEntry {
   subject: string;
   relativeTime: string;
   timestamp: number;
+}
+
+export interface GitWorktreeItem {
+  path: string;
+  head: string;
+  branch: string;
+  bare?: boolean;
+  detached?: boolean;
+  isMain: boolean;
+}
+
+export interface GitCommitDraftResult {
+  ok: boolean;
+  subject: string;
+  body: string;
+  prSummary: string;
+  fileCount: number;
+  usedWorkingFallback?: boolean;
 }
 
 export interface GlobalSearchMatchContext {

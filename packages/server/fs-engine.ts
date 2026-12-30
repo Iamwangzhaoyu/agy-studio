@@ -86,7 +86,10 @@ export function isBinaryBuffer(buf: Buffer): boolean {
 
 export function detectLanguage(filePath: string): string {
   const base = path.basename(filePath).toLowerCase();
-  if (base === 'dockerfile') return 'shell';
+  if (base === 'dockerfile' || base.startsWith('dockerfile.')) return 'dockerfile';
+  if (base === 'makefile' || base === 'gnumakefile') return 'makefile';
+  if (base === '.env' || base.startsWith('.env.')) return 'shell';
+  if (base.endsWith('.conf') && base.includes('nginx')) return 'nginx';
   const ext = path.extname(base);
   switch (ext) {
     case '.vue':
@@ -113,11 +116,15 @@ export function detectLanguage(filePath: string): string {
       return 'css';
     case '.html':
     case '.htm':
+      return 'html';
     case '.xml':
     case '.svg':
-      return 'html';
+    case '.plist':
+    case '.xhtml':
+      return 'xml';
     case '.json':
     case '.jsonc':
+    case '.json5':
       return 'json';
     case '.md':
     case '.mdx':
@@ -127,9 +134,55 @@ export function detectLanguage(filePath: string): string {
       return 'yaml';
     case '.sql':
       return 'sql';
+    case '.go':
+      return 'go';
+    case '.rs':
+      return 'rust';
+    case '.java':
+      return 'java';
+    case '.c':
+    case '.h':
+      return 'c';
+    case '.cc':
+    case '.cpp':
+    case '.cxx':
+    case '.hpp':
+    case '.hh':
+      return 'cpp';
+    case '.cs':
+      return 'csharp';
+    case '.kt':
+    case '.kts':
+      return 'kotlin';
+    case '.swift':
+      return 'swift';
+    case '.php':
+      return 'php';
+    case '.rb':
+      return 'ruby';
+    case '.lua':
+      return 'lua';
+    case '.toml':
+      return 'toml';
+    case '.ini':
+    case '.cfg':
+    case '.properties':
+    case '.editorconfig':
+      return 'ini';
+    case '.graphql':
+    case '.gql':
+      return 'graphql';
+    case '.proto':
+      return 'protobuf';
+    case '.diff':
+    case '.patch':
+      return 'diff';
+    case '.conf':
+      return 'nginx';
     case '.sh':
     case '.bash':
     case '.zsh':
+    case '.fish':
     case '.env':
       return 'shell';
     default:

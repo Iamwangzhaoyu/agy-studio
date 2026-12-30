@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { RepoInfo } from '@shared/types';
+import type { ProjectScriptItem, RepoInfo } from '@shared/types';
 import { fmtShortcut } from '../utils/platform';
 import { GitBranchIcon, XIcon } from './Icons';
 
@@ -50,6 +50,11 @@ interface Props {
   editorConfigIndent?: boolean;
   wordWrap?: boolean;
   contextPills?: Array<{ label: string; text: string }>;
+  pinnedScripts?: ProjectScriptItem[];
+  onRunPinnedScript?: (sc: ProjectScriptItem) => void;
+  onUnpinScript?: (sc: ProjectScriptItem) => void;
+  onOpenContextCart?: () => void;
+  onOpenBranchPanel?: () => void;
   onToggleProblems?: () => void;
   onJumpLine?: () => void;
   onToggleTabSize?: () => void;
@@ -77,6 +82,11 @@ export function StatusBar({
   editorConfigIndent = false,
   wordWrap = false,
   contextPills = [],
+  pinnedScripts = [],
+  onRunPinnedScript,
+  onUnpinScript,
+  onOpenContextCart,
+  onOpenBranchPanel,
   onToggleProblems,
   onJumpLine,
   onToggleTabSize,
@@ -123,7 +133,12 @@ export function StatusBar({
     <footer class="status-bar" style={{ position: 'relative' }}>
       <div class="status-group">
         {activeRepo ? (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+          <span
+            class="status-btn"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+            data-tip="点击打开 Git 更改与分支/Worktree 管理面板 (⌘⇧G)"
+            onClick={() => onOpenBranchPanel?.()}
+          >
             <span class="repo-dot" style={{ background: activeRepo.color }} />
             <GitBranchIcon size={11} />
             <strong>{activeRepo.name}</strong>
@@ -154,18 +169,42 @@ export function StatusBar({
             <span>⚠ {warningCount}</span>
           </span>
         )}
-        {contextPills.length > 0 && (
-          <span
-            class="status-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPillsOpen((v) => !v);
-            }}
-            data-tip="查看或管理已附加的 AI 引用上下文及 Token 估算"
-          >
-            📎 {contextPills.length} 引用
+        <span
+          class={`status-btn ${contextPills.length > 0 ? 'active-pill' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (onOpenContextCart) onOpenContextCart();
+            else setPillsOpen((v) => !v);
+          }}
+          data-tip="打开智能上下文装配篮（打包代码片段 + Diff + Problems + 终端报错发给 Antigravity）"
+        >
+          📎 {contextPills.length > 0 ? `${contextPills.length} 上下文` : '上下文篮'}
+        </span>
+        {pinnedScripts.slice(0, 4).map((sc) => (
+          <span key={`${sc.cwd}:${sc.source}:${sc.name}`} class="status-pinned-script">
+            <button
+              type="button"
+              class="status-pinned-run"
+              data-tip={`一键运行置顶任务：${sc.command}`}
+              onClick={() => onRunPinnedScript?.(sc)}
+            >
+              ▶ {sc.name}
+            </button>
+            {onUnpinScript && (
+              <button
+                type="button"
+                class="status-pinned-unpin"
+                data-tip="取消置顶"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUnpinScript(sc);
+                }}
+              >
+                ×
+              </button>
+            )}
           </span>
-        )}
+        ))}
         {pillsOpen && contextPills.length > 0 && (() => {
           const totalChars = contextPills.reduce((s, p) => s + p.text.length, 0);
           const totalTok = Math.max(1, Math.round(totalChars / 3.5));

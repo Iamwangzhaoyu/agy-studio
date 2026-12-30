@@ -59,6 +59,7 @@ import type {
 } from '@shared/types';
 import { bridge } from '../api';
 import { AGY_DRAG_MIME, isInternalDragActive } from '../components/FileTree';
+import { getExtraLanguageExtension } from './extraLanguages';
 
 export function getLanguageExtension(language: string): Extension[] {
   switch (language) {
@@ -111,6 +112,7 @@ export function getLanguageExtension(language: string): Extension[] {
     case 'css':
       return [css()];
     case 'html':
+    case 'xml':
       return [html()];
     case 'json':
       return [json()];
@@ -121,7 +123,7 @@ export function getLanguageExtension(language: string): Extension[] {
     case 'sql':
       return [sql()];
     default:
-      return [];
+      return getExtraLanguageExtension(language);
   }
 }
 
@@ -1836,4 +1838,297 @@ export function buildCursorExtras(params: {
 
   exts.push(...buildCompletions(settings, language, absPath, repoRoot));
   return exts;
+}
+
+// =========================================================================
+// v2.0 Phase 1: Line Bookmarks, Inline Color Swatches & Local Find Highlights
+// =========================================================================
+
+export const toggleBookmarkEffect = StateEffect.define<number>();
+export const clearBookmarksEffect = StateEffect.define<void>();
+
+class BookmarkGutterMarker extends GutterMarker {
+  toDOM(): HTMLElement {
+    const el = document.createElement('span');
+    el.className = 'cm-bookmark-dot';
+    el.title = '书签（点击或按 ⌥⌘K 取消）';
+    return el;
+  }
+}
+
+const bookmarkMarker = new BookmarkGutterMarker();
+
+export const bookmarkField = StateField.define<Set<number>>({
+  create: () => new Set<number>(),
+  update(prev, tr) {
+    let next = prev;
+    if (tr.docChanged && prev.size > 0) {
+      const remapped = new Set<number>();
+      for (const ln of prev) {
+        if (ln >= 1 && ln <= tr.startState.doc.lines) {
+          const oldPos = tr.startState.doc.line(ln).from;
+          const mappedPos = tr.changes.mapPos(oldPos, 1);
+          remapped.add(tr.newDoc.lineAt(mappedPos).number);
+        }
+      }
+      next = remapped;
+    }
+    for (const ef of tr.effects) {
+      if (ef.is(clearBookmarksEffect)) {
+        next = new Set<number>();
+      } else if (ef.is(toggleBookmarkEffect)) {
+        const copy = new Set(next);
+        if (copy.has(ef.value)) copy.delete(ef.value);
+        else if (ef.value >= 1 && ef.value <= tr.newDoc.lines) copy.add(ef.value);
+        next = copy;
+      }
+    }
+    return next;
+  },
+});
+
+export function buildBookmarkExtension(onChange?: (lines: number[]) => void): Extension {
+  return [
+    bookmarkField,
+    gutter({
+      class: 'cm-bookmark-gutter',
+      markers: (view) => {
+        const marks = view.state.field(bookmarkField, false);
+        const builder = new RangeSetBuilder<GutterMarker>();
+        if (!marks || marks.size === 0) return builder.finish();
+        const sorted = [...marks].sort((a, b) => a - b);
+        for (const ln of sorted) {
+          if (ln >= 1 && ln <= view.state.doc.lines) {
+            builder.add(view.state.doc.line(ln).from, view.state.doc.line(ln).from, bookmarkMarker);
+          }
+        }
+        return builder.finish();
+      },
+      domEventHandlers: {
+        mousedown(view, line) {
+          const ln = view.state.doc.lineAt(line.from).number;
+          view.dispatch({ effects: toggleBookmarkEffect.of(ln) });
+          const updated = getBookmarkedLines(view.state);
+          onChange?.(updated);
+          return true;
+        },
+      },
+    }),
+  ];
+}
+
+export function getBookmarkedLines(state: EditorState): number[] {
+  const s = state.field(bookmarkField, false);
+  return s ? [...s].sort((a, b) => a - b) : [];
+}
+
+export function toggleBookmarkAtLine(view: EditorView, lineNo?: number): number[] {
+  const ln = lineNo ?? view.state.doc.lineAt(view.state.selection.main.head).number;
+  view.dispatch({ effects: toggleBookmarkEffect.of(ln) });
+  return getBookmarkedLines(view.state);
+}
+
+export function jumpBookmark(view: EditorView, dir: 1 | -1): number | null {
+  const lines = getBookmarkedLines(view.state);
+  if (lines.length === 0) return null;
+  const cur = view.state.doc.lineAt(view.state.selection.main.head).number;
+  let target: number;
+  if (dir === 1) {
+    target = lines.find((l) => l > cur) ?? lines[0];
+  } else {
+    target = [...lines].reverse().find((l) => l < cur) ?? lines[lines.length - 1];
+  }
+  const lineObj = view.state.doc.line(Math.min(target, view.state.doc.lines));
+  view.dispatch({
+    selection: EditorSelection.cursor(lineObj.from),
+    effects: EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+  });
+  return target;
+}
+
+// --- Inline Color Swatch & Picker ---
+
+const COLOR_REGEX =
+  /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\b|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*[\d.]+%?)?\s*\)|hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*[\d.]+%?)?\s*\)/g;
+
+export function normalizeColorToHex(raw: string): string {
+  const s = raw.trim();
+  if (s.startsWith('#')) {
+    const hex = s.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      return `#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}`.toLowerCase();
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      return `#${hex.slice(0, 6)}`.toLowerCase();
+    }
+  }
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(s);
+  if (rgb) {
+    const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
+    return `#${toHex(Number(rgb[1]))}${toHex(Number(rgb[2]))}${toHex(Number(rgb[3]))}`;
+  }
+  const hsl = /^hsla?\(\s*(\d{1,3})(?:deg)?\s*,\s*(\d{1,3})%\s*,\s*(\d{1,3})%/i.exec(s);
+  if (hsl) {
+    const h = (Number(hsl[1]) % 360) / 360;
+    const sat = Math.max(0, Math.min(100, Number(hsl[2]))) / 100;
+    const l = Math.max(0, Math.min(100, Number(hsl[3]))) / 100;
+    const hue2rgb = (p: number, q: number, t: number) => {
+      let tt = t;
+      if (tt < 0) tt += 1;
+      if (tt > 1) tt -= 1;
+      if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+      if (tt < 1 / 2) return q;
+      if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+      return p;
+    };
+    const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat;
+    const p = 2 * l - q;
+    const toHex = (x: number) => Math.round(Math.max(0, Math.min(1, x)) * 255).toString(16).padStart(2, '0');
+    return `#${toHex(hue2rgb(p, q, h + 1 / 3))}${toHex(hue2rgb(p, q, h))}${toHex(hue2rgb(p, q, h - 1 / 3))}`;
+  }
+  return '#4aa8ff';
+}
+
+export function formatPickedColor(originalRaw: string, newHex: string): string {
+  const s = originalRaw.trim();
+  const r = parseInt(newHex.slice(1, 3), 16);
+  const g = parseInt(newHex.slice(3, 5), 16);
+  const b = parseInt(newHex.slice(5, 7), 16);
+  if (/^rgba\(/i.test(s)) {
+    const alphaM = /,\s*([\d.]+%?)\s*\)$/.exec(s);
+    const a = alphaM ? alphaM[1] : '1';
+    return `rgba(${r}, ${g}, ${b}, ${a})`;
+  }
+  if (/^rgb\(/i.test(s)) {
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+  if (s.startsWith('#') && s.length === 9) {
+    return `${newHex}${s.slice(7)}`;
+  }
+  return newHex;
+}
+
+class ColorSwatchWidget extends WidgetType {
+  constructor(
+    private rawColor: string,
+    private from: number,
+    private to: number,
+    private onPick: (info: { from: number; to: number; raw: string; hex: string; x: number; y: number }) => void,
+  ) {
+    super();
+  }
+  eq(other: ColorSwatchWidget): boolean {
+    return this.rawColor === other.rawColor && this.from === other.from && this.to === other.to;
+  }
+  toDOM(): HTMLElement {
+    const btn = document.createElement('span');
+    btn.className = 'cm-color-swatch';
+    btn.style.backgroundColor = this.rawColor;
+    btn.title = `${this.rawColor}（点击调色）`;
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = btn.getBoundingClientRect();
+      this.onPick({
+        from: this.from,
+        to: this.to,
+        raw: this.rawColor,
+        hex: normalizeColorToHex(this.rawColor),
+        x: rect.left,
+        y: rect.bottom + 4,
+      });
+    });
+    return btn;
+  }
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+export function buildColorSwatchExtension(
+  onPick: (info: { from: number; to: number; raw: string; hex: string; x: number; y: number }) => void,
+): Extension {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(u: ViewUpdate) {
+        if (u.docChanged || u.viewportChanged) {
+          this.decorations = this.compute(u.view);
+        }
+      }
+      compute(view: EditorView): DecorationSet {
+        const builder = new RangeSetBuilder<Decoration>();
+        let count = 0;
+        for (const { from, to } of view.visibleRanges) {
+          if (count >= 120) break;
+          const text = view.state.doc.sliceString(from, to);
+          COLOR_REGEX.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = COLOR_REGEX.exec(text)) !== null) {
+            if (count >= 120) break;
+            const raw = m[0];
+            const absFrom = from + m.index;
+            const absTo = absFrom + raw.length;
+            // Skip hex matches inside identifiers (e.g., foo#123456)
+            if (raw.startsWith('#') && m.index > 0 && /[A-Za-z0-9_]/.test(text[m.index - 1])) continue;
+            builder.add(
+              absFrom,
+              absFrom,
+              Decoration.widget({ widget: new ColorSwatchWidget(raw, absFrom, absTo, onPick), side: -1 }),
+            );
+            count++;
+          }
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
+
+// --- Custom Local Find Bar Highlighting ---
+
+export interface LocalFindRangesPayload {
+  ranges: Array<{ from: number; to: number }>;
+  activeIndex: number;
+}
+
+export const setLocalFindRangesEffect = StateEffect.define<LocalFindRangesPayload | null>();
+
+const localFindMatchMark = Decoration.mark({ class: 'cm-local-find-match' });
+const localFindActiveMark = Decoration.mark({ class: 'cm-local-find-active' });
+
+export function buildLocalFindHighlight(): Extension {
+  return StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(decos, tr) {
+      let next = decos.map(tr.changes);
+      for (const ef of tr.effects) {
+        if (ef.is(setLocalFindRangesEffect)) {
+          const payload = ef.value;
+          if (!payload || payload.ranges.length === 0) {
+            next = Decoration.none;
+          } else {
+            const builder = new RangeSetBuilder<Decoration>();
+            const maxLen = tr.newDoc.length;
+            const capped = payload.ranges.slice(0, 2000);
+            for (let i = 0; i < capped.length; i++) {
+              const r = capped[i];
+              const f = Math.max(0, Math.min(maxLen, r.from));
+              const t = Math.max(f, Math.min(maxLen, r.to));
+              if (t > f) {
+                builder.add(f, t, i === payload.activeIndex ? localFindActiveMark : localFindMatchMark);
+              }
+            }
+            next = builder.finish();
+          }
+        }
+      }
+      return next;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
 }

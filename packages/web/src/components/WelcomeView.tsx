@@ -52,7 +52,7 @@ export function WelcomeView({ locale, busy, recentProjects = [], onPickFolder, o
         {recentProjects.length > 0 && (
           <div style={{ marginTop: '4px' }}>
             <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '5px' }}>
-              最近打开的项目
+              {locale === 'zh-CN' ? '最近打开的项目' : 'Recent Workspaces'}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '140px', overflowY: 'auto' }}>
               {recentProjects.slice(0, 8).map((rp) => {

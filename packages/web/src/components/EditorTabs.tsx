@@ -249,18 +249,18 @@ export function EditorTabs({
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <button class="context-menu-item" onClick={() => { onClose(menu.tab.key); setMenu(null); }}>关闭</button>
-            <button class="context-menu-item" onClick={() => { onBatchClose?.('others', menu.tab.key); setMenu(null); }}>关闭其他</button>
-            <button class="context-menu-item" onClick={() => { onBatchClose?.('right', menu.tab.key); setMenu(null); }}>关闭右侧</button>
-            <button class="context-menu-item" onClick={() => { onBatchClose?.('saved', menu.tab.key); setMenu(null); }}>关闭未修改标签</button>
-            <button class="context-menu-item" onClick={() => { onBatchClose?.('all', menu.tab.key); setMenu(null); }}>关闭全部</button>
+            <button class="context-menu-item" onClick={() => { onClose(menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '关闭' : 'Close'}</button>
+            <button class="context-menu-item" onClick={() => { onBatchClose?.('others', menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '关闭其他' : 'Close Others'}</button>
+            <button class="context-menu-item" onClick={() => { onBatchClose?.('right', menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '关闭右侧' : 'Close to the Right'}</button>
+            <button class="context-menu-item" onClick={() => { onBatchClose?.('saved', menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '关闭未修改标签' : 'Close Saved Tabs'}</button>
+            <button class="context-menu-item" onClick={() => { onBatchClose?.('all', menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '关闭全部' : 'Close All'}</button>
             <div class="context-menu-sep" />
-            <button class="context-menu-item" onClick={() => { onTogglePin?.(menu.tab.key); setMenu(null); }}>{menu.tab.pinned ? '取消固定' : '固定标签'}</button>
-            <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.relPath); setMenu(null); }}>复制相对路径</button>
-            <button class="context-menu-item" onClick={() => { const ln = menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1); void copyToClipboard(`${menu.tab.relPath}:${ln}`); setMenu(null); }}>复制带行号路径 ({menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1)})</button>
-            <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.absPath); setMenu(null); }}>复制绝对路径</button>
+            <button class="context-menu-item" onClick={() => { onTogglePin?.(menu.tab.key); setMenu(null); }}>{menu.tab.pinned ? (locale === 'zh-CN' ? '取消固定' : 'Unpin Tab') : (locale === 'zh-CN' ? '固定标签' : 'Pin Tab')}</button>
+            <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.relPath); setMenu(null); }}>{locale === 'zh-CN' ? '复制相对路径' : 'Copy Relative Path'}</button>
+            <button class="context-menu-item" onClick={() => { const ln = menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1); void copyToClipboard(`${menu.tab.relPath}:${ln}`); setMenu(null); }}>{locale === 'zh-CN' ? '复制带行号路径' : 'Copy Path with Line'} ({menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1)})</button>
+            <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.absPath); setMenu(null); }}>{locale === 'zh-CN' ? '复制绝对路径' : 'Copy Full Path'}</button>
             {menu.tab.kind !== 'external-file' && menu.tab.kind !== 'search-result' && menu.tab.kind !== 'multibuffer' && (
-              <button class="context-menu-item" onClick={() => { onReveal?.(menu.tab.absPath); setMenu(null); }}>在文件树中定位</button>
+              <button class="context-menu-item" onClick={() => { onReveal?.(menu.tab.absPath); setMenu(null); }}>{locale === 'zh-CN' ? '在文件树中定位' : 'Reveal in Explorer'}</button>
             )}
           </div>,
           document.body,

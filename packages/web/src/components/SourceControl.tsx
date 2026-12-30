@@ -8,15 +8,17 @@ import type {
   CommitLogItem,
   GitActionResult,
   GitChangedFile,
+  GitCommitDraftResult,
   GitReflogEntry,
   GitTagInfo,
+  GitWorktreeItem,
   HygieneIssue,
   Locale,
   ProjectSnapshot,
   RepoStatusResult,
   StashEntry,
 } from '@shared/types';
-import { bridge, isImeComposing } from '../api';
+import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t } from '../i18n';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
@@ -55,6 +57,7 @@ interface Props {
   onRevealInTree?: (absPath: string) => void;
   onOpenCommitDiff?: (repoPath: string, commitHash: string, relPath: string, repoColor?: string) => void;
   onOpenMultiBuffer?: (mode: 'last-turn' | 'all-ai' | 'working') => void;
+  onOpenWorktreeAsProject?: (dirPath: string) => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
   onRefresh: () => Promise<void>;
   onFilesMutated: () => void;
@@ -97,6 +100,7 @@ export function SourceControl({
   onRevealInTree,
   onOpenCommitDiff,
   onOpenMultiBuffer,
+  onOpenWorktreeAsProject,
   onAttachPath,
   onRefresh,
   onFilesMutated,
@@ -149,6 +153,12 @@ export function SourceControl({
   const [tagsByRepo, setTagsByRepo] = useState<Record<string, GitTagInfo[]>>({});
   const [openReflogRepos, setOpenReflogRepos] = useState<Record<string, boolean>>({});
   const [reflogByRepo, setReflogByRepo] = useState<Record<string, GitReflogEntry[]>>({});
+  const [openWorktreeRepos, setOpenWorktreeRepos] = useState<Record<string, boolean>>({});
+  const [worktreesByRepo, setWorktreesByRepo] = useState<Record<string, GitWorktreeItem[]>>({});
+  const [addWorktreeModal, setAddWorktreeModal] = useState<{ repoPath: string; repoName: string; targetDir: string; branch: string; createBranch: boolean; openProject: boolean } | null>(null);
+  const [squashModal, setSquashModal] = useState<{ repoPath: string; repoName: string; count: number; message: string } | null>(null);
+  const [rewordModal, setRewordModal] = useState<{ repoPath: string; message: string } | null>(null);
+  const [draftBusyRepo, setDraftBusyRepo] = useState<string | null>(null);
 
   const branchReqSeqRef = useRef(0);
   const compareSeqRef = useRef(0);
@@ -266,6 +276,42 @@ export function SourceControl({
       setReflogByRepo((prev) => ({ ...prev, [repoPath]: res.entries || [] }));
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const loadWorktrees = async (repoPath: string) => {
+    try {
+      const res = await bridge.callTool<{ worktrees: GitWorktreeItem[] }>('agy_git_worktrees', { repoPath });
+      setWorktreesByRepo((prev) => ({ ...prev, [repoPath]: res.worktrees || [] }));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleGenerateCommitDraft = async (repoPath: string, copyPrOnly = false) => {
+    setDraftBusyRepo(repoPath);
+    try {
+      const res = await bridge.callTool<GitCommitDraftResult>('agy_git_commit_draft', { repoPath });
+      if (!res.ok || !res.subject) {
+        onToast(locale === 'zh-CN' ? '当前仓库暂无可分析的文件变更' : 'No changes to analyze', 'info');
+        return;
+      }
+      if (copyPrOnly) {
+        await copyToClipboard(res.prSummary);
+        onToast(locale === 'zh-CN' ? `已复制 Markdown PR 变更摘要（${res.fileCount} 个文件）` : 'Copied PR summary', 'success');
+      } else {
+        setCommitMsgs((prev) => ({ ...prev, [repoPath]: res.subject }));
+        onToast(
+          locale === 'zh-CN'
+            ? `已生成规范 Commit 草案（基于${res.usedWorkingFallback ? '工作区' : '暂存区'} ${res.fileCount} 个文件）`
+            : `Generated commit draft (${res.fileCount} files)`,
+          'success',
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setDraftBusyRepo(null);
     }
   };
 
@@ -1306,6 +1352,22 @@ export function SourceControl({
                               <button class={`btn-secondary sc-icon-action ${isAiBusy ? 'border-beam' : ''}`} data-tip={t(locale, 'aiReviewNewChat')} disabled={totalCount === 0 || isAiBusy} onClick={() => void handleAIReviewRepo(r, true)}>
                                 <SparklesIcon size={12} />
                               </button>
+                              <button
+                                class="btn-secondary sc-icon-action"
+                                data-tip={locale === 'zh-CN' ? '快速本地静态生成规范 Conventional Commit 草案' : 'Generate Conventional Commit Draft'}
+                                disabled={totalCount === 0 || draftBusyRepo === r.repo.path}
+                                onClick={() => void handleGenerateCommitDraft(r.repo.path, false)}
+                              >
+                                <span style={{ fontSize: '11px', fontWeight: 700 }}>⚡</span>
+                              </button>
+                              <button
+                                class="btn-secondary sc-icon-action"
+                                data-tip={locale === 'zh-CN' ? '一键复制 Markdown 格式 PR/MR 变更摘要' : 'Copy Markdown PR Summary'}
+                                disabled={totalCount === 0 || draftBusyRepo === r.repo.path}
+                                onClick={() => void handleGenerateCommitDraft(r.repo.path, true)}
+                              >
+                                <span style={{ fontSize: '10.5px', fontWeight: 700 }}>PR</span>
+                              </button>
                             </div>
                           </div>
                         )}
@@ -1559,6 +1621,24 @@ export function SourceControl({
                                   }}
                                   placeholder="过滤提交 (Enter 全量搜索)..."
                                 />
+                                {commitList.length >= 2 && (
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    style={{ height: '22px', fontSize: '10.5px', padding: '0 6px', whiteSpace: 'nowrap' }}
+                                    data-tip="将最近连续 N 条本地提交合并为 1 条 (Squash)"
+                                    onClick={() =>
+                                      setSquashModal({
+                                        repoPath: r.repo.path,
+                                        repoName: r.repo.name,
+                                        count: Math.min(2, commitList.length),
+                                        message: commitList[0]?.subject || '',
+                                      })
+                                    }
+                                  >
+                                    合并提交
+                                  </button>
+                                )}
                               </div>
                               {(() => {
                                 const q = (commitFilterByRepo[r.repo.path] || '').trim().toLowerCase();
@@ -1717,6 +1797,107 @@ export function SourceControl({
                         </div>
 
                         {/* Lightweight Reflog Time Machine (Batch 11) */}
+                        <div style={{ borderTop: '1px solid var(--border-subtle)' }}>
+                          <div
+                            class="section-label"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => {
+                              const next = !openWorktreeRepos[r.repo.path];
+                              setOpenWorktreeRepos((prev) => ({ ...prev, [r.repo.path]: next }));
+                              if (next) void loadWorktrees(r.repo.path);
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <ChevronIcon open={!!openWorktreeRepos[r.repo.path]} size={10} />
+                              {locale === 'zh-CN' ? '工作树 (WORKTREES)' : 'WORKTREES'} {(worktreesByRepo[r.repo.path]?.length || 0) > 0 ? `(${worktreesByRepo[r.repo.path].length})` : ''}
+                            </span>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
+                              <button
+                                class="tab-icon-btn"
+                                data-tip={locale === 'zh-CN' ? '新建并行 Worktree' : 'Add Worktree'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const cleanRepo = r.repo.path.replace(/[\\/]+$/, '');
+                                  setAddWorktreeModal({
+                                    repoPath: r.repo.path,
+                                    repoName: r.repo.name,
+                                    targetDir: `${cleanRepo}-wt`,
+                                    branch: `${r.repo.branch}-wt`,
+                                    createBranch: true,
+                                    openProject: true,
+                                  });
+                                }}
+                              >
+                                <PlusIcon size={10} />
+                              </button>
+                              {openWorktreeRepos[r.repo.path] && (
+                                <button class="tab-icon-btn" data-tip="刷新 Worktrees" onClick={(e) => { e.stopPropagation(); void loadWorktrees(r.repo.path); }}>
+                                  <RefreshIcon size={10} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {openWorktreeRepos[r.repo.path] && (
+                            <div class="reflog-list">
+                              {(worktreesByRepo[r.repo.path] || []).length === 0 ? (
+                                <div class="tree-empty-hint" style={{ paddingLeft: '12px' }}>暂无 Worktree 信息</div>
+                              ) : (
+                                (worktreesByRepo[r.repo.path] || []).map((wt) => (
+                                  <div key={wt.path} class="wt-row">
+                                    <div class="wt-row-top">
+                                      <span class="kbd" style={{ fontSize: '9.5px' }}>{wt.branch}</span>
+                                      {wt.isMain && <span class="wt-main-tag">MAIN</span>}
+                                      <span class="reflog-hash kbd">{wt.head}</span>
+                                      <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: '3px' }}>
+                                        {!wt.isMain && onOpenWorktreeAsProject && (
+                                          <button
+                                            class="reflog-btn"
+                                            data-tip="将该 Worktree 作为项目标签打开"
+                                            onClick={() => onOpenWorktreeAsProject(wt.path)}
+                                          >
+                                            打开
+                                          </button>
+                                        )}
+                                        {!wt.isMain && (
+                                          <button
+                                            class="reflog-btn danger"
+                                            data-tip="移除此附加 Worktree"
+                                            onClick={() =>
+                                              onRequestConfirm({
+                                                title: '确认移除 Worktree',
+                                                message: `确定移除 Worktree "${wt.path}" (分支: ${wt.branch}) 吗？`,
+                                                confirmLabel: '移除',
+                                                danger: true,
+                                                onConfirm: async () => {
+                                                  try {
+                                                    const res = await bridge.callTool<GitActionResult>('agy_git_worktree_remove', {
+                                                      repoPath: r.repo.path,
+                                                      worktreePath: wt.path,
+                                                      force: false,
+                                                    });
+                                                    if (!res.ok) throw new Error(res.message || res.stderr || '移除失败');
+                                                    onToast(`已移除 Worktree ${wt.branch}`, 'success');
+                                                    void loadWorktrees(r.repo.path);
+                                                  } catch (err) {
+                                                    onToast(err instanceof Error ? err.message : String(err), 'error');
+                                                  }
+                                                },
+                                              })
+                                            }
+                                          >
+                                            移除
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div class="wt-row-path" title={wt.path}>{wt.path}</div>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+
                         <div style={{ borderTop: '1px solid var(--border-subtle)' }}>
                           <div
                             class="section-label"
@@ -2089,6 +2270,16 @@ export function SourceControl({
               Cherry-pick 到当前分支
             </button>
             <button
+              class="context-menu-item"
+              onClick={() => {
+                const { repoPath: rp, commit } = commitCtxMenu;
+                setCommitCtxMenu(null);
+                setRewordModal({ repoPath: rp, message: commit.subject });
+              }}
+            >
+              ✎ 修改最新提交说明 (Reword HEAD)
+            </button>
+            <button
               class="context-menu-item danger"
               onClick={() => {
                 const { repoPath: rp, commit } = commitCtxMenu;
@@ -2121,6 +2312,200 @@ export function SourceControl({
             >
               Revert 此提交
             </button>
+          </div>,
+          document.body,
+        )}
+
+      {/* Add Worktree Modal */}
+      {addWorktreeModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setAddWorktreeModal(null)}>
+            <div class="modal-box" style={{ maxWidth: '420px' }} onClick={(e) => e.stopPropagation()}>
+              <div class="modal-header">
+                <span>新建 Git Worktree · {addWorktreeModal.repoName}</span>
+                <button class="icon-btn" onClick={() => setAddWorktreeModal(null)}><XIcon size={12} /></button>
+              </div>
+              <div class="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <label style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>目标目录路径</label>
+                <input
+                  class="sc-input"
+                  value={addWorktreeModal.targetDir}
+                  onInput={(e) => setAddWorktreeModal((m) => (m ? { ...m, targetDir: (e.target as HTMLInputElement).value } : null))}
+                />
+                <label style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>分支名</label>
+                <input
+                  class="sc-input"
+                  value={addWorktreeModal.branch}
+                  onInput={(e) => setAddWorktreeModal((m) => (m ? { ...m, branch: (e.target as HTMLInputElement).value } : null))}
+                />
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                  <input
+                    type="checkbox"
+                    checked={addWorktreeModal.createBranch}
+                    onChange={(e) => setAddWorktreeModal((m) => (m ? { ...m, createBranch: (e.target as HTMLInputElement).checked } : null))}
+                  />
+                  <span>同时创建新分支 (-b)</span>
+                </label>
+                {onOpenWorktreeAsProject && (
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                    <input
+                      type="checkbox"
+                      checked={addWorktreeModal.openProject}
+                      onChange={(e) => setAddWorktreeModal((m) => (m ? { ...m, openProject: (e.target as HTMLInputElement).checked } : null))}
+                    />
+                    <span>创建后直接作为新项目标签打开</span>
+                  </label>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px', marginTop: '4px' }}>
+                  <button class="btn-secondary" onClick={() => setAddWorktreeModal(null)}>取消</button>
+                  <button
+                    class="btn-primary"
+                    disabled={!addWorktreeModal.targetDir.trim() || !addWorktreeModal.branch.trim()}
+                    onClick={async () => {
+                      const req = addWorktreeModal;
+                      setAddWorktreeModal(null);
+                      try {
+                        const res = await bridge.callTool<GitActionResult & { worktreePath?: string }>('agy_git_worktree_add', {
+                          repoPath: req.repoPath,
+                          targetDir: req.targetDir.trim(),
+                          branch: req.branch.trim(),
+                          createBranch: req.createBranch,
+                        });
+                        if (!res.ok) throw new Error(res.message || res.stderr || '创建 Worktree 失败');
+                        onToast(`已创建 Worktree (${req.branch})`, 'success');
+                        setOpenWorktreeRepos((p) => ({ ...p, [req.repoPath]: true }));
+                        void loadWorktrees(req.repoPath);
+                        if (req.openProject && res.worktreePath && onOpenWorktreeAsProject) {
+                          onOpenWorktreeAsProject(res.worktreePath);
+                        }
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                      }
+                    }}
+                  >
+                    创建 Worktree
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Squash Recent Local Commits Modal */}
+      {squashModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setSquashModal(null)}>
+            <div class="modal-box" style={{ maxWidth: '420px' }} onClick={(e) => e.stopPropagation()}>
+              <div class="modal-header">
+                <span>合并最近提交 (Squash) · {squashModal.repoName}</span>
+                <button class="icon-btn" onClick={() => setSquashModal(null)}><XIcon size={12} /></button>
+              </div>
+              <div class="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <label style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>合并最近提交数量（2–20）</label>
+                <input
+                  type="number"
+                  class="sc-input"
+                  min={2}
+                  max={20}
+                  value={squashModal.count}
+                  onInput={(e) => setSquashModal((m) => (m ? { ...m, count: Math.max(2, Math.min(20, Number((e.target as HTMLInputElement).value) || 2)) } : null))}
+                />
+                <label style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>合并后的新提交说明</label>
+                <textarea
+                  class="commit-textarea"
+                  rows={3}
+                  value={squashModal.message}
+                  onInput={(e) => setSquashModal((m) => (m ? { ...m, message: (e.target as HTMLTextAreaElement).value } : null))}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
+                  <button class="btn-secondary" onClick={() => setSquashModal(null)}>取消</button>
+                  <button
+                    class="btn-primary"
+                    disabled={!squashModal.message.trim()}
+                    onClick={async () => {
+                      const req = squashModal;
+                      setSquashModal(null);
+                      try {
+                        const res = await bridge.callTool<GitActionResult & { previousHead?: string }>('agy_git_squash', {
+                          repoPath: req.repoPath,
+                          count: req.count,
+                          message: req.message.trim(),
+                        });
+                        if (!res.ok) throw new Error(res.message || res.stderr || 'Squash 失败');
+                        await onRefresh();
+                        if (openHistoryRepos[req.repoPath]) void loadCommitHistory(req.repoPath);
+                        onToast(`已将最近 ${req.count} 条提交合并为 ${res.commitHash || '新提交'}`, 'success', res.previousHead ? {
+                          label: '撤销合并',
+                          onClick: () => {
+                            void bridge.callTool('agy_git_reset_ref', { repoPath: req.repoPath, targetRef: res.previousHead, mode: 'soft' }).then(() => {
+                              void onRefresh();
+                              if (openHistoryRepos[req.repoPath]) void loadCommitHistory(req.repoPath);
+                              onToast('已恢复合并前的提交历史', 'info');
+                            });
+                          },
+                        } : undefined);
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                      }
+                    }}
+                  >
+                    确认合并
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Reword HEAD Commit Modal */}
+      {rewordModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="modal-backdrop" onClick={() => setRewordModal(null)}>
+            <div class="modal-box" style={{ maxWidth: '400px' }} onClick={(e) => e.stopPropagation()}>
+              <div class="modal-header">
+                <span>修改最近一次提交说明 (Reword)</span>
+                <button class="icon-btn" onClick={() => setRewordModal(null)}><XIcon size={12} /></button>
+              </div>
+              <div class="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <textarea
+                  class="commit-textarea"
+                  rows={3}
+                  autoFocus
+                  value={rewordModal.message}
+                  onInput={(e) => setRewordModal((m) => (m ? { ...m, message: (e.target as HTMLTextAreaElement).value } : null))}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
+                  <button class="btn-secondary" onClick={() => setRewordModal(null)}>取消</button>
+                  <button
+                    class="btn-primary"
+                    disabled={!rewordModal.message.trim()}
+                    onClick={async () => {
+                      const req = rewordModal;
+                      setRewordModal(null);
+                      try {
+                        const res = await bridge.callTool<GitActionResult>('agy_git_reword', {
+                          repoPath: req.repoPath,
+                          message: req.message.trim(),
+                        });
+                        if (!res.ok) throw new Error(res.message || res.stderr || 'Reword 失败');
+                        await onRefresh();
+                        if (openHistoryRepos[req.repoPath]) void loadCommitHistory(req.repoPath);
+                        onToast(`已修改最近提交说明 (${res.commitHash || ''})`, 'success');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : String(err), 'error');
+                      }
+                    }}
+                  >
+                    保存新说明
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>,
           document.body,
         )}

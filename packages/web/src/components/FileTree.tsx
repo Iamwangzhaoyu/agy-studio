@@ -71,6 +71,8 @@ interface Props {
   onRefresh: () => void;
   aiItems?: AgentActivityItem[];
   onRunScript?: (script: ProjectScriptItem) => void;
+  pinnedScriptKeys?: string[];
+  onTogglePinScript?: (script: ProjectScriptItem) => void;
   onEntryDeleted: (absPath: string, isDir: boolean) => void;
   onEntryRenamed: (oldPath: string, newPath: string, isDir: boolean) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
@@ -143,6 +145,8 @@ export function FileTree({
   onRefresh,
   aiItems = [],
   onRunScript,
+  pinnedScriptKeys = [],
+  onTogglePinScript,
   onEntryDeleted,
   onEntryRenamed,
   onRequestConfirm,
@@ -1437,9 +1441,12 @@ export function FileTree({
           </button>
           {scriptsOpen && (
             <div class="outline-body">
-              {scripts.map((sc) => (
+              {scripts.map((sc) => {
+                const scKey = `${sc.cwd}:${sc.source}:${sc.name}`;
+                const isPinned = pinnedScriptKeys.includes(scKey);
+                return (
                 <div
-                  key={`${sc.cwd}:${sc.source}:${sc.name}`}
+                  key={scKey}
                   class="script-item"
                   data-tip={`${sc.command} (${sc.cwd})`}
                   onClick={() => onRunScript?.(sc)}
@@ -1449,6 +1456,18 @@ export function FileTree({
                     {sc.name}
                     {sc.repoName ? <span style={{ opacity: 0.55, marginLeft: '5px', fontSize: '10px' }}>({sc.repoName})</span> : null}
                   </span>
+                  {onTogglePinScript && (
+                    <button
+                      class={`tab-icon-btn script-pin-btn ${isPinned ? 'pinned' : ''}`}
+                      data-tip={isPinned ? '从状态栏取消置顶' : '置顶到状态栏一键运行'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTogglePinScript(sc);
+                      }}
+                    >
+                      📌
+                    </button>
+                  )}
                   <button
                     class="tab-icon-btn script-run-btn"
                     data-tip={`在内置终端执行：${sc.command}`}
@@ -1460,7 +1479,8 @@ export function FileTree({
                     ▶
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

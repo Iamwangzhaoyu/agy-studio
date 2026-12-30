@@ -65,10 +65,59 @@ export function SettingsDrawer({
   onClose,
 }: Props): JSX.Element {
   const [filterText, setFilterText] = useState('');
+  const [activeCat, setActiveCat] = useState<'all' | 'appearance' | 'lsp' | 'features' | 'workspace'>('all');
   const [lspStatus, setLspStatus] = useState<LspStatusResult | null>(null);
   const [lspBusy, setLspBusy] = useState(false);
   const [installingGroup, setInstallingGroup] = useState<LspLangGroup | null>(null);
   const q = filterText.trim().toLowerCase();
+  const zh = locale === 'zh-CN';
+  const showSection = (cat: 'appearance' | 'lsp' | 'features' | 'workspace') =>
+    Boolean(q) || activeCat === 'all' || activeCat === cat;
+
+  const applyPreset = (preset: 'minimal' | 'pro' | 'ai-review') => {
+    if (preset === 'minimal') {
+      onUpdateSettings({
+        fontSize: 14,
+        wordWrap: true,
+        indentRainbow: false,
+        indentGuides: false,
+        renderWhitespace: false,
+        gitBlameInline: false,
+        stickyScroll: false,
+        rulerColumn: 0,
+      });
+      onToast?.(zh ? '已切换为「极简阅读」预设' : 'Applied Minimal Reading preset', 'success');
+    } else if (preset === 'pro') {
+      onUpdateSettings({
+        fontSize: 13,
+        wordWrap: false,
+        lspEnabled: true,
+        errorLens: true,
+        gitBlameInline: true,
+        indentGuides: true,
+        stickyScroll: true,
+        autoCloseTag: true,
+        autoRenameTag: true,
+        highlightMatchingTag: true,
+        pathIntellisense: true,
+        npmIntellisense: true,
+        compactFolders: true,
+      });
+      onToast?.(zh ? '已切换为「全能开发」预设' : 'Applied Full-Stack Pro preset', 'success');
+    } else {
+      onUpdateSettings({
+        fontSize: 13,
+        wordWrap: true,
+        gitBlameInline: true,
+        errorLens: true,
+        stickyScroll: true,
+        autoRevealFile: true,
+        compactFolders: true,
+        hygieneGuard: true,
+      });
+      onToast?.(zh ? '已切换为「AI 审阅」预设' : 'Applied AI Review preset', 'success');
+    }
+  };
 
   const fetchLspStatus = async (action: 'status' | 'stop_all' = 'status') => {
     setLspBusy(true);
@@ -169,15 +218,55 @@ export function SettingsDrawer({
         <div class="modal-body" style={{ flex: 1 }}>
           <input
             class="sc-input"
-            style={{ marginBottom: '10px' }}
+            style={{ marginBottom: '8px' }}
             value={filterText}
             onInput={(e) => setFilterText((e.target as HTMLInputElement).value)}
-            placeholder={locale === 'zh-CN' ? '搜索设置项...' : 'Filter settings...'}
+            placeholder={zh ? '搜索设置项...' : 'Filter settings...'}
           />
-          <div class="settings-section-title">
-            {locale === 'zh-CN' ? '外观与编辑器' : 'Appearance & Editor'}
-          </div>
-          <div class="settings-card">
+          {!q && (
+            <div class="settings-cat-tabs">
+              {([
+                ['all', zh ? '全部' : 'All'],
+                ['appearance', zh ? '外观与预设' : 'Appearance'],
+                ['lsp', zh ? '语言服务' : 'LSP'],
+                ['features', zh ? '编辑器' : 'Editor'],
+                ['workspace', zh ? '工作区' : 'Workspace'],
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  class={`settings-cat-btn ${activeCat === id ? 'active' : ''}`}
+                  onClick={() => setActiveCat(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {showSection('appearance') && (
+            <>
+              <div class="settings-section-title">
+                {zh ? '一键场景预设' : 'Quick Presets'}
+              </div>
+              <div class="settings-presets-grid">
+                <button type="button" class="settings-preset-card" onClick={() => applyPreset('minimal')}>
+                  <strong>📖 {zh ? '极简阅读' : 'Minimal'}</strong>
+                  <span>{zh ? '去噪护眼 · 14px 折行' : 'Clean · 14px Wrap'}</span>
+                </button>
+                <button type="button" class="settings-preset-card" onClick={() => applyPreset('pro')}>
+                  <strong>🚀 {zh ? '全能开发' : 'Pro IDE'}</strong>
+                  <span>{zh ? 'LSP · 补全 · 吸顶全开' : 'LSP · Hints · Sticky'}</span>
+                </button>
+                <button type="button" class="settings-preset-card" onClick={() => applyPreset('ai-review')}>
+                  <strong>🔍 {zh ? 'AI 审阅' : 'AI Review'}</strong>
+                  <span>{zh ? 'Blame · 卫士 · 聚焦 Diff' : 'Blame · Hygiene · Diff'}</span>
+                </button>
+              </div>
+              <div class="settings-section-title">
+                {zh ? '外观与编辑器' : 'Appearance & Editor'}
+              </div>
+              <div class="settings-card">
             <div class="toggle-row">
               <span>{t(locale, 'language')}</span>
               <select
@@ -297,9 +386,13 @@ export function SettingsDrawer({
               </select>
             </div>
           </div>
+            </>
+          )}
 
+          {showSection('lsp') && (
+            <>
           <div class="settings-section-title">
-            {locale === 'zh-CN' ? '语言服务 (LSP)' : 'Language Servers (LSP)'}
+            {zh ? '语言服务 (LSP)' : 'Language Servers (LSP)'}
           </div>
           <div class="settings-card">
             <label class="toggle-row switch-row" style={{ cursor: 'pointer' }}>
@@ -381,7 +474,11 @@ export function SettingsDrawer({
               );
             })}
           </div>
+            </>
+          )}
 
+          {showSection('features') && (
+            <>
           <div class="settings-section-title">{t(locale, 'cursorFeatures')}</div>
           <div class="settings-card">
             {filteredToggles.map((item) => {
@@ -403,8 +500,10 @@ export function SettingsDrawer({
               );
             })}
           </div>
+            </>
+          )}
 
-          {activeProject && (
+          {showSection('workspace') && activeProject && (
             <div style={{ marginTop: '12px' }}>
               <div
                 style={{
@@ -446,7 +545,7 @@ export function SettingsDrawer({
                   {activeProject.roots.length > 1 && (
                     <button
                       class="tab-icon-btn danger"
-                      data-tip="从当前项目移除此目录"
+                      data-tip={zh ? '从当前项目移除此目录' : 'Remove folder from project'}
                       onClick={() => onRemoveRoot(root)}
                     >
                       <XIcon size={11} />
@@ -463,9 +562,9 @@ export function SettingsDrawer({
                 onClick={() => {
                   if (onRequestConfirm) {
                     onRequestConfirm({
-                      title: '确认恢复默认设置',
-                      message: '确定将所有外观与编辑器设置恢复为出厂默认值吗？',
-                      confirmLabel: '恢复默认',
+                      title: zh ? '确认恢复默认设置' : 'Reset Settings',
+                      message: zh ? '确定将所有外观与编辑器设置恢复为出厂默认值吗？' : 'Reset all appearance and editor settings to defaults?',
+                      confirmLabel: zh ? '恢复默认' : 'Reset',
                       danger: true,
                       onConfirm: onResetSettings,
                     });
@@ -474,7 +573,7 @@ export function SettingsDrawer({
                   }
                 }}
               >
-                恢复默认设置
+                {zh ? '恢复默认设置' : 'Reset to Defaults'}
               </button>
             </div>
           )}

@@ -9,9 +9,11 @@ import type {
   GitActionResult,
   GitBlameLineInfo,
   GitChangedFile,
+  GitCommitDraftResult,
   GitFileStatusCode,
   GitReflogEntry,
   GitTagInfo,
+  GitWorktreeItem,
   HygieneIssue,
   ProjectSnapshot,
   ProjectTabConfig,
@@ -1682,6 +1684,287 @@ export class GitEngine {
       return toActionResult(res);
     });
   }
+
+  /**
+   * List all Git worktrees belonging to a repository.
+   */
+  async listWorktrees(repoPath: string): Promise<GitWorktreeItem[]> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const res = await execGit({ cwd: realRepo, args: ['worktree', 'list', '--porcelain'] });
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+
+    const blocks = res.stdout.trim().split(/\r?\n\r?\n/);
+    const out: GitWorktreeItem[] = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const lines = blocks[i].split(/\r?\n/);
+      let wtPath = '';
+      let head = '';
+      let branch = '';
+      let bare = false;
+      let detached = false;
+      for (const ln of lines) {
+        if (ln.startsWith('worktree ')) wtPath = ln.slice(9).trim();
+        else if (ln.startsWith('HEAD ')) head = ln.slice(5).trim();
+        else if (ln.startsWith('branch ')) branch = ln.slice(7).trim().replace(/^refs\/heads\//, '');
+        else if (ln === 'bare') bare = true;
+        else if (ln === 'detached') detached = true;
+      }
+      if (!wtPath) continue;
+      out.push({
+        path: wtPath,
+        head: head.slice(0, 7),
+        branch: branch || (detached ? 'DETACHED' : bare ? 'BARE' : 'HEAD'),
+        bare,
+        detached,
+        isMain: i === 0,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Create a new linked Git worktree for parallel branch development.
+   */
+  async addWorktree(
+    repoPath: string,
+    targetDir: string,
+    branch: string,
+    createBranch = false,
+  ): Promise<GitActionResult & { worktreePath?: string }> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const safeBranch = assertSafeGitRef(branch, 'branch');
+    const resolvedDir = path.resolve(targetDir.trim());
+    if (!resolvedDir || resolvedDir === realRepo || resolvedDir === '/' || resolvedDir === path.dirname(realRepo)) {
+      throw new Error('无效的 Worktree 目录路径');
+    }
+    const repoParent = path.dirname(realRepo);
+    const allowed = [...this.state.getAllAllowedRoots(), repoParent];
+    const isInside = allowed.some((root) => {
+      const r = path.resolve(root);
+      return resolvedDir === r || resolvedDir.startsWith(r + path.sep);
+    });
+    if (!isInside) {
+      throw new Error('安全拦截：Worktree 目标目录必须位于已授权工作区或仓库同级父目录下');
+    }
+
+    return this.queue.enqueue(realRepo, async () => {
+      const args = createBranch
+        ? ['worktree', 'add', '-b', safeBranch, resolvedDir]
+        : ['worktree', 'add', resolvedDir, safeBranch];
+      const res = await execGit({ cwd: realRepo, args });
+      return { ...toActionResult(res), worktreePath: res.code === 0 ? resolvedDir : undefined };
+    });
+  }
+
+  /**
+   * Remove a linked Git worktree (never removes the primary main worktree).
+   */
+  async removeWorktree(repoPath: string, worktreePath: string, force = false): Promise<GitActionResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const list = await this.listWorktrees(realRepo);
+    const normalizedTarget = path.resolve(worktreePath);
+    const matched = list.find((w) => path.resolve(w.path) === normalizedTarget);
+    if (!matched) {
+      throw new Error('未找到对应的 Git Worktree');
+    }
+    if (matched.isMain) {
+      throw new Error('安全拦截：禁止删除主工作树 (Main Worktree)');
+    }
+    return this.queue.enqueue(realRepo, async () => {
+      const args = force ? ['worktree', 'remove', '--force', matched.path] : ['worktree', 'remove', matched.path];
+      const res = await execGit({ cwd: realRepo, args });
+      return toActionResult(res);
+    });
+  }
+
+  /**
+   * Squash the most recent `count` local commits into a single commit with a new message.
+   * Restores previous HEAD via `reset --soft` if the new commit fails.
+   */
+  async squashCommits(
+    repoPath: string,
+    count: number,
+    message: string,
+  ): Promise<GitActionResult & { previousHead?: string }> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const n = Math.floor(count);
+    if (!Number.isInteger(n) || n < 2 || n > 20) {
+      throw new Error('合并提交数量必须介于 2 与 20 之间');
+    }
+    const cleanMsg = message.trim();
+    if (!cleanMsg) {
+      throw new Error('请填写合并后的提交说明');
+    }
+
+    return this.queue.enqueue(realRepo, async () => {
+      const prevRes = await execGit({ cwd: realRepo, args: ['rev-parse', 'HEAD'] });
+      if (prevRes.code !== 0 || !prevRes.stdout.trim()) {
+        return { ok: false, code: 1, stdout: '', stderr: '无法解析当前 HEAD', message: '无法解析当前 HEAD' };
+      }
+      const previousHead = prevRes.stdout.trim();
+      const baseRes = await execGit({ cwd: realRepo, args: ['rev-parse', '--verify', `HEAD~${n}`] });
+      if (baseRes.code !== 0) {
+        return {
+          ok: false,
+          code: 1,
+          stdout: '',
+          stderr: `仓库历史不足 ${n + 1} 次提交，无法执行 HEAD~${n} 合并`,
+          message: `仓库历史不足 ${n + 1} 次提交`,
+        };
+      }
+
+      const resetRes = await execGit({ cwd: realRepo, args: ['reset', '--soft', `HEAD~${n}`] });
+      if (resetRes.code !== 0) return toActionResult(resetRes);
+
+      const commitRes = await execGit({ cwd: realRepo, args: ['commit', '-m', cleanMsg] });
+      if (commitRes.code !== 0) {
+        await execGit({ cwd: realRepo, args: ['reset', '--soft', previousHead] });
+        return toActionResult(commitRes);
+      }
+
+      const hashRes = await execGit({ cwd: realRepo, args: ['rev-parse', '--short', 'HEAD'] });
+      return {
+        ...toActionResult(commitRes),
+        commitHash: hashRes.stdout.trim() || undefined,
+        previousHead,
+      };
+    });
+  }
+
+  /**
+   * Reword the latest commit message ONLY (without pulling in currently staged files).
+   */
+  async rewordLatestCommit(
+    repoPath: string,
+    message: string,
+  ): Promise<GitActionResult & { previousHead?: string }> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    const cleanMsg = message.trim();
+    if (!cleanMsg) throw new Error('提交说明不能为空');
+
+    return this.queue.enqueue(realRepo, async () => {
+      const prevRes = await execGit({ cwd: realRepo, args: ['rev-parse', 'HEAD'] });
+      const previousHead = prevRes.stdout.trim() || undefined;
+      const res = await execGit({ cwd: realRepo, args: ['commit', '--amend', '--only', '-m', cleanMsg] });
+      const hashRes = res.code === 0 ? await execGit({ cwd: realRepo, args: ['rev-parse', '--short', 'HEAD'] }) : null;
+      return {
+        ...toActionResult(res),
+        commitHash: hashRes?.stdout.trim() || undefined,
+        previousHead,
+      };
+    });
+  }
+
+  /**
+   * Analyze staged (or working) changes to synthesize a structured Conventional Commit draft and Markdown PR summary.
+   */
+  async generateCommitDraft(repoPath: string): Promise<GitCommitDraftResult> {
+    const realRepo = this.ensureRepoAllowed(repoPath);
+    let numstatRes = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--numstat'] });
+    let nameStatusRes = await execGit({ cwd: realRepo, args: ['diff', '--cached', '--name-status'] });
+    let usedWorkingFallback = false;
+
+    if (!nameStatusRes.stdout.trim()) {
+      numstatRes = await execGit({ cwd: realRepo, args: ['diff', '--numstat'] });
+      nameStatusRes = await execGit({ cwd: realRepo, args: ['diff', '--name-status'] });
+      usedWorkingFallback = true;
+    }
+
+    const fileEntries = nameStatusRes.stdout
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((ln) => {
+        const parts = ln.split('\t');
+        return { status: (parts[0] || 'M').trim(), path: (parts[parts.length - 1] || '').trim() };
+      })
+      .filter((x) => Boolean(x.path));
+
+    if (fileEntries.length === 0) {
+      return {
+        ok: false,
+        subject: '',
+        body: '',
+        prSummary: '',
+        fileCount: 0,
+        usedWorkingFallback,
+      };
+    }
+
+    const stats = numstatRes.stdout
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((ln) => {
+        const [a, d, p] = ln.split('\t');
+        return { added: Number(a) || 0, deleted: Number(d) || 0, path: (p || '').trim() };
+      });
+
+    const draft = synthesizeCommitDraft(fileEntries, stats);
+    return {
+      ok: true,
+      ...draft,
+      fileCount: fileEntries.length,
+      usedWorkingFallback,
+    };
+  }
+}
+
+export function synthesizeCommitDraft(
+  files: Array<{ status: string; path: string }>,
+  stats: Array<{ added: number; deleted: number; path: string }>,
+): { subject: string; body: string; prSummary: string } {
+  const totalAdded = stats.reduce((s, x) => s + x.added, 0);
+  const totalDeleted = stats.reduce((s, x) => s + x.deleted, 0);
+
+  const paths = files.map((f) => f.path);
+  const allDocs = paths.every((p) => /\.(md|mdx|txt)$/i.test(p) || p.toLowerCase().startsWith('docs/'));
+  const allTests = paths.every((p) => /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[jt]sx?$/i.test(p));
+  const allStyles = paths.every((p) => /\.(css|scss|sass|less)$/i.test(p));
+  const hasNewFiles = files.some((f) => f.status.startsWith('A'));
+
+  let kind = 'chore';
+  if (allDocs) kind = 'docs';
+  else if (allTests) kind = 'test';
+  else if (allStyles) kind = 'style';
+  else if (hasNewFiles || totalAdded > totalDeleted * 1.6) kind = 'feat';
+  else if (totalDeleted > totalAdded * 1.4) kind = 'refactor';
+  else kind = 'fix';
+
+  const segCounts = new Map<string, number>();
+  for (const p of paths) {
+    const segs = p.split('/').filter(Boolean);
+    const candidate = segs.length >= 3 && (segs[0] === 'packages' || segs[0] === 'src') ? segs[1] : segs[0];
+    if (candidate && !candidate.includes('.')) {
+      segCounts.set(candidate, (segCounts.get(candidate) || 0) + 1);
+    }
+  }
+  const topScope = [...segCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const scopePart = topScope ? `(${topScope})` : '';
+
+  const topNames = paths.slice(0, 3).map((p) => p.split('/').pop() || p);
+  const moreHint = paths.length > 3 ? ` 等 ${paths.length} 个文件` : '';
+  const verb = kind === 'feat' ? '新增并完善' : kind === 'docs' ? '更新文档' : kind === 'test' ? '补充测试' : kind === 'style' ? '优化样式' : kind === 'refactor' ? '重构整理' : '修复并优化';
+  const subject = `${kind}${scopePart}: ${verb} ${topNames.join('、')}${moreHint}`;
+
+  const bodyLines = files.slice(0, 12).map((f) => `- [${f.status}] ${f.path}`);
+  if (files.length > 12) bodyLines.push(`- ... 另有 ${files.length - 12} 个文件`);
+  const body = bodyLines.join('\n');
+
+  const prSummary = [
+    `## 变更摘要`,
+    `- **提交建议**：\`${subject}\``,
+    `- **改动规模**：${files.length} 个文件（+${totalAdded} / -${totalDeleted} 行）`,
+    ``,
+    `### 涉及文件`,
+    ...files.slice(0, 20).map((f) => {
+      const st = stats.find((s) => s.path === f.path);
+      const statStr = st ? ` (+${st.added}/-${st.deleted})` : '';
+      return `- \`${f.status}\` \`${f.path}\`${statStr}`;
+    }),
+  ].join('\n');
+
+  return { subject, body, prSummary };
 }
 
 export function parseUnifiedDiffHunks(diffText: string): DiffHunk[] {

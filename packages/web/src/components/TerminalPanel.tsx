@@ -12,8 +12,80 @@ import { ExternalIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SplitHIcon, Ter
 
 const TERM_ERROR_RE = /(?:\b(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|Exception):|Traceback \(most recent call last\)|\bTS\d{4}:|\bFAIL\s+|\bERR!|\bENOENT\b|\bEACCES\b|\bpanic:)/;
 
-function stripAnsiCodes(text: string): string {
+export function stripAnsiCodes(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
+export interface DetectedTerminalError {
+  summary: string;
+  absPath?: string;
+  displayPath?: string;
+  line?: number;
+  col?: number;
+  tail: string;
+}
+
+export function extractTerminalErrorLocation(tailText: string, cwd: string): DetectedTerminalError | null {
+  const clean = stripAnsiCodes(tailText).trim();
+  if (!clean) return null;
+  const lines = clean.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
+
+  const resolveRel = (rawPath: string): string => {
+    if (rawPath.startsWith('/')) return rawPath;
+    const base = cwd.replace(/[\\/]+$/, '');
+    const cleaned = rawPath.replace(/^\.\//, '');
+    return `${base}/${cleaned}`;
+  };
+
+  const patterns: Array<{ re: RegExp; pick: (m: RegExpExecArray) => { p: string; ln: number; col?: number } }> = [
+    {
+      re: /([A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|py|go|rs|java|c|cpp|h|css|scss|json))\((\d+),(\d+)\)\s*:/,
+      pick: (m) => ({ p: m[1], ln: Number(m[2]), col: Number(m[3]) }),
+    },
+    {
+      re: /File "([^"]+\.py)", line (\d+)/,
+      pick: (m) => ({ p: m[1], ln: Number(m[2]) }),
+    },
+    {
+      re: /([A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|vue|py|go|rs|java|c|cpp|h|css|scss|json)):(\d+)(?::(\d+))?/,
+      pick: (m) => ({ p: m[1], ln: Number(m[2]), col: m[3] ? Number(m[3]) : undefined }),
+    },
+  ];
+
+  let foundLoc: { absPath: string; displayPath: string; line: number; col?: number; summaryLine: string } | null = null;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 35); i--) {
+    const ln = lines[i];
+    for (const pat of patterns) {
+      const m = pat.re.exec(ln);
+      if (m) {
+        const picked = pat.pick(m);
+        foundLoc = {
+          absPath: resolveRel(picked.p),
+          displayPath: `${picked.p}:${picked.ln}${picked.col ? `:${picked.col}` : ''}`,
+          line: picked.ln,
+          col: picked.col,
+          summaryLine: ln,
+        };
+        break;
+      }
+    }
+    if (foundLoc) break;
+  }
+
+  const errSummary =
+    foundLoc?.summaryLine ||
+    [...lines].reverse().find((l) => /error\b|failed|exception|traceback|panic:|ts\d{4}/i.test(l)) ||
+    lines[lines.length - 1];
+
+  return {
+    summary: errSummary.slice(0, 140),
+    absPath: foundLoc?.absPath,
+    displayPath: foundLoc?.displayPath,
+    line: foundLoc?.line,
+    col: foundLoc?.col,
+    tail: lines.slice(-35).join('\n'),
+  };
 }
 
 function shellEscapePath(p: string): string {
@@ -63,6 +135,7 @@ interface Props {
   onAttachText: (label: string, text: string) => void;
   onAskAi?: (prompt: string) => void;
   onOpenFile?: (absPath: string, line?: number, col?: number) => void;
+  onLatestErrorChange?: (err: { label: string; text: string } | null) => void;
   onCommandFinished: () => void;
   onHidePanel: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
@@ -858,6 +931,7 @@ export function TerminalPanel({
   onAttachText,
   onAskAi,
   onOpenFile,
+  onLatestErrorChange,
   onCommandFinished,
   onHidePanel,
   onToast,
@@ -895,6 +969,17 @@ export function TerminalPanel({
 
   const handleErrorDetected = (sessionId: string, hasError: boolean) => {
     setErrorSessions((prev) => (prev[sessionId] === hasError ? prev : { ...prev, [sessionId]: hasError }));
+    if (hasError && onLatestErrorChange) {
+      const tail = tailReadersRef.current.get(sessionId)?.(40) || '';
+      if (tail.trim()) {
+        const pane = groups.flatMap((g) => g.panes).find((p) => p.sessionId === sessionId);
+        const fence = '```';
+        onLatestErrorChange({
+          label: `Terminal Error: ${pane?.title || 'terminal'}`,
+          text: `终端 "${pane?.title || 'terminal'}" (目录: ${pane?.cwd || ''}) 最近报错：\n${fence}bash\n${tail}\n${fence}`,
+        });
+      }
+    }
   };
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
@@ -1131,6 +1216,65 @@ export function TerminalPanel({
       </div>
 
       {altContent && <div class="terminal-alt-body" style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>{altContent}</div>}
+      {!altContent && focusedPane && ((focusedPane.exitCode !== null && focusedPane.exitCode !== 0) || errorSessions[focusedPane.sessionId]) && (() => {
+        const tail = tailReadersRef.current.get(focusedPane.sessionId)?.(40) || '';
+        const detected = extractTerminalErrorLocation(tail, focusedPane.cwd);
+        if (!detected) return null;
+        return (
+          <div class="term-error-sniffer">
+            <span class="term-err-badge">⚠ 检测到报错</span>
+            <span class="term-err-summary" title={detected.summary}>{detected.summary}</span>
+            <div class="term-err-actions">
+              {detected.absPath && detected.line && onOpenFile && (
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+                  onClick={() => onOpenFile(detected.absPath!, detected.line, detected.col)}
+                >
+                  ↗ 跳首错 ({detected.displayPath})
+                </button>
+              )}
+              {onAskAi && (
+                <button
+                  type="button"
+                  class="btn-primary"
+                  style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+                  onClick={() => {
+                    const fence = '```';
+                    const payload = `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 捕获到报错，请帮我定位根因并修复：\n${fence}bash\n${detected.tail}\n${fence}`;
+                    onLatestErrorChange?.({ label: `Terminal Error: ${focusedPane.title}`, text: payload });
+                    onAskAi(payload);
+                    handleErrorDetected(focusedPane.sessionId, false);
+                  }}
+                >
+                  ✨ 发 AI 修复
+                </button>
+              )}
+              <button
+                type="button"
+                class="btn-secondary"
+                style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+                data-tip="发送 ↑ + 回车 重跑上一条命令"
+                onClick={() => {
+                  handleErrorDetected(focusedPane.sessionId, false);
+                  void bridge.callTool('agy_term_write', { sessionId: focusedPane.sessionId, data: '\x1b[A\r' });
+                }}
+              >
+                ↻ 重跑
+              </button>
+              <button
+                type="button"
+                class="tab-icon-btn"
+                data-tip="忽略本次报错提示"
+                onClick={() => handleErrorDetected(focusedPane.sessionId, false)}
+              >
+                <XIcon size={11} />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
       <div class="terminal-main-row" style={altContent ? { display: 'none' } : undefined}>
         <div class="terminal-stage">
           {groups.length === 0 ? (

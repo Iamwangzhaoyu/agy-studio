@@ -7,6 +7,7 @@ import { fmtShortcut } from '../utils/platform';
 import { FileIcon } from './Icons';
 
 const quickOpenFilesCache = new Map<string, QuickFileItem[]>();
+const quickPreviewCache = new Map<string, { lines: string[]; language: string; totalLines: number; isBinary?: boolean }>();
 const CMD_MRU_KEY = 'agy_cmd_palette_mru';
 
 function loadCmdMru(): string[] {
@@ -135,6 +136,17 @@ export function QuickOpen({
   const [query, setQuery] = useState(initialPrefix);
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [cmdMru, setCmdMru] = useState<string[]>(() => loadCmdMru());
+  const [previewEnabled, setPreviewEnabled] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 640 : true));
+  const [previewData, setPreviewData] = useState<{
+    absPath: string;
+    relPath: string;
+    language: string;
+    totalLines: number;
+    focusLine?: number;
+    lines: Array<{ num: number; text: string }>;
+    isBinary?: boolean;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   const trimmed = query.trimStart();
@@ -340,6 +352,91 @@ export function QuickOpen({
     }
   }, [selectedIdx, mode, query]);
 
+  // Live right-pane code preview for selected file or workspace symbol (Zed / Telescope style)
+  const previewTarget = useMemo<{ absPath: string; relPath: string; line?: number } | null>(() => {
+    if (!previewEnabled) return null;
+    if (mode === 'file' && filteredFiles[selectedIdx]) {
+      const f = filteredFiles[selectedIdx].item;
+      return { absPath: f.absPath, relPath: f.relPath, line: explicitLine };
+    }
+    if (mode === 'workspaceSymbol' && filteredWsSymbols[selectedIdx]) {
+      const s = filteredWsSymbols[selectedIdx].item;
+      return { absPath: s.absPath, relPath: s.relPath, line: s.line };
+    }
+    return null;
+  }, [previewEnabled, mode, filteredFiles, filteredWsSymbols, selectedIdx, explicitLine]);
+
+  useEffect(() => {
+    if (!previewTarget) {
+      setPreviewData(null);
+      setPreviewLoading(false);
+      return;
+    }
+    const buildWindow = (cached: { lines: string[]; language: string; totalLines: number; isBinary?: boolean }) => {
+      const focus = previewTarget.line;
+      const start = focus ? Math.max(1, focus - 10) : 1;
+      const end = Math.min(cached.lines.length, start + 38);
+      const slice: Array<{ num: number; text: string }> = [];
+      for (let ln = start; ln <= end; ln++) {
+        slice.push({ num: ln, text: cached.lines[ln - 1] ?? '' });
+      }
+      setPreviewData({
+        absPath: previewTarget.absPath,
+        relPath: previewTarget.relPath,
+        language: cached.language,
+        totalLines: cached.totalLines,
+        focusLine: focus,
+        lines: slice,
+        isBinary: cached.isBinary,
+      });
+    };
+
+    const previewCacheKey = `${projectRev}:${previewTarget.absPath}`;
+    const existing = quickPreviewCache.get(previewCacheKey);
+    if (existing) {
+      buildWindow(existing);
+      setPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      bridge
+        .callTool<{ file?: { content?: string; language?: string; isBinary?: boolean } }>('agy_fs_read_file', {
+          absPath: previewTarget.absPath,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          const isBin = Boolean(res.file?.isBinary);
+          const raw = typeof res.file?.content === 'string' ? res.file.content : '';
+          const allLines = isBin ? [] : raw.split(/\r?\n/);
+          const entry = {
+            lines: allLines.slice(0, 600),
+            language: res.file?.language || 'text',
+            totalLines: allLines.length,
+            isBinary: isBin,
+          };
+          if (quickPreviewCache.size > 40) {
+            const first = quickPreviewCache.keys().next().value;
+            if (first) quickPreviewCache.delete(first);
+          }
+          quickPreviewCache.set(previewCacheKey, entry);
+          buildWindow(entry);
+        })
+        .catch(() => {
+          if (!cancelled) setPreviewData(null);
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
+    }, 110);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [previewTarget?.absPath, previewTarget?.line, projectRev]);
+
   const commitIdx = (idx: number, split = false) => {
     if (mode === 'line') {
       const n = Number(rawBody);
@@ -375,10 +472,12 @@ export function QuickOpen({
     }
   };
 
+  const showPreviewPane = previewEnabled && (mode === 'file' || mode === 'workspaceSymbol');
+
   return (
     <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal-box" onClick={(e) => e.stopPropagation()}>
-        <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--border-primary)' }}>
+      <div class={`modal-box quick-open-box ${showPreviewPane ? 'with-preview' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <div class="qo-input-row">
           <input
             class="sc-input"
             autoFocus
@@ -405,8 +504,20 @@ export function QuickOpen({
               }
             }}
           />
+          {(mode === 'file' || mode === 'workspaceSymbol') && (
+            <button
+              type="button"
+              class={`icon-btn ${previewEnabled ? 'active' : ''}`}
+              style={{ flexShrink: 0 }}
+              data-tip={locale === 'zh-CN' ? '开启 / 关闭右侧实时代码预览' : 'Toggle Live Preview'}
+              onClick={() => setPreviewEnabled((v) => !v)}
+            >
+              <span style={{ fontSize: '11px' }}>👁</span>
+            </button>
+          )}
         </div>
-        <div ref={listRef} style={{ maxHeight: '360px', overflowY: 'auto', padding: '4px 0' }}>
+        <div class="qo-body">
+          <div ref={listRef} class="qo-list-col">
           {mode === 'line' && (
             <div class="tree-row selected" style={{ padding: '0 12px', height: '28px' }} onClick={() => commitIdx(0)}>
               <span class="tree-row-label">跳转到第 {rawBody || '…'} 行</span>
@@ -498,6 +609,36 @@ export function QuickOpen({
                 );
               })
             ))}
+          </div>
+          {showPreviewPane && (
+            <div class="qo-preview-col">
+              {previewLoading && !previewData ? (
+                <div class="qo-preview-empty">{locale === 'zh-CN' ? '加载预览...' : 'Loading preview...'}</div>
+              ) : !previewData ? (
+                <div class="qo-preview-empty">{locale === 'zh-CN' ? '选择文件或符号即可实时预览源码' : 'Select an item to preview'}</div>
+              ) : (
+                <>
+                  <div class="qo-preview-head">
+                    <span class="qo-preview-path" title={previewData.absPath}>{previewData.relPath}</span>
+                    <span class="kbd" style={{ fontSize: '9.5px' }}>{previewData.language}</span>
+                    {!previewData.isBinary && <span class="qo-preview-lines">{previewData.totalLines}L</span>}
+                  </div>
+                  {previewData.isBinary ? (
+                    <div class="qo-preview-empty">{locale === 'zh-CN' ? '二进制文件（按 Enter 打开预览器）' : 'Binary file (press Enter to preview)'}</div>
+                  ) : (
+                    <div class="qo-preview-code">
+                      {previewData.lines.map((ln) => (
+                        <div key={ln.num} class={`qo-preview-line ${previewData.focusLine === ln.num ? 'focus' : ''}`}>
+                          <span class="qo-preview-ln">{ln.num}</span>
+                          <span class="qo-preview-text">{ln.text || ' '}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -25,6 +25,7 @@ import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { CheckIcon, MinusIcon, PlusIcon, SparklesIcon, SplitHIcon, UndoIcon } from './Icons';
+import { MergeWorkbench } from './MergeWorkbench';
 
 interface Props {
   locale: Locale;
@@ -278,6 +279,7 @@ export function DiffEditor({
   const measureRafRef = useRef<number>(0);
 
   const [diff, setDiff] = useState<DiffResult | null>(null);
+  const [mergeWorkbenchOpen, setMergeWorkbenchOpen] = useState(false);
   const [swapped, setSwapped] = useState(false);
   const [lineSelection, setLineSelection] = useState<LineSelectionTarget | null>(null);
   const [diffCtxMenu, setDiffCtxMenu] = useState<{ x: number; y: number; hunkIndex: number; lineSel?: LineSelectionTarget | null } | null>(null);
@@ -1293,6 +1295,14 @@ export function DiffEditor({
       {diff.conflicted && (
         <div class="conflict-bar">
           <strong>⚠️ {t(locale, 'mergeConflicts')} ({diff.conflicts.length})</strong>
+          <button
+            type="button"
+            class={mergeWorkbenchOpen ? 'btn-primary' : 'btn-secondary'}
+            style={{ height: '21px', fontSize: '11px', padding: '0 8px' }}
+            onClick={() => setMergeWorkbenchOpen((v) => !v)}
+          >
+            {mergeWorkbenchOpen ? (locale === 'zh-CN' ? '返回普通 Diff' : 'Back to Diff') : (locale === 'zh-CN' ? '⚖ 三栏合并工作台' : '⚖ 3-Way Merge')}
+          </button>
           {diff.conflicts.length > 0 && (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
               <button
@@ -1565,7 +1575,40 @@ export function DiffEditor({
       )}
 
       {/* Diff Editor Stage + Right-Edge Overview Ruler */}
-      {diff.isBinary ? (
+      {diff.conflicted && mergeWorkbenchOpen ? (
+        <MergeWorkbench
+          locale={locale}
+          fileName={fileName}
+          content={diff.modifiedContent}
+          saving={saving}
+          onSaveResolved={async (mergedContent, alsoStage) => {
+            setSaving(true);
+            try {
+              const wRes = await bridge.callTool<{ ok: boolean; error?: string }>('agy_fs_write_file', {
+                absPath,
+                content: mergedContent,
+                force: true,
+              });
+              if (!wRes?.ok) throw new Error(wRes?.error || '写入合并结果失败');
+              if (alsoStage) {
+                await bridge.callTool('agy_git_stage', { repoPath, relPaths: [relPath] });
+              }
+              setMergeWorkbenchOpen(false);
+              onToast(
+                locale === 'zh-CN' ? `已保存合并结果并暂存 ${fileName}` : `Saved & staged resolved ${fileName}`,
+                'success',
+              );
+              onMutated();
+              await loadDiff();
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : String(err), 'error');
+            } finally {
+              setSaving(false);
+            }
+          }}
+          onExit={() => setMergeWorkbenchOpen(false)}
+        />
+      ) : diff.isBinary ? (
         <div class="empty-editor">{t(locale, 'readOnlyBinary')}</div>
       ) : diff.tooLarge ? (
         <div class="empty-editor">

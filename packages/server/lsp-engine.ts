@@ -6,6 +6,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
   DefinitionLocation,
   EditorDiagnostic,
+  LspApplyActionResult,
+  LspCallHierarchyEntry,
+  LspCallHierarchyResult,
+  LspCodeActionItem,
+  LspCodeActionsResult,
   LspCompleteResult,
   LspCompletionItem,
   LspHoverResult,
@@ -727,7 +732,28 @@ class LspProcessClient {
           textDocument: {
             synchronization: { dynamicRegistration: false, didSave: true },
             definition: { linkSupport: true },
+            implementation: { linkSupport: true },
+            typeDefinition: { linkSupport: true },
             references: {},
+            callHierarchy: {},
+            codeAction: {
+              codeActionLiteralSupport: {
+                codeActionKind: {
+                  valueSet: [
+                    'quickfix',
+                    'refactor',
+                    'refactor.extract',
+                    'refactor.inline',
+                    'refactor.rewrite',
+                    'source',
+                    'source.organizeImports',
+                    'source.fixAll',
+                  ],
+                },
+              },
+              isPreferredSupport: true,
+              resolveSupport: { properties: ['edit'] },
+            },
             hover: { contentFormat: ['markdown', 'plaintext'] },
             signatureHelp: {
               signatureInformation: {
@@ -905,6 +931,7 @@ export class LspEngine {
   private customResolvers: Partial<Record<LspLangGroup, (workspaceRoot: string) => LspServerCandidate | null>>;
   private customInstaller?: LspEngineOptions['customInstaller'];
   private installingGroups = new Set<LspLangGroup>();
+  private cachedCodeActions = new Map<string, { raw: Record<string, unknown>; absPath: string; root: string; createdAt: number }>();
   private sweepTimer: ReturnType<typeof setInterval>;
 
   constructor(
@@ -1891,5 +1918,426 @@ export class LspEngine {
       totalEdits,
       files,
     };
+  }
+
+  async gotoImplementation(
+    absPath: string,
+    line1: number,
+    col1: number,
+    workspaceRoot?: string,
+    timeoutMs = 1500,
+  ): Promise<{ lspActive: boolean; locations: DefinitionLocation[] }> {
+    const real = assertWithinAllowedRoots(absPath, this.state.getAllAllowedRoots());
+    if (!this.isEnabled() || !getLangGroupForPath(real) || !this.isFileEligible(real)) {
+      return { lspActive: false, locations: [] };
+    }
+    const root = path.resolve(workspaceRoot || path.dirname(real));
+    const client = await this.getOrStartClient(real, root);
+    if (!client) return { lspActive: false, locations: [] };
+    try {
+      const uri = client.ensureDocOpen(real);
+      const raw = await client.request(
+        'textDocument/implementation',
+        { textDocument: { uri }, position: toLspPos(line1, col1) },
+        timeoutMs,
+      );
+      return { lspActive: true, locations: this.normalizeLocations(raw, root) };
+    } catch {
+      return { lspActive: false, locations: [] };
+    }
+  }
+
+  async gotoTypeDefinition(
+    absPath: string,
+    line1: number,
+    col1: number,
+    workspaceRoot?: string,
+    timeoutMs = 1500,
+  ): Promise<{ lspActive: boolean; locations: DefinitionLocation[] }> {
+    const real = assertWithinAllowedRoots(absPath, this.state.getAllAllowedRoots());
+    if (!this.isEnabled() || !getLangGroupForPath(real) || !this.isFileEligible(real)) {
+      return { lspActive: false, locations: [] };
+    }
+    const root = path.resolve(workspaceRoot || path.dirname(real));
+    const client = await this.getOrStartClient(real, root);
+    if (!client) return { lspActive: false, locations: [] };
+    try {
+      const uri = client.ensureDocOpen(real);
+      const raw = await client.request(
+        'textDocument/typeDefinition',
+        { textDocument: { uri }, position: toLspPos(line1, col1) },
+        timeoutMs,
+      );
+      return { lspActive: true, locations: this.normalizeLocations(raw, root) };
+    } catch {
+      return { lspActive: false, locations: [] };
+    }
+  }
+
+  async getCodeActions(
+    absPath: string,
+    startLine1: number,
+    startCol1: number,
+    endLine1: number,
+    endCol1: number,
+    workspaceRoot?: string,
+    timeoutMs = 2000,
+  ): Promise<LspCodeActionsResult> {
+    const real = assertWithinAllowedRoots(absPath, this.state.getAllAllowedRoots());
+    if (!this.isEnabled() || !getLangGroupForPath(real) || !this.isFileEligible(real)) {
+      return { lspActive: false, actions: [] };
+    }
+    const root = path.resolve(workspaceRoot || path.dirname(real));
+    const client = await this.getOrStartClient(real, root);
+    if (!client) return { lspActive: false, actions: [] };
+
+    try {
+      const uri = client.ensureDocOpen(real);
+      const sPos = toLspPos(startLine1, startCol1);
+      const ePos = toLspPos(endLine1, endCol1);
+      const diags = client.getDiagnostics(real).filter((d) => {
+        const dStart = d.line;
+        const dEnd = d.endLine ?? d.line;
+        return dEnd >= startLine1 && dStart <= endLine1;
+      });
+      const lspDiags = diags.map((d) => ({
+        range: {
+          start: toLspPos(d.line, d.col),
+          end: toLspPos(d.endLine ?? d.line, d.endCol ?? d.col + 1),
+        },
+        severity: d.severity === 'error' ? 1 : d.severity === 'warning' ? 2 : 3,
+        source: d.source,
+        message: d.message,
+      }));
+      const raw = (await client.request(
+        'textDocument/codeAction',
+        {
+          textDocument: { uri },
+          range: { start: sPos, end: ePos },
+          context: { diagnostics: lspDiags, triggerKind: 1 },
+        },
+        timeoutMs,
+      )) as Array<Record<string, unknown>> | null;
+
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return { lspActive: true, actions: [] };
+      }
+
+      // Evict stale cache entries
+      const now = Date.now();
+      for (const [k, v] of this.cachedCodeActions.entries()) {
+        if (now - v.createdAt > 5 * 60 * 1000) this.cachedCodeActions.delete(k);
+      }
+
+      const actions: LspCodeActionItem[] = [];
+      for (let i = 0; i < Math.min(raw.length, 24); i++) {
+        const item = raw[i];
+        if (!item || typeof item !== 'object') continue;
+        const title = typeof item.title === 'string' ? item.title.trim() : '';
+        if (!title) continue;
+        const hasEdit = Boolean(item.edit);
+        const hasCommand = Boolean(item.command);
+        // Plain Command object has `command: string` (instead of CodeAction object)
+        const isDirectCommand = typeof item.command === 'string';
+        const id = `ca_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+        this.cachedCodeActions.set(id, { raw: item, absPath: real, root, createdAt: now });
+        actions.push({
+          id,
+          title: title.slice(0, 140),
+          kind: typeof item.kind === 'string' ? item.kind : undefined,
+          isPreferred: Boolean(item.isPreferred),
+          hasEdit,
+          hasCommand: hasCommand || isDirectCommand,
+        });
+      }
+      while (this.cachedCodeActions.size > 80) {
+        const oldest = this.cachedCodeActions.keys().next().value;
+        if (!oldest) break;
+        this.cachedCodeActions.delete(oldest);
+      }
+      return { lspActive: true, actions };
+    } catch {
+      return { lspActive: false, actions: [] };
+    }
+  }
+
+  async applyCodeAction(
+    absPath: string,
+    actionId: string,
+    workspaceRoot?: string,
+    timeoutMs = 4000,
+  ): Promise<LspApplyActionResult> {
+    const real = assertWithinAllowedRoots(absPath, this.state.getAllAllowedRoots());
+    const cached = this.cachedCodeActions.get(actionId);
+    if (!cached) {
+      return { ok: false, totalFiles: 0, totalEdits: 0, files: [], error: '该代码操作已过期，请重新触发 ⌘.' };
+    }
+    const root = path.resolve(workspaceRoot || cached.root || path.dirname(real));
+    const client = await this.getOrStartClient(real, root);
+    if (!client) {
+      return { ok: false, totalFiles: 0, totalEdits: 0, files: [], error: '语言服务器未就绪' };
+    }
+
+    let actionObj = cached.raw;
+    const title = typeof actionObj.title === 'string' ? actionObj.title : 'Code Action';
+
+    // Resolve lazy CodeAction edit if needed
+    if (!actionObj.edit && typeof actionObj.command !== 'string') {
+      try {
+        const resolved = (await client.request('codeAction/resolve', actionObj, timeoutMs)) as Record<string, unknown> | null;
+        if (resolved && typeof resolved === 'object') {
+          actionObj = resolved;
+        }
+      } catch {
+        // Server may not support codeAction/resolve
+      }
+    }
+
+    const edit = actionObj.edit as LspWorkspaceEdit | undefined;
+    let appliedFiles: LspRenameFileChange[] = [];
+    let updatedContent: string | undefined;
+
+    if (edit) {
+      const editsByUri = new Map<string, LspTextEdit[]>();
+      if (edit.changes) {
+        for (const [uri, list] of Object.entries(edit.changes)) {
+          if (Array.isArray(list) && list.length > 0) {
+            editsByUri.set(uri, [...(editsByUri.get(uri) ?? []), ...list]);
+          }
+        }
+      }
+      if (Array.isArray(edit.documentChanges)) {
+        for (const dc of edit.documentChanges) {
+          if (dc?.textDocument?.uri && Array.isArray(dc.edits) && dc.edits.length > 0) {
+            editsByUri.set(dc.textDocument.uri, [...(editsByUri.get(dc.textDocument.uri) ?? []), ...dc.edits]);
+          }
+        }
+      }
+
+      const allowedRoots = this.state.getAllAllowedRoots();
+      const planned: Array<{ absPath: string; relPath: string; nextContent: string; editCount: number }> = [];
+      for (const [uri, textEdits] of editsByUri.entries()) {
+        const rawTarget = uriToAbsPath(uri);
+        if (!rawTarget) {
+          return { ok: false, title, totalFiles: 0, totalEdits: 0, files: [], error: `非法目标 URI: ${uri}` };
+        }
+        let validatedTarget: string;
+        try {
+          validatedTarget = assertWithinAllowedRoots(rawTarget, allowedRoots);
+        } catch (err) {
+          return {
+            ok: false,
+            title,
+            totalFiles: 0,
+            totalEdits: 0,
+            files: [],
+            error: `安全拦截：拒绝修改工作区外文件 (${rawTarget}): ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+        if (hasNodeModulesSegment(validatedTarget)) {
+          return {
+            ok: false,
+            title,
+            totalFiles: 0,
+            totalEdits: 0,
+            files: [],
+            error: `安全拦截：禁止修改 node_modules 内文件 (${validatedTarget})`,
+          };
+        }
+
+        const original = fs.readFileSync(validatedTarget, 'utf8');
+        const lines: string[] = [];
+        const lineStarts: number[] = [];
+        let scanIdx = 0;
+        while (scanIdx <= original.length) {
+          lineStarts.push(scanIdx);
+          const nl = original.indexOf('\n', scanIdx);
+          if (nl === -1) {
+            lines.push(original.slice(scanIdx).replace(/\r$/, ''));
+            break;
+          }
+          const rawLine = original.slice(scanIdx, nl);
+          lines.push(rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine);
+          scanIdx = nl + 1;
+        }
+        const posToOffset = (pos: LspPosition) => {
+          const ln = Math.max(0, Math.min(lines.length - 1, pos.line));
+          const ch = Math.max(0, Math.min(lines[ln].length, pos.character));
+          return lineStarts[ln] + ch;
+        };
+        const sortedEdits = [...textEdits].sort((a, b) => {
+          const dl = b.range.start.line - a.range.start.line;
+          return dl !== 0 ? dl : b.range.start.character - a.range.start.character;
+        });
+        let nextContent = original;
+        for (const te of sortedEdits) {
+          const sOff = posToOffset(te.range.start);
+          const eOff = Math.max(sOff, posToOffset(te.range.end));
+          nextContent = nextContent.slice(0, sOff) + te.newText + nextContent.slice(eOff);
+        }
+        const relPath = path.relative(root, validatedTarget).replace(/\\/g, '/');
+        planned.push({
+          absPath: validatedTarget,
+          relPath: relPath.startsWith('..') ? path.basename(validatedTarget) : relPath,
+          nextContent,
+          editCount: textEdits.length,
+        });
+      }
+
+      for (const p of planned) {
+        fs.writeFileSync(p.absPath, p.nextContent, 'utf8');
+        this.state.clearDraft(p.absPath);
+        client.syncDoc('change', p.absPath, p.nextContent);
+        client.syncDoc('save', p.absPath, p.nextContent);
+        if (p.absPath === real) updatedContent = p.nextContent;
+      }
+      appliedFiles = planned.map((p) => ({ absPath: p.absPath, relPath: p.relPath, editCount: p.editCount }));
+    }
+
+    // Execute accompanying LSP command if present
+    const cmdObj =
+      typeof actionObj.command === 'string'
+        ? { command: actionObj.command, arguments: actionObj.arguments }
+        : (actionObj.command as { command?: string; arguments?: unknown[] } | undefined);
+    if (cmdObj && typeof cmdObj.command === 'string') {
+      try {
+        await client.request(
+          'workspace/executeCommand',
+          { command: cmdObj.command, arguments: Array.isArray(cmdObj.arguments) ? cmdObj.arguments : [] },
+          timeoutMs,
+        );
+      } catch {
+        if (appliedFiles.length === 0) {
+          return {
+            ok: false,
+            title,
+            totalFiles: 0,
+            totalEdits: 0,
+            files: [],
+            error: `语言服务器未支持直接执行该命令 (${cmdObj.command})`,
+          };
+        }
+      }
+    }
+
+    const totalEdits = appliedFiles.reduce((s, f) => s + f.editCount, 0);
+    return {
+      ok: true,
+      title,
+      totalFiles: appliedFiles.length,
+      totalEdits,
+      files: appliedFiles,
+      updatedContent,
+    };
+  }
+
+  async getCallHierarchy(
+    absPath: string,
+    line1: number,
+    col1: number,
+    direction: 'incoming' | 'outgoing' = 'incoming',
+    workspaceRoot?: string,
+    timeoutMs = 2500,
+  ): Promise<LspCallHierarchyResult> {
+    const real = assertWithinAllowedRoots(absPath, this.state.getAllAllowedRoots());
+    if (!this.isEnabled() || !getLangGroupForPath(real) || !this.isFileEligible(real)) {
+      return { lspActive: false, direction, items: [] };
+    }
+    const root = path.resolve(workspaceRoot || path.dirname(real));
+    const client = await this.getOrStartClient(real, root);
+    if (!client) return { lspActive: false, direction, items: [] };
+
+    const symKindName = (k: unknown): string => {
+      const map: Record<number, string> = {
+        5: 'class',
+        6: 'method',
+        7: 'property',
+        9: 'constructor',
+        11: 'interface',
+        12: 'function',
+        13: 'variable',
+        14: 'constant',
+      };
+      return typeof k === 'number' ? (map[k] || 'symbol') : 'symbol';
+    };
+
+    const readLinePreview = (file: string, ln1: number): string => {
+      try {
+        const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+        return (lines[ln1 - 1] ?? '').trim().slice(0, 160);
+      } catch {
+        return '';
+      }
+    };
+
+    try {
+      const uri = client.ensureDocOpen(real);
+      const prepared = (await client.request(
+        'textDocument/prepareCallHierarchy',
+        { textDocument: { uri }, position: toLspPos(line1, col1) },
+        timeoutMs,
+      )) as Array<Record<string, unknown>> | null;
+
+      if (!Array.isArray(prepared) || prepared.length === 0) {
+        return { lspActive: true, direction, items: [] };
+      }
+
+      const rootItem = prepared[0];
+      const rootUri = typeof rootItem.uri === 'string' ? rootItem.uri : uri;
+      const rootAbs = uriToAbsPath(rootUri) || real;
+      const rootRange = (rootItem.selectionRange || rootItem.range) as LspRange | undefined;
+      const rootPos = rootRange ? fromLspPos(rootRange.start) : { line: line1, col: col1 };
+      const rootRel = path.relative(root, rootAbs).replace(/\\/g, '/');
+
+      const method = direction === 'incoming' ? 'callHierarchy/incomingCalls' : 'callHierarchy/outgoingCalls';
+      const rawCalls = (await client.request(method, { item: rootItem }, timeoutMs)) as Array<Record<string, unknown>> | null;
+
+      const items: LspCallHierarchyEntry[] = [];
+      if (Array.isArray(rawCalls)) {
+        for (const call of rawCalls.slice(0, 60)) {
+          const target = (direction === 'incoming' ? call.from : call.to) as Record<string, unknown> | undefined;
+          if (!target || typeof target.uri !== 'string') continue;
+          const targetAbs = uriToAbsPath(target.uri);
+          if (!targetAbs) continue;
+          const selRange = (target.selectionRange || target.range) as LspRange | undefined;
+          const pos = selRange ? fromLspPos(selRange.start) : { line: 1, col: 1 };
+          const rel = path.relative(root, targetAbs).replace(/\\/g, '/');
+          const fromRanges = Array.isArray(call.fromRanges) ? (call.fromRanges as LspRange[]) : [];
+          const siteFile = direction === 'incoming' ? targetAbs : rootAbs;
+          const callSites = fromRanges.slice(0, 5).map((r) => {
+            const p = fromLspPos(r.start);
+            return { line: p.line, col: p.col, preview: readLinePreview(siteFile, p.line) };
+          });
+          items.push({
+            name: typeof target.name === 'string' ? target.name : path.basename(targetAbs),
+            kind: symKindName(target.kind),
+            detail: typeof target.detail === 'string' ? target.detail : undefined,
+            absPath: targetAbs,
+            relPath: rel.startsWith('..') ? path.basename(targetAbs) : rel,
+            line: pos.line,
+            col: pos.col,
+            preview: readLinePreview(targetAbs, pos.line),
+            callSites,
+          });
+        }
+      }
+
+      return {
+        lspActive: true,
+        direction,
+        root: {
+          name: typeof rootItem.name === 'string' ? rootItem.name : '',
+          kind: symKindName(rootItem.kind),
+          detail: typeof rootItem.detail === 'string' ? rootItem.detail : undefined,
+          absPath: rootAbs,
+          relPath: rootRel.startsWith('..') ? path.basename(rootAbs) : rootRel,
+          line: rootPos.line,
+          col: rootPos.col,
+        },
+        items,
+      };
+    } catch {
+      return { lspActive: false, direction, items: [] };
+    }
   }
 }

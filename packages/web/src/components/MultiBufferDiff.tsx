@@ -153,6 +153,7 @@ export function MultiBufferDiff({
   const [mode, setMode] = useState<MultiBufferMode>(initialMode);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [cards, setCards] = useState<Record<string, LoadedCardData>>({});
+  const [acceptedHunks, setAcceptedHunks] = useState<Set<string>>(() => new Set());
   const [refreshTick, setRefreshTick] = useState(0);
   const [busy, setBusy] = useState(false);
 
@@ -513,6 +514,45 @@ export function MultiBufferDiff({
     });
   };
 
+  const hunkReviewSummary = useMemo(() => {
+    const allIds: string[] = [];
+    for (const f of files) {
+      const hunks = cards[f.absPath]?.diff?.hunks || [];
+      for (const h of hunks) {
+        allIds.push(`${f.absPath}#${h.index}`);
+      }
+    }
+    const done = allIds.filter((id) => acceptedHunks.has(id)).length;
+    return { total: allIds.length, done, allIds };
+  }, [files, cards, acceptedHunks]);
+
+  const scrollToNextUnreviewedHunk = (overrideAccepted?: Set<string>) => {
+    const setToUse = overrideAccepted ?? acceptedHunks;
+    const nextId = hunkReviewSummary.allIds.find((id) => !setToUse.has(id));
+    if (!nextId) {
+      if (hunkReviewSummary.total > 0) {
+        onToast(`🎉 全部 ${hunkReviewSummary.total} 个变更块已审阅完成！`, 'success');
+      }
+      return;
+    }
+    const el = document.querySelector(`[data-mb-hunk-id="${CSS.escape(nextId)}"]`) as HTMLElement | null;
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  const handleAcceptHunk = (f: TargetFileItem, hunkIdx: number) => {
+    const id = `${f.absPath}#${hunkIdx}`;
+    const next = new Set(acceptedHunks);
+    next.add(id);
+    setAcceptedHunks(next);
+    const fileHunks = cards[f.absPath]?.diff?.hunks || [];
+    if (fileHunks.length > 0 && fileHunks.every((h) => next.has(`${f.absPath}#${h.index}`))) {
+      if (!viewedPaths.has(f.absPath)) onToggleViewed(f.absPath);
+    }
+    scrollToNextUnreviewedHunk(next);
+  };
+
   return (
     <div class="mb-root">
       <div class="mb-toolbar">
@@ -542,9 +582,29 @@ export function MultiBufferDiff({
           <span class="mb-stat-add">+{stats.added}</span>
           <span class="mb-stat-del">-{stats.removed}</span>
           <span>已阅 {stats.viewed}/{stats.total}</span>
+          {hunkReviewSummary.total > 0 && (
+            <span class="mb-review-progress">
+              <span class="mb-review-bar">
+                <span
+                  class="mb-review-fill"
+                  style={{ width: `${Math.round((hunkReviewSummary.done / hunkReviewSummary.total) * 100)}%` }}
+                />
+              </span>
+              <span>已审块 {hunkReviewSummary.done}/{hunkReviewSummary.total}</span>
+            </span>
+          )}
         </div>
 
         <div class="mb-actions">
+          {hunkReviewSummary.total > 0 && (
+            <button
+              class="btn-primary"
+              style={{ height: '23px', fontSize: '11px' }}
+              onClick={() => scrollToNextUnreviewedHunk()}
+            >
+              ↓ 下一未审块
+            </button>
+          )}
           <button
             class="btn-secondary"
             style={{ height: '23px', fontSize: '11px' }}
@@ -677,11 +737,23 @@ export function MultiBufferDiff({
                         )}
                       </div>
                     ) : hunks.length > 0 ? (
-                      hunks.map((h) => (
-                        <div key={h.index} class="mb-hunk">
+                      hunks.map((h) => {
+                        const hunkId = `${f.absPath}#${h.index}`;
+                        const isAccepted = acceptedHunks.has(hunkId);
+                        return (
+                        <div key={h.index} data-mb-hunk-id={hunkId} class={`mb-hunk ${isAccepted ? 'accepted' : ''}`}>
                           <div class="mb-hunk-header">
-                            <span class="mb-hunk-range">{h.header}</span>
+                            <span class="mb-hunk-range">
+                              {isAccepted && <span style={{ color: 'var(--success)', marginRight: '5px' }}>✓</span>}
+                              {h.header}
+                            </span>
                             <div class="mb-hunk-actions">
+                              <button
+                                class={`mb-accept-btn ${isAccepted ? 'done' : ''}`}
+                                onClick={() => handleAcceptHunk(f, h.index)}
+                              >
+                                {isAccepted ? '✓ 已保留' : '✓ 保留'}
+                              </button>
                               {f.repoPath && (
                                 f.stagedOnly ? (
                                   <button
@@ -705,7 +777,7 @@ export function MultiBufferDiff({
                                       style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
                                       onClick={() => void handleHunkAction(f, h.index, 'revert')}
                                     >
-                                      还原块
+                                      ✕ 撤回
                                     </button>
                                   </>
                                 )
@@ -725,7 +797,8 @@ export function MultiBufferDiff({
                           </div>
                           <div class="mb-hunk-lines">{renderHunkRows(h)}</div>
                         </div>
-                      ))
+                        );
+                      })
                     ) : card.previewLines ? (
                       <div class="mb-hunk">
                         <div class="mb-hunk-header">

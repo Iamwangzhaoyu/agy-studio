@@ -29,8 +29,10 @@ import {
 } from './components/BottomPanelTabs';
 import { CodeEditor } from './components/CodeEditor';
 import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
+import { ContextCartDrawer } from './components/ContextCartDrawer';
 import { DiffEditor } from './components/DiffEditor';
 import { EditorTabs, type OpenEditorTab } from './components/EditorTabs';
+import { EmptyWorkspaceDashboard } from './components/EmptyWorkspaceDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
@@ -191,14 +193,33 @@ export function App(): JSX.Element {
   const [aiItems, setAiItems] = useState<import('@shared/types').AgentActivityItem[]>([]);
   const [followAi, setFollowAi] = useState(false);
   const [contextPills, setContextPills] = useState<Array<{ label: string; text: string }>>([]);
+  const [contextCartOpen, setContextCartOpen] = useState(false);
+  const [terminalLatestError, setTerminalLatestError] = useState<{ label: string; text: string } | null>(null);
+  const [pinnedScriptsByProject, setPinnedScriptsByProject] = useState<Record<string, import('@shared/types').ProjectScriptItem[]>>(() => {
+    try {
+      const raw = localStorage.getItem('agy_pinned_scripts_v1');
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  });
   const [defPicker, setDefPicker] = useState<{
     symbol?: string;
-    mode: 'definition' | 'references';
+    mode: 'definition' | 'references' | 'implementation' | 'typeDefinition';
     x: number;
     y: number;
     selectedIdx: number;
     locations: import('@shared/types').DefinitionLocation[];
   } | null>(null);
+  const [mruSwitcher, setMruSwitcher] = useState<{
+    open: boolean;
+    pane: PaneId;
+    items: OpenEditorTab[];
+    selectedIdx: number;
+  } | null>(null);
+  const mruSwitcherRef = useRef(mruSwitcher);
+  mruSwitcherRef.current = mruSwitcher;
   const mruPathsByProjectRef = useRef<Record<string, string[]>>({});
   const restoredSessionsRef = useRef<Set<string>>(new Set());
   const sessionSaveTimerRef = useRef<number | null>(null);
@@ -1103,6 +1124,51 @@ export function App(): JSX.Element {
         }
       }
 
+      if (mod && !e.shiftKey && !e.altKey && /^Digit[1-9]$/.test(e.code) && activeProject) {
+        const idx = Number(e.code.slice(5)) - 1;
+        const pane = currentRuntime.focusedPane;
+        const list = pane === 'secondary' ? currentRuntime.splitTabs : currentRuntime.tabs;
+        if (list.length > 0) {
+          e.preventDefault();
+          const targetTab = idx === 8 ? list[list.length - 1] : list[Math.min(idx, list.length - 1)];
+          if (targetTab) {
+            updateProjectRuntime(activeProject.id, (cur) =>
+              pane === 'secondary'
+                ? { ...cur, splitActiveTabKey: targetTab.key }
+                : { ...cur, activeTabKey: targetTab.key },
+            );
+          }
+          return;
+        }
+      }
+
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab' && activeProject) {
+        const pane = currentRuntime.focusedPane;
+        const list = pane === 'secondary' ? currentRuntime.splitTabs : currentRuntime.tabs;
+        if (list.length > 1) {
+          e.preventDefault();
+          const curSw = mruSwitcherRef.current;
+          if (curSw && curSw.open && curSw.items.length > 0) {
+            const step = e.shiftKey ? -1 : 1;
+            const nextIdx = (curSw.selectedIdx + step + curSw.items.length) % curSw.items.length;
+            setMruSwitcher({ ...curSw, selectedIdx: nextIdx });
+          } else {
+            const mruList = mruPathsByProjectRef.current[activeProject.id] || [];
+            const activeKey = pane === 'secondary' ? currentRuntime.splitActiveTabKey : currentRuntime.activeTabKey;
+            const sorted = [...list].sort((a, b) => {
+              if (a.key === activeKey) return -1;
+              if (b.key === activeKey) return 1;
+              const ia = mruList.indexOf(a.absPath);
+              const ib = mruList.indexOf(b.absPath);
+              return (ia === -1 ? 9999 : ia) - (ib === -1 ? 9999 : ib);
+            });
+            const startIdx = e.shiftKey ? sorted.length - 1 : 1;
+            setMruSwitcher({ open: true, pane, items: sorted, selectedIdx: startIdx % sorted.length });
+          }
+          return;
+        }
+      }
+
       if (mod && (e.key === '\\' || e.code === 'Backslash') && terminalOpen && activeTermGroupId) {
         e.preventDefault();
         const grp = terminalGroupsRef.current.find((g) => g.id === activeTermGroupId);
@@ -1550,7 +1616,7 @@ export function App(): JSX.Element {
     }
   };
 
-  const handleFindReferences = async (
+    const handleFindReferences = async (
     absPath: string,
     line: number,
     col: number,
@@ -1590,6 +1656,77 @@ export function App(): JSX.Element {
           queryPreset: { query: word.trim(), nonce: Date.now() },
         }));
       }
+    }
+  };
+
+  // Commit Ctrl+Tab MRU switcher when Control key is released
+  useEffect(() => {
+    if (!mruSwitcher?.open) return;
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Control') {
+        const cur = mruSwitcherRef.current;
+        setMruSwitcher(null);
+        if (cur && activeProject) {
+          const picked = cur.items[cur.selectedIdx];
+          if (picked) {
+            updateProjectRuntime(activeProject.id, (rt) =>
+              cur.pane === 'secondary'
+                ? { ...rt, splitActiveTabKey: picked.key }
+                : { ...rt, activeTabKey: picked.key },
+            );
+          }
+        }
+      }
+    };
+    const onBlur = () => setMruSwitcher(null);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [mruSwitcher?.open, activeProject?.id]);
+
+  const handleGotoLspTarget = async (
+    kind: 'implementation' | 'typeDefinition',
+    absPath: string,
+    line: number,
+    col: number,
+    repoPath?: string,
+    repoColor?: string,
+    anchor?: { x: number; y: number },
+  ) => {
+    if (!activeProject) return;
+    const tool = kind === 'implementation' ? 'agy_lsp_goto_implementation' : 'agy_lsp_goto_type_definition';
+    try {
+      const res = await bridge.callTool<import('@shared/types').DefinitionResult>(tool, {
+        absPath,
+        line,
+        col,
+        workspaceRoot: repoPath,
+      });
+      const locs = res.locations || [];
+      if (locs.length === 0) {
+        showToast(kind === 'implementation' ? '未找到该符号的实现位置' : '未找到该符号的类型定义', 'info');
+        return;
+      }
+      if (locs.length === 1) {
+        const target = locs[0];
+        const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(target.absPath, r.repo.path))?.repo;
+        pushNavHistory({
+          projectId: activeProject.id,
+          absPath: target.absPath,
+          line: target.line,
+          repoPath: matchedRepo?.path ?? repoPath,
+          repoColor: matchedRepo?.color ?? repoColor,
+        });
+        handleOpenFile(target.absPath, matchedRepo?.path ?? repoPath, matchedRepo?.color ?? repoColor, target.line, undefined, undefined, false, target.col);
+        return;
+      }
+      const pos = computePeekAnchor(anchor);
+      setDefPicker({ mode: kind, x: pos.x, y: pos.y, selectedIdx: 0, locations: locs });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
     }
   };
 
@@ -2559,20 +2696,27 @@ export function App(): JSX.Element {
         )}
 
         {!activeTab ? (
-          <div class="empty-editor">
-            <div style={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
-              {activeProject.name}
-            </div>
-            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center' }}>
-              <span><span class="kbd">{fmtShortcut('⌘P')}</span> 快速打开</span>
-              <span><span class="kbd">{fmtShortcut('⌘⇧F')}</span> 全局搜索</span>
-              <span><span class="kbd">{fmtShortcut('⌘L')}</span> 引用选区</span>
-              <span><span class="kbd">{fmtShortcut('⌘B')}</span> 折叠侧栏</span>
-            </div>
-            <div style={{ fontSize: '11.5px', opacity: 0.7 }}>
-              提示：可将左侧文件直接拖拽到此处左/右/上/下边缘实现自定义横/竖分屏，或从系统拖入任意文件直接预览
-            </div>
-          </div>
+          <EmptyWorkspaceDashboard
+            locale={locale}
+            project={activeProject}
+            snapshot={currentRuntime.snapshot}
+            mruPaths={mruPathsByProjectRef.current[activeProject.id] || []}
+            onOpenFile={(abs) => {
+              const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
+              handleOpenFile(abs, matchedRepo?.path, matchedRepo?.color, undefined, pane, undefined, false);
+            }}
+            onOpenDiff={(file, mode) => handleOpenDiff(file, mode)}
+            onOpenQuickOpen={() => {
+              setQuickOpenPrefix('');
+              setQuickOpenVisible(true);
+            }}
+            onOpenSearch={() => {
+              setSidebarCollapsed(false);
+              updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }));
+            }}
+            onOpenMultiBuffer={() => openMultiBufferTab('working')}
+            onToggleTerminal={() => void handleToggleTerminalPanel()}
+          />
         ) : activeTab.kind === 'external-file' && activeTab.externalFile ? (
           <ErrorBoundary name="文件预览器">
             <UniversalPreview
@@ -2740,6 +2884,16 @@ export function App(): JSX.Element {
               onFindReferences={(line, col, word, anchor) =>
                 void handleFindReferences(activeTab.absPath, line, col, word, activeTab.repoPath, anchor)
               }
+              onGotoImplementation={(line, col, anchor) =>
+                void handleGotoLspTarget('implementation', activeTab.absPath, line, col, activeTab.repoPath, activeTab.repoColor, anchor)
+              }
+              onGotoTypeDefinition={(line, col, anchor) =>
+                void handleGotoLspTarget('typeDefinition', activeTab.absPath, line, col, activeTab.repoPath, activeTab.repoColor, anchor)
+              }
+              onOpenLocation={(targetAbs, line, col) => {
+                const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(targetAbs, r.repo.path))?.repo;
+                handleOpenFile(targetAbs, matchedRepo?.path ?? activeTab.repoPath, matchedRepo?.color ?? activeTab.repoColor, line, pane, undefined, false, col);
+              }}
               onLspStatusChange={setLspStatus}
               onRenameFilesMutated={() => {
                 void refreshProjectSnapshot(activeProject.id);
@@ -3097,6 +3251,23 @@ export function App(): JSX.Element {
                     revealSignal={revealSignal}
                     aiItems={aiItems}
                     onRunScript={(sc) => void handleRunScript(sc)}
+                    pinnedScriptKeys={(pinnedScriptsByProject[activeProject.id] || []).map((s) => `${s.cwd}:${s.source}:${s.name}`)}
+                    onTogglePinScript={(sc) => {
+                      const key = `${sc.cwd}:${sc.source}:${sc.name}`;
+                      setPinnedScriptsByProject((prev) => {
+                        const cur = prev[activeProject.id] || [];
+                        const exists = cur.some((s) => `${s.cwd}:${s.source}:${s.name}` === key);
+                        const nextList = exists
+                          ? cur.filter((s) => `${s.cwd}:${s.source}:${s.name}` !== key)
+                          : [...cur, sc].slice(0, 6);
+                        const nextAll = { ...prev, [activeProject.id]: nextList };
+                        try {
+                          localStorage.setItem('agy_pinned_scripts_v1', JSON.stringify(nextAll));
+                        } catch {}
+                        showToast(exists ? `已取消置顶脚本 "${sc.name}"` : `已将 "${sc.name}" 置顶到状态栏`, 'info');
+                        return nextAll;
+                      });
+                    }}
                     onOpenFile={(abs, rp, color, opts) =>
                       handleOpenFile(abs, rp, color, undefined, undefined, undefined, opts?.preview)
                     }
@@ -3215,6 +3386,7 @@ export function App(): JSX.Element {
                       });
                     }}
                     onOpenMultiBuffer={openMultiBufferTab}
+                    onOpenWorktreeAsProject={(dirPath) => void submitFolderPath(dirPath, 'new-project')}
                     onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
                     onRefresh={() => refreshProjectSnapshot(activeProject.id, true)}
                     onFilesMutated={triggerReloadOpenEditors}
@@ -3396,6 +3568,7 @@ export function App(): JSX.Element {
                     );
                   }}
                   onAskAi={(prompt) => void handleAskAiPrompt(prompt)}
+                  onLatestErrorChange={setTerminalLatestError}
                   onOpenFile={(absPath, line, col) => {
                     const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
                     handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
@@ -3427,6 +3600,26 @@ export function App(): JSX.Element {
         editorConfigIndent={Boolean(focusedTab?.kind === 'edit' && editorConfigIndent?.fromEditorConfig)}
         wordWrap={settings.wordWrap}
         contextPills={contextPills}
+        pinnedScripts={activeProject ? (pinnedScriptsByProject[activeProject.id] || []) : []}
+        onRunPinnedScript={(sc) => void handleRunScript(sc)}
+        onUnpinScript={(sc) => {
+          if (!activeProject) return;
+          const key = `${sc.cwd}:${sc.source}:${sc.name}`;
+          setPinnedScriptsByProject((prev) => {
+            const nextList = (prev[activeProject.id] || []).filter((s) => `${s.cwd}:${s.source}:${s.name}` !== key);
+            const nextAll = { ...prev, [activeProject.id]: nextList };
+            try {
+              localStorage.setItem('agy_pinned_scripts_v1', JSON.stringify(nextAll));
+            } catch {}
+            return nextAll;
+          });
+        }}
+        onOpenContextCart={() => setContextCartOpen(true)}
+        onOpenBranchPanel={() => {
+          if (!activeProject) return;
+          setSidebarCollapsed(false);
+          updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'changes' }));
+        }}
         onToggleProblems={() => openBottomTab('problems')}
         onJumpLine={() => {
           if (activeProject) {
@@ -3513,11 +3706,19 @@ export function App(): JSX.Element {
           commands={[
             { id: 'save-all', label: '全部保存 (Save All)', shortcut: fmtShortcut('⌥⌘S'), run: () => { setSaveAllNonce((n) => n + 1); showToast('已触发全部保存', 'success'); } },
             { id: 'format', label: '格式化当前文档 (Format Document)', shortcut: fmtShortcut('⇧⌥F'), run: () => setEditorAction({ type: 'format', nonce: Date.now() }) },
+            { id: 'quick-fix', label: '快速修复 / 自动导入 (Quick Fix)', shortcut: fmtShortcut('⌘.'), run: () => setEditorAction({ type: 'quickFix', nonce: Date.now() }) },
+            { id: 'peek-def', label: '原地预览定义 / 引用 (Peek Definition)', shortcut: '⌥F12', run: () => setEditorAction({ type: 'peekDef', nonce: Date.now() }) },
+            { id: 'call-hierarchy', label: '查看调用层级 (Call Hierarchy)', run: () => setEditorAction({ type: 'callHierarchy', nonce: Date.now() }) },
+            { id: 'find-local', label: '在当前文件中查找 (Find)', shortcut: fmtShortcut('⌘F'), run: () => setEditorAction({ type: 'find', nonce: Date.now() }) },
+            { id: 'replace-local', label: '在当前文件中查找替换 (Replace)', shortcut: fmtShortcut('⌥⌘F'), run: () => setEditorAction({ type: 'replace', nonce: Date.now() }) },
+            { id: 'bookmark-toggle', label: '切换当前行书签 (Toggle Bookmark)', shortcut: '⌥⌘K', run: () => setEditorAction({ type: 'toggleBookmark', nonce: Date.now() }) },
+            { id: 'bookmark-next', label: '跳至下一个书签 (Next Bookmark)', shortcut: '⌥⌘N', run: () => setEditorAction({ type: 'nextBookmark', nonce: Date.now() }) },
             { id: 'rename', label: '重命名符号 (Rename Symbol)', shortcut: 'F2', run: () => setEditorAction({ type: 'rename', nonce: Date.now() }) },
             { id: 'files', label: '显示文件资源管理器', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'files' })); } },
             { id: 'search', label: '全局搜索 (Search)', shortcut: fmtShortcut('⌘⇧F'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
             { id: 'changes', label: '源代码管理 (Git)', shortcut: fmtShortcut('⌘⇧G'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
             { id: 'multibuffer-diff', label: '打开瀑布流聚合 Diff (MultiBuffer)', run: () => openMultiBufferTab('working') },
+            { id: 'context-cart', label: '打开智能上下文装配篮 (Context Cart)', run: () => setContextCartOpen(true) },
             { id: 'sidebar', label: '折叠/展开侧边栏', shortcut: fmtShortcut('⌘B'), run: () => setSidebarCollapsed((v) => !v) },
             { id: 'term', label: '切换底部终端', shortcut: fmtShortcut('⌘`'), run: () => void handleToggleTerminalPanel() },
             { id: 'problems-panel', label: '切换问题面板 (Problems)', shortcut: fmtShortcut('⌘⇧M'), run: () => openBottomTab('problems') },
@@ -3627,7 +3828,13 @@ export function App(): JSX.Element {
           >
             <div class="peek-header">
               <span>
-                {defPicker.mode === 'references' ? '引用' : '定义'}
+                {defPicker.mode === 'references'
+                  ? '引用'
+                  : defPicker.mode === 'implementation'
+                    ? '实现'
+                    : defPicker.mode === 'typeDefinition'
+                      ? '类型定义'
+                      : '定义'}
                 {defPicker.symbol ? ` · ${defPicker.symbol}` : ''} ({defPicker.locations.length})
               </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -3696,6 +3903,43 @@ export function App(): JSX.Element {
                 </div>
               );
             })()}
+          </div>,
+          document.body,
+        )}
+
+      {mruSwitcher?.open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div class="mru-switcher-backdrop" onClick={() => setMruSwitcher(null)}>
+            <div class="mru-switcher-card" onClick={(e) => e.stopPropagation()}>
+              <div class="mru-switcher-header">
+                <span>切换标签页 (⌃Tab)</span>
+                <span class="kbd">松开 ⌃ 确认</span>
+              </div>
+              <div class="mru-switcher-list">
+                {mruSwitcher.items.map((tb, idx) => (
+                  <button
+                    key={tb.key}
+                    type="button"
+                    class={`mru-switcher-item ${idx === mruSwitcher.selectedIdx ? 'selected' : ''}`}
+                    onMouseEnter={() => setMruSwitcher((prev) => (prev ? { ...prev, selectedIdx: idx } : null))}
+                    onClick={() => {
+                      setMruSwitcher(null);
+                      if (activeProject) {
+                        updateProjectRuntime(activeProject.id, (rt) =>
+                          mruSwitcher.pane === 'secondary'
+                            ? { ...rt, splitActiveTabKey: tb.key }
+                            : { ...rt, activeTabKey: tb.key },
+                        );
+                      }
+                    }}
+                  >
+                    <span class="mru-switcher-name">{tb.fileName}</span>
+                    <span class="mru-switcher-path">{tb.relPath}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>,
           document.body,
         )}
@@ -3948,6 +4192,12 @@ export function App(): JSX.Element {
           { id: 'goto-line', group: 'nav', labelZh: '跳转到指定行', labelEn: 'Go to Line', keys: fmtShortcut('⌃G') },
           { id: 'save', group: 'editor', labelZh: '保存当前文件', labelEn: 'Save File', keys: fmtShortcut('⌘S') },
           { id: 'goto-def', group: 'editor', labelZh: '跳转到定义 / 引用', labelEn: 'Go to Definition / References', keys: 'F12 / ⌘Click' },
+          { id: 'peek-def', group: 'editor', labelZh: '原地悬浮预览定义', labelEn: 'Peek Definition Inline', keys: '⌥F12' },
+          { id: 'goto-impl', group: 'editor', labelZh: '跳转到接口实现', labelEn: 'Go to Implementation', keys: fmtShortcut('⌘F12') },
+          { id: 'quick-fix', group: 'editor', labelZh: '快速修复 / 自动导入', labelEn: 'Quick Fix / Auto Import', keys: fmtShortcut('⌘.') },
+          { id: 'find-local', group: 'editor', labelZh: '当前文件查找 / 替换', labelEn: 'Find / Replace in File', keys: `${fmtShortcut('⌘F')} / ${fmtShortcut('⌥⌘F')}` },
+          { id: 'bookmark', group: 'editor', labelZh: '切换 / 跳转行书签', labelEn: 'Toggle / Jump Bookmarks', keys: '⌥⌘K / ⌥⌘N' },
+          { id: 'tab-mru', group: 'nav', labelZh: 'MRU 快捷切换标签', labelEn: 'MRU Tab Switcher', keys: '⌃Tab / ⌘1-9' },
           { id: 'find-refs', group: 'editor', labelZh: '查找全部引用', labelEn: 'Find All References', keys: '⇧F12' },
           { id: 'rename', group: 'editor', labelZh: '重命名符号', labelEn: 'Rename Symbol', keys: 'F2' },
           { id: 'format', group: 'editor', labelZh: '格式化文档', labelEn: 'Format Document', keys: fmtShortcut('⌥⇧F') },
@@ -3963,6 +4213,72 @@ export function App(): JSX.Element {
           { id: 'zen', group: 'workbench', labelZh: '切换禅模式', labelEn: 'Toggle Zen Mode', keys: fmtShortcut('⌘K Z'), onTrigger: () => setZenMode((v) => !v) },
           { id: 'shortcuts', group: 'workbench', labelZh: '打开快捷键速查卡', labelEn: 'Keyboard Shortcuts', keys: fmtShortcut('⌘K ⌘S') },
         ] as ShortcutEntry[])}
+      />
+
+      <ContextCartDrawer
+        open={contextCartOpen}
+        locale={locale}
+        items={contextPills}
+        problemCount={Object.values(diagnosticsByFile).reduce((sum, g) => sum + g.diagnostics.length, 0)}
+        changeCount={(currentRuntime.snapshot?.repos || []).reduce((sum, r) => sum + r.changes.length + r.staged.length + r.conflicts.length, 0)}
+        hasTerminalError={Boolean(terminalLatestError)}
+        onAddDiffSummary={async () => {
+          if (!activeProject) return;
+          const repos = currentRuntime.snapshot?.repos || [];
+          const lines: string[] = [];
+          for (const r of repos) {
+            const total = r.changes.length + r.staged.length + r.conflicts.length;
+            if (total === 0) continue;
+            try {
+              const res = await bridge.callTool<{ markdown?: string }>('agy_git_ai_diff_summary', {
+                repoPath: r.repo.path,
+              });
+              if (res.markdown) lines.push(res.markdown);
+            } catch {
+              const fList = [...r.staged, ...r.changes].map((f) => `- ${f.relPath}`).join('\n');
+              lines.push(`Repo ${r.repo.name} (${r.repo.branch}):\n${fList}`);
+            }
+          }
+          if (lines.length === 0) {
+            showToast('当前工作区暂无未提交变更', 'info');
+            return;
+          }
+          await bridge.attachContextPill(`Working Diff (${activeProject.name})`, lines.join('\n\n'));
+          setContextPills(bridge.getContextPills());
+          showToast('已将当前工作区 Diff 摘要装入上下文篮', 'success');
+        }}
+        onAddProblems={() => {
+          const allDiags = Object.values(diagnosticsByFile).flatMap((g) =>
+            g.diagnostics.map((d) => `[${d.severity.toUpperCase()}] ${g.relPath}:${d.line}:${d.col} ${d.message}`),
+          );
+          if (allDiags.length === 0) {
+            showToast('当前无诊断问题', 'info');
+            return;
+          }
+          void bridge.attachContextPill(`Problems (${allDiags.length})`, allDiags.slice(0, 60).join('\n')).then(() => {
+            setContextPills(bridge.getContextPills());
+            showToast(`已装入 ${Math.min(60, allDiags.length)} 条诊断报错`, 'success');
+          });
+        }}
+        onAddTerminalError={() => {
+          if (!terminalLatestError) return;
+          void bridge.attachContextPill(terminalLatestError.label, terminalLatestError.text).then(() => {
+            setContextPills(bridge.getContextPills());
+            showToast('已装入终端末段报错日志', 'success');
+          });
+        }}
+        onRemoveItem={(label) => {
+          void bridge.removeContextPill(label);
+          setContextPills(bridge.getContextPills());
+        }}
+        onClearAll={() => {
+          void bridge.clearContextPills();
+          setContextPills([]);
+        }}
+        onSendCombined={async (prompt) => {
+          await handleAskAiPrompt(prompt);
+        }}
+        onClose={() => setContextCartOpen(false)}
       />
 
       {/* Custom In-App Confirmation Dialog (replaces blocked window.confirm) */}

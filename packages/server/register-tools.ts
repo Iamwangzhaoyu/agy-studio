@@ -2840,6 +2840,268 @@ export function registerAgyStudioCapabilities(
       }
     },
   );
+
+  // --- v2.0 Phase 1: LSP Quick Fix / Code Actions, Implementation, Type Definition, Call Hierarchy ---
+
+  mcp.registerTool(
+    'agy_lsp_goto_implementation',
+    {
+      description: 'Jump to implementations of a symbol via LSP',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.gotoImplementation(args.absPath, args.line, args.col, args.workspaceRoot, 2000);
+        return okResult({
+          locations: res.locations,
+          mode: 'implementation',
+          engine: res.lspActive ? 'lsp' : 'heuristic',
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_goto_type_definition',
+    {
+      description: 'Jump to type definition of a symbol via LSP',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.gotoTypeDefinition(args.absPath, args.line, args.col, args.workspaceRoot, 2000);
+        return okResult({
+          locations: res.locations,
+          mode: 'typeDefinition',
+          engine: res.lspActive ? 'lsp' : 'heuristic',
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_code_actions',
+    {
+      description: 'List available LSP Quick Fixes, Auto-Imports and Code Actions for a range',
+      inputSchema: {
+        absPath: z.string().min(1),
+        startLine: z.number().int().min(1),
+        startCol: z.number().int().min(1),
+        endLine: z.number().int().min(1).optional(),
+        endCol: z.number().int().min(1).optional(),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.getCodeActions(
+          args.absPath,
+          args.startLine,
+          args.startCol,
+          args.endLine ?? args.startLine,
+          args.endCol ?? args.startCol,
+          args.workspaceRoot,
+          2000,
+        );
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_apply_code_action',
+    {
+      description: 'Apply a cached LSP Code Action (Quick Fix / Auto-Import) with allowed-root security guard',
+      inputSchema: {
+        absPath: z.string().min(1),
+        actionId: z.string().min(1),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.applyCodeAction(args.absPath, args.actionId, args.workspaceRoot, 4000);
+        if (res.ok && res.totalFiles > 0) invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_lsp_call_hierarchy',
+    {
+      description: 'Query incoming or outgoing LSP call hierarchy for the symbol at (line, col)',
+      inputSchema: {
+        absPath: z.string().min(1),
+        line: z.number().int().min(1),
+        col: z.number().int().min(1),
+        direction: z.enum(['incoming', 'outgoing']).default('incoming'),
+        workspaceRoot: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await lsp.getCallHierarchy(
+          args.absPath,
+          args.line,
+          args.col,
+          args.direction,
+          args.workspaceRoot,
+          2500,
+        );
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // --- v2.0 Phase 4: Git Worktrees, Squash, Reword & Commit Draft ---
+
+  mcp.registerTool(
+    'agy_git_worktrees',
+    {
+      description: 'List Git worktrees for a repository',
+      inputSchema: { repoPath: z.string().min(1) },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const worktrees = await git.listWorktrees(args.repoPath);
+        return okResult({ worktrees });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_worktree_add',
+    {
+      description: 'Create a new linked Git worktree for parallel branch work',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        targetDir: z.string().min(1),
+        branch: z.string().min(1),
+        createBranch: z.boolean().default(false),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.addWorktree(args.repoPath, args.targetDir, args.branch, args.createBranch);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_worktree_remove',
+    {
+      description: 'Remove a linked Git worktree (never removes main worktree)',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        worktreePath: z.string().min(1),
+        force: z.boolean().default(false),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.removeWorktree(args.repoPath, args.worktreePath, args.force);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_squash',
+    {
+      description: 'Squash the most recent N local commits into one commit with a new message',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        count: z.number().int().min(2).max(20),
+        message: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.squashCommits(args.repoPath, args.count, args.message);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_reword',
+    {
+      description: 'Reword the latest commit message without staging unrelated changes',
+      inputSchema: {
+        repoPath: z.string().min(1),
+        message: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.rewordLatestCommit(args.repoPath, args.message);
+        invalidateWarmCache();
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_git_commit_draft',
+    {
+      description: 'Analyze staged or working diff to synthesize a Conventional Commit draft and PR summary',
+      inputSchema: { repoPath: z.string().min(1) },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await git.generateCommitDraft(args.repoPath);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
 }
 
 export async function rollbackAgentTurnFiles(

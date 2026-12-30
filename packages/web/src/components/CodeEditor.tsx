@@ -1,6 +1,6 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, foldGutter, indentOnInput } from '@codemirror/language';
-import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
+import { highlightSelectionMatches } from '@codemirror/search';
 import { Compartment, EditorState, Prec, Transaction } from '@codemirror/state';
 import {
   EditorView,
@@ -13,6 +13,8 @@ import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type {
+  DefinitionLocation,
+  DefinitionResult,
   EditorDiagnostic,
   EditorFeatureSettings,
   FileReadResult,
@@ -20,6 +22,10 @@ import type {
   FormatFileResult,
   GitBlameLineInfo,
   Locale,
+  LspApplyActionResult,
+  LspCallHierarchyResult,
+  LspCodeActionItem,
+  LspCodeActionsResult,
   LspHoverResult,
   LspRenameResult,
   LspSignatureHelpResult,
@@ -28,20 +34,25 @@ import type {
 import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { publishEditorCursor } from './StatusBar';
 import {
+  buildBookmarkExtension,
   buildCmdLinkHighlight,
+  buildColorSwatchExtension,
   buildCursorExtras,
   buildErrorLensExtension,
   buildGitBlameExtension,
   buildGitGutter,
   buildGlobalSearchHighlight,
   buildInternalDragGuard,
+  buildLocalFindHighlight,
   buildWhitespaceExtension,
   compileGlobalSearchRegex,
   dedupSelectedLines,
+  formatPickedColor,
   getLanguageExtension,
   getSearchPhrases,
   insertTurboConsoleLog,
   joinSelectedLines,
+  jumpBookmark,
   removeAllTurboLogs,
   runFoldAll,
   runUnfoldAll,
@@ -52,16 +63,20 @@ import {
   setGlobalSearchEffect,
   sortSelectedLines,
   sortSelectedLinesDesc,
+  toggleBookmarkAtLine,
   transformSelectionCase,
   type GlobalSearchHighlightSpec,
 } from '../extensions/cursorExtras';
+import { EditorFindBar } from './EditorFindBar';
+import { CallHierarchyModal, InlinePeekDrawer, QuickFixMenu } from './LspWidgets';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
-import { renderMarkdownSafe } from '../utils/markdown';
+import { extractMarkdownToc, renderMarkdownSafe, type MarkdownTocItem } from '../utils/markdown';
 import { fmtShortcut } from '../utils/platform';
 import { parseCsvRfc4180, type CsvParseResult } from '../utils/universalFilePreview';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon } from './Icons';
+import { JsonTreeView } from './JsonTreeView';
 
 const editorViewStateMap = new Map<string, { scrollTop: number; anchor: number; head: number }>();
 const LSP_SUPPORTED_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python']);
@@ -95,6 +110,9 @@ interface Props {
   onNavForward?: () => void;
   onGotoDefinition?: (line: number, col: number, anchor?: { x: number; y: number }) => void;
   onFindReferences?: (line: number, col: number, word: string, anchor?: { x: number; y: number }) => void;
+  onGotoImplementation?: (line: number, col: number, anchor?: { x: number; y: number }) => void;
+  onGotoTypeDefinition?: (line: number, col: number, anchor?: { x: number; y: number }) => void;
+  onOpenLocation?: (absPath: string, line: number, col?: number) => void;
   onLspStatusChange?: (status: { active: boolean; langGroup?: string }) => void;
   onRenameFilesMutated?: () => void;
   onDiagnosticsChange?: (absPath: string, relPath: string, diags: EditorDiagnostic[]) => void;
@@ -137,6 +155,9 @@ export function CodeEditor({
   onNavForward,
   onGotoDefinition,
   onFindReferences,
+  onGotoImplementation,
+  onGotoTypeDefinition,
+  onOpenLocation,
   onLspStatusChange,
   onRenameFilesMutated,
   onDiagnosticsChange,
@@ -271,6 +292,11 @@ export function CodeEditor({
   const [mdMode, setMdMode] = useState<'edit' | 'split' | 'preview'>('edit');
   const [imgPreviewMode, setImgPreviewMode] = useState(false);
   const [mdHtml, setMdHtml] = useState('');
+  const [mdToc, setMdToc] = useState<MarkdownTocItem[]>([]);
+  const [mdTocOpen, setMdTocOpen] = useState(false);
+  const [jsonTreeMode, setJsonTreeMode] = useState(false);
+  const [jsonTreeContent, setJsonTreeContent] = useState('');
+  const mdSyncLockRef = useRef<'editor' | 'preview' | null>(null);
   const [stickyScopes, setStickyScopes] = useState<Array<{ line: number; text: string }>>([]);
   const mdPreviewRef = useRef<HTMLDivElement>(null);
   const lastSaveAllNonceRef = useRef(saveAllNonce);
@@ -362,6 +388,31 @@ export function CodeEditor({
   onGotoDefRef.current = onGotoDefinition;
   const onFindRefsRef = useRef(onFindReferences);
   onFindRefsRef.current = onFindReferences;
+  const onGotoImplRef = useRef(onGotoImplementation);
+  onGotoImplRef.current = onGotoImplementation;
+  const onGotoTypeDefRef = useRef(onGotoTypeDefinition);
+  onGotoTypeDefRef.current = onGotoTypeDefinition;
+  const onOpenLocationRef = useRef(onOpenLocation);
+  onOpenLocationRef.current = onOpenLocation;
+
+  // v2.0 Phase 1: Custom Floating Find Bar, Bookmarks, Color Picker, Quick Fix, Peek & Call Hierarchy
+  const [findBarOpen, setFindBarOpen] = useState(false);
+  const [findBarReplace, setFindBarReplace] = useState(false);
+  const [findBarInitQuery, setFindBarInitQuery] = useState<string | undefined>(undefined);
+  const [findDocVersion, setFindDocVersion] = useState(0);
+  const [bookmarkedLines, setBookmarkedLines] = useState<number[]>([]);
+  const [bookmarkMenuPos, setBookmarkMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [colorPicker, setColorPicker] = useState<{ from: number; to: number; raw: string; hex: string; x: number; y: number } | null>(null);
+  const [quickFixState, setQuickFixState] = useState<{ x: number; y: number; loading: boolean; actions: LspCodeActionItem[] } | null>(null);
+  const [cursorHasDiag, setCursorHasDiag] = useState(false);
+  const [inlinePeek, setInlinePeek] = useState<{ title: string; locations: DefinitionLocation[] } | null>(null);
+  const [callHierarchy, setCallHierarchy] = useState<{
+    open: boolean;
+    loading: boolean;
+    line: number;
+    col: number;
+    data: LspCallHierarchyResult | null;
+  }>({ open: false, loading: false, line: 1, col: 1, data: null });
   const quoteSelectionRef = useRef<() => Promise<void>>(async () => {});
   const sendSelectionRef = useRef<() => Promise<void>>(async () => {});
   const handleSaveRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
@@ -490,7 +541,9 @@ export function CodeEditor({
       onCursorChange(1, 1, info.language);
       publishEditorCursor({ line: 1, col: 1, selectionChars: 0, selectionCount: 1 });
       if (info.language === 'markdown') {
-        setMdHtml(renderMarkdownSafe(hasDraft && info.draft ? info.draft.content : info.content));
+        const mdSrc = hasDraft && info.draft ? info.draft.content : info.content;
+        setMdHtml(renderMarkdownSafe(mdSrc));
+        setMdToc(extractMarkdownToc(mdSrc));
       }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
@@ -849,13 +902,17 @@ export function CodeEditor({
     setSelectionBubble(null);
   };
 
-  const handleSendSelectionToAI = async () => {
+  const handleSendSelectionToAI = async (intent: 'analyze' | 'explain' | 'optimize' | 'test' = 'analyze') => {
     const info = getSelectionPayload();
     if (!info) return;
-    const prompt =
-      locale === 'zh-CN'
-        ? `请查看并分析以下代码片段：\n\n${info.payload}`
-        : `Please inspect and analyze this code snippet:\n\n${info.payload}`;
+    const prefixMap: Record<'analyze' | 'explain' | 'optimize' | 'test', [string, string]> = {
+      analyze: ['请查看并分析以下代码片段：', 'Please inspect and analyze this code snippet:'],
+      explain: ['请简明清晰地解释以下代码的逻辑、边界条件与执行流程：', 'Please explain this code clearly including edge cases:'],
+      optimize: ['请审查以下代码并给出性能、可读性与健壮性优化方案：', 'Please review and optimize this code for clarity, performance, and safety:'],
+      test: ['请为以下代码编写覆盖核心路径与边界条件的单元测试：', 'Please write unit tests covering core and edge cases for this code:'],
+    };
+    const [zhPrefix, enPrefix] = prefixMap[intent];
+    const prompt = `${locale === 'zh-CN' ? zhPrefix : enPrefix}\n\n${info.payload}`;
     const status = await bridge.sendMessageToAI(prompt, false);
     if (status === 'sent') {
       onToast(
@@ -873,6 +930,142 @@ export function CodeEditor({
     setSelectionBubble(null);
   };
 
+  const openQuickFixAtCursor = async (v?: EditorView | null) => {
+    const view = v || viewRef.current;
+    if (!view || !fileInfo) return;
+    const sel = view.state.selection.main;
+    const sLn = view.state.doc.lineAt(sel.from);
+    const eLn = view.state.doc.lineAt(sel.to);
+    const coords = view.coordsAtPos(sel.head);
+    const x = coords ? coords.left : 240;
+    const y = coords ? coords.bottom + 6 : 160;
+    setQuickFixState({ x, y, loading: true, actions: [] });
+    try {
+      const res = await bridge.callTool<LspCodeActionsResult>('agy_lsp_code_actions', {
+        absPath,
+        startLine: sLn.number,
+        startCol: sel.from - sLn.from + 1,
+        endLine: eLn.number,
+        endCol: sel.to - eLn.from + 1,
+        workspaceRoot: repoPath,
+      });
+      setQuickFixState({ x, y, loading: false, actions: res.actions || [] });
+    } catch {
+      setQuickFixState({ x, y, loading: false, actions: [] });
+    }
+  };
+
+  const handleApplyCodeAction = async (act: LspCodeActionItem) => {
+    setQuickFixState(null);
+    try {
+      const res = await bridge.callTool<LspApplyActionResult>('agy_lsp_apply_code_action', {
+        absPath,
+        actionId: act.id,
+        workspaceRoot: repoPath,
+      });
+      if (!res.ok) {
+        onToast(res.error || '执行代码操作失败', 'error');
+        return;
+      }
+      if (typeof res.updatedContent === 'string' && viewRef.current) {
+        const v = viewRef.current;
+        const curDoc = v.state.doc.toString();
+        if (curDoc !== res.updatedContent) {
+          v.dispatch({
+            changes: { from: 0, to: curDoc.length, insert: res.updatedContent },
+          });
+        }
+      }
+      onToast(
+        res.totalFiles > 0
+          ? `已应用「${act.title}」（更新 ${res.totalFiles} 个文件 / ${res.totalEdits} 处）`
+          : `已执行「${act.title}」`,
+        'success',
+      );
+      if (res.totalFiles > 0) {
+        onRenameFilesMutatedRef.current?.();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const openInlinePeekAtCursor = async (v?: EditorView | null) => {
+    const view = v || viewRef.current;
+    if (!view) return;
+    const head = view.state.selection.main.head;
+    const ln = view.state.doc.lineAt(head);
+    const col = head - ln.from + 1;
+    try {
+      const res = await bridge.callTool<DefinitionResult>('agy_fs_goto_definition', {
+        absPath,
+        line: ln.number,
+        col,
+        repoPath,
+      });
+      const locs = res.locations || [];
+      if (locs.length === 0) {
+        onToast(res.symbol ? `未找到 "${res.symbol}" 的定义/引用` : '当前位置未解析到可预览定义', 'info');
+        return;
+      }
+      setInlinePeek({
+        title: `${res.mode === 'references' ? '引用' : '定义'}${res.symbol ? ` · ${res.symbol}` : ''}`,
+        locations: locs,
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const openCallHierarchyAtCursor = async (direction: 'incoming' | 'outgoing' = 'incoming', customPos?: { line: number; col: number }) => {
+    const view = viewRef.current;
+    let line = customPos?.line ?? 1;
+    let col = customPos?.col ?? 1;
+    if (!customPos && view) {
+      const head = view.state.selection.main.head;
+      const ln = view.state.doc.lineAt(head);
+      line = ln.number;
+      col = head - ln.from + 1;
+    }
+    setCallHierarchy({ open: true, loading: true, line, col, data: null });
+    try {
+      const res = await bridge.callTool<LspCallHierarchyResult>('agy_lsp_call_hierarchy', {
+        absPath,
+        line,
+        col,
+        direction,
+        workspaceRoot: repoPath,
+      });
+      setCallHierarchy({ open: true, loading: false, line, col, data: res });
+    } catch {
+      setCallHierarchy({ open: true, loading: false, line, col, data: null });
+    }
+  };
+
+  const openFindBar = (withReplace: boolean) => {
+    const v = viewRef.current;
+    let selQuery: string | undefined;
+    if (v) {
+      const sel = v.state.selection.main;
+      if (!sel.empty) {
+        const text = v.state.doc.sliceString(sel.from, sel.to);
+        if (!text.includes('\n') && text.length <= 120) selQuery = text;
+      }
+    }
+    setFindBarInitQuery(selQuery);
+    setFindBarReplace(withReplace);
+    setFindBarOpen(true);
+  };
+
+  const openQuickFixRef = useRef(openQuickFixAtCursor);
+  openQuickFixRef.current = openQuickFixAtCursor;
+  const openInlinePeekRef = useRef(openInlinePeekAtCursor);
+  openInlinePeekRef.current = openInlinePeekAtCursor;
+  const openCallHierarchyRef = useRef(openCallHierarchyAtCursor);
+  openCallHierarchyRef.current = openCallHierarchyAtCursor;
+  const openFindBarRef = useRef(openFindBar);
+  openFindBarRef.current = openFindBar;
+
   quoteSelectionRef.current = handleQuoteSelection;
   sendSelectionRef.current = handleSendSelectionToAI;
   handleSaveRef.current = handleSave;
@@ -880,13 +1073,15 @@ export function CodeEditor({
 
   // Close editor context menu, more menu, breadcrumb, symbol & rename popovers on outside click / Escape
   useEffect(() => {
-    if (!editorCtxMenu && !moreMenuPos && !crumbMenu && !symbolMenu && !renameBox) return;
+    if (!editorCtxMenu && !moreMenuPos && !crumbMenu && !symbolMenu && !renameBox && !bookmarkMenuPos && !colorPicker) return;
     const close = () => {
       setEditorCtxMenu(null);
       setMoreMenuPos(null);
       setCrumbMenu(null);
       setSymbolMenu(null);
       setRenameBox(null);
+      setBookmarkMenuPos(null);
+      setColorPicker(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
@@ -974,6 +1169,26 @@ export function CodeEditor({
       case 'dedupLines': dedupSelectedLines(v); break;
       case 'joinLines': joinSelectedLines(v); break;
       case 'rename': openRenameAtCursor(v); break;
+      case 'quickFix': void openQuickFixRef.current(v); return;
+      case 'peekDef': void openInlinePeekRef.current(v); return;
+      case 'callHierarchy': void openCallHierarchyRef.current('incoming'); return;
+      case 'find': openFindBarRef.current(false); return;
+      case 'replace': openFindBarRef.current(true); return;
+      case 'toggleBookmark': {
+        const next = toggleBookmarkAtLine(v);
+        setBookmarkedLines(next);
+        break;
+      }
+      case 'nextBookmark': {
+        const ln = jumpBookmark(v, 1);
+        if (ln === null) onToast('当前文件暂无书签（⌥⌘K 添加）', 'info');
+        break;
+      }
+      case 'prevBookmark': {
+        const ln = jumpBookmark(v, -1);
+        if (ln === null) onToast('当前文件暂无书签（⌥⌘K 添加）', 'info');
+        break;
+      }
       default: break;
     }
     v.focus();
@@ -989,6 +1204,16 @@ export function CodeEditor({
     setRenameBox(null);
     setSigHelp(null);
     setHoverDef(null);
+    setFindBarOpen(false);
+    setQuickFixState(null);
+    setInlinePeek(null);
+    setColorPicker(null);
+    setBookmarkMenuPos(null);
+    setBookmarkedLines([]);
+    setJsonTreeMode(false);
+    setJsonTreeContent('');
+    setMdTocOpen(false);
+    setCallHierarchy({ open: false, loading: false, line: 1, col: 1, data: null });
     hoverSeqRef.current++;
     setSearchRulerMarks([]);
     setStickyScopes([]);
@@ -1169,6 +1394,73 @@ export function CodeEditor({
                 coords ? { x: coords.left, y: coords.bottom } : undefined,
               );
             }
+            return true;
+          },
+        },
+        {
+          key: 'Mod-f',
+          run: () => {
+            openFindBarRef.current(false);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Alt-f',
+          run: () => {
+            openFindBarRef.current(true);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-h',
+          run: () => {
+            openFindBarRef.current(true);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-.',
+          run: (v) => {
+            void openQuickFixRef.current(v);
+            return true;
+          },
+        },
+        {
+          key: 'Alt-F12',
+          run: (v) => {
+            void openInlinePeekRef.current(v);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-F12',
+          run: (v) => {
+            if (!onGotoImplRef.current) return false;
+            const head = v.state.selection.main.head;
+            const ln = v.state.doc.lineAt(head);
+            const coords = v.coordsAtPos(head);
+            onGotoImplRef.current(ln.number, head - ln.from + 1, coords ? { x: coords.left, y: coords.bottom } : undefined);
+            return true;
+          },
+        },
+        {
+          key: 'Alt-Mod-k',
+          run: (v) => {
+            setBookmarkedLines(toggleBookmarkAtLine(v));
+            return true;
+          },
+        },
+        {
+          key: 'Alt-Mod-n',
+          run: (v) => {
+            jumpBookmark(v, 1);
+            return true;
+          },
+        },
+        {
+          key: 'Alt-Mod-p',
+          run: (v) => {
+            jumpBookmark(v, -1);
             return true;
           },
         },
@@ -1449,6 +1741,7 @@ export function CodeEditor({
         doc: initialDoc,
         extensions: [
           lineNumbers(),
+          buildBookmarkExtension((lines) => setBookmarkedLines(lines)),
           highlightActiveLineGutter(),
           highlightActiveLine(),
           history(),
@@ -1456,7 +1749,10 @@ export function CodeEditor({
           indentOnInput(),
           bracketMatching(),
           highlightSelectionMatches(),
-          search({ top: true }),
+          buildLocalFindHighlight(),
+          ...(!fileInfo.largeFileMode
+            ? [buildColorSwatchExtension((info) => setColorPicker(info))]
+            : []),
           buildInternalDragGuard(),
           buildGitBlameExtension(),
           buildErrorLensExtension(),
@@ -1504,12 +1800,16 @@ export function CodeEditor({
           buildCmdLinkHighlight(),
           buildGitGutter(),
           buildGlobalSearchHighlight(),
-          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
           EditorView.updateListener.of((update) => {
+            if (update.docChanged) {
+              setFindDocVersion((n) => n + 1);
+            }
             if (update.selectionSet || update.docChanged) {
               const sel = update.state.selection.main;
               const head = sel.head;
               const line = update.state.doc.lineAt(head);
+              setCursorHasDiag(diagListRef.current.some((d) => d.line === line.number));
               const ranges = update.state.selection.ranges;
               let chars = 0;
               for (const r of ranges) chars += Math.abs(r.to - r.from);
@@ -1643,7 +1943,10 @@ export function CodeEditor({
                   setDirty(isDirty);
                   onDirtyChange(isDirty);
                 }
-                if (isMarkdown) setMdHtml(renderMarkdownSafe(text));
+                if (isMarkdown) {
+                  setMdHtml(renderMarkdownSafe(text));
+                  setMdToc(extractMarkdownToc(text));
+                }
                 if (onDocSyncOutRef.current) {
                   onDocSyncOutRef.current(absPath, text);
                 }
@@ -1735,13 +2038,15 @@ export function CodeEditor({
             createEditorTheme(curSettings.syntaxTheme || 'github-dark-default', isDark, curSettings.fontSize),
           ),
           customKeys,
-          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+          buildLocalFindHighlight(),
+          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         ],
       });
     }
 
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
+    setFindDocVersion((n) => n + 1);
 
     const computeSticky = () => {
       if (!settingsRef.current.stickyScroll || fileInfo.largeFileMode || view.scrollDOM.scrollTop < 18) {
@@ -2346,6 +2651,30 @@ export function CodeEditor({
           )}
         </div>
         <div class="editor-toolbar-actions">
+          {cursorHasDiag && settings.lspEnabled !== false && fileInfo && LSP_SUPPORTED_LANGS.has(fileInfo.language) && (
+            <button
+              type="button"
+              class="ed-quickfix-pill"
+              data-tip={`当前行有诊断建议，点击或按 ${fmtShortcut('⌘.')} 快速修复 / 自动导入`}
+              onClick={() => void openQuickFixAtCursor(viewRef.current)}
+            >
+              💡 修复
+            </button>
+          )}
+          {bookmarkedLines.length > 0 && (
+            <button
+              type="button"
+              class="ed-bookmark-pill"
+              data-tip={`当前文件有 ${bookmarkedLines.length} 个行书签（⌥⌘K 切换，⌥⌘N/P 跳转）`}
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                setBookmarkMenuPos({ x: Math.max(8, rect.left), y: Math.max(36, rect.bottom + 4) });
+              }}
+            >
+              🔖 {bookmarkedLines.length}
+            </button>
+          )}
           {!fileInfo?.isBinary && !fileInfo?.tooLarge && dirty && (
             <button
               class="btn-primary editor-save-pill"
@@ -2379,13 +2708,28 @@ export function CodeEditor({
             </button>
           )}
           {!compactToolbar && isJson && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
-            <button
-              class="icon-btn"
-              data-tip="压缩 JSON 为单行 (Minify)"
-              onClick={() => handleJsonTransform('minify')}
-            >
-              <span style={{ fontSize: '10px', fontWeight: 600 }}>压缩</span>
-            </button>
+            <>
+              <button
+                class={`icon-btn ${jsonTreeMode ? 'active' : ''}`}
+                data-tip={jsonTreeMode ? '返回 JSON 源码编辑' : '切换为交互式 JSON 树状浏览'}
+                onClick={() => {
+                  if (!jsonTreeMode) {
+                    const txt = viewRef.current?.state.doc.toString() ?? fileInfo.content;
+                    setJsonTreeContent(txt);
+                  }
+                  setJsonTreeMode((v) => !v);
+                }}
+              >
+                <span style={{ fontSize: '10px', fontWeight: 600 }}>{jsonTreeMode ? '</>' : '树状'}</span>
+              </button>
+              <button
+                class="icon-btn"
+                data-tip="压缩 JSON 为单行 (Minify)"
+                onClick={() => handleJsonTransform('minify')}
+              >
+                <span style={{ fontSize: '10px', fontWeight: 600 }}>压缩</span>
+              </button>
+            </>
           )}
           {!compactToolbar && fileInfo?.isImage && !fileInfo?.isBinary && (
             <button
@@ -2678,11 +3022,49 @@ export function CodeEditor({
           }}
         >
           <div class={isMarkdown && mdMode === 'split' ? 'md-split-wrap' : 'cm-host-wrap'} style={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative' }}>
+            <EditorFindBar
+              locale={locale}
+              view={viewRef.current}
+              open={findBarOpen}
+              showReplace={findBarReplace}
+              initialQuery={findBarInitQuery}
+              docVersion={findDocVersion}
+              readOnly={isProtectedReadOnly}
+              onToggleReplace={() => setFindBarReplace((v) => !v)}
+              onClose={() => setFindBarOpen(false)}
+            />
+            {inlinePeek && (
+              <InlinePeekDrawer
+                locale={locale}
+                title={inlinePeek.title}
+                locations={inlinePeek.locations}
+                onJumpToFile={(loc) => {
+                  onOpenLocationRef.current?.(loc.absPath, loc.line, loc.col);
+                }}
+                onClose={() => {
+                  setInlinePeek(null);
+                  viewRef.current?.focus();
+                }}
+              />
+            )}
             <div
               class={isMarkdown && mdMode === 'split' ? 'md-split-pane' : 'cm-host-wrap'}
               style={{
-                display: (isMarkdown && mdMode === 'preview') || (isCsv && csvPreviewMode) ? 'none' : 'flex',
+                display: (isMarkdown && mdMode === 'preview') || (isCsv && csvPreviewMode) || (isJson && jsonTreeMode) ? 'none' : 'flex',
                 position: 'relative',
+              }}
+              onScrollCapture={() => {
+                if (!isMarkdown || mdMode !== 'split' || mdSyncLockRef.current === 'preview') return;
+                const scroller = viewRef.current?.scrollDOM;
+                const preview = mdPreviewRef.current;
+                if (!scroller || !preview) return;
+                const maxEd = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+                const maxPr = Math.max(1, preview.scrollHeight - preview.clientHeight);
+                mdSyncLockRef.current = 'editor';
+                preview.scrollTop = (scroller.scrollTop / maxEd) * maxPr;
+                window.setTimeout(() => {
+                  if (mdSyncLockRef.current === 'editor') mdSyncLockRef.current = null;
+                }, 40);
               }}
             >
               {settings.stickyScroll && stickyScopes.length > 0 && !fileInfo.largeFileMode && (
@@ -2747,12 +3129,76 @@ export function CodeEditor({
                 </table>
               </div>
             )}
-            {isMarkdown && (mdMode === 'split' || mdMode === 'preview') && (
-              <div
-                ref={mdPreviewRef}
-                class={`md-preview ${mdMode === 'split' ? 'md-split-pane' : ''}`}
-                dangerouslySetInnerHTML={{ __html: mdHtml }}
+            {isJson && jsonTreeMode && (
+              <JsonTreeView
+                locale={locale}
+                content={jsonTreeContent}
+                onToast={onToast}
               />
+            )}
+            {isMarkdown && (mdMode === 'split' || mdMode === 'preview') && (
+              <div class={`md-preview-shell ${mdMode === 'split' ? 'md-split-pane' : ''}`}>
+                {mdToc.length > 0 && (
+                  <div class="md-toc-bar">
+                    <button
+                      type="button"
+                      class={`md-toc-toggle ${mdTocOpen ? 'active' : ''}`}
+                      onClick={() => setMdTocOpen((v) => !v)}
+                    >
+                      ☰ 目录 ({mdToc.length})
+                    </button>
+                    {mdTocOpen && (
+                      <div class="md-toc-dropdown">
+                        {mdToc.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            class="md-toc-item"
+                            style={{ paddingLeft: `${(item.level - 1) * 10 + 8}px` }}
+                            onClick={() => {
+                              const el = mdPreviewRef.current?.querySelector(`#${CSS.escape(item.id)}`);
+                              if (el && typeof el.scrollIntoView === 'function') {
+                                el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                              }
+                              setMdTocOpen(false);
+                            }}
+                          >
+                            {item.text}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div
+                  ref={mdPreviewRef}
+                  class="md-preview"
+                  onScroll={() => {
+                    if (mdMode !== 'split' || mdSyncLockRef.current === 'editor') return;
+                    const scroller = viewRef.current?.scrollDOM;
+                    const preview = mdPreviewRef.current;
+                    if (!scroller || !preview) return;
+                    const maxPr = Math.max(1, preview.scrollHeight - preview.clientHeight);
+                    const maxEd = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+                    mdSyncLockRef.current = 'preview';
+                    scroller.scrollTop = (preview.scrollTop / maxPr) * maxEd;
+                    window.setTimeout(() => {
+                      if (mdSyncLockRef.current === 'preview') mdSyncLockRef.current = null;
+                    }, 40);
+                  }}
+                  onClick={(e) => {
+                    const btn = (e.target as HTMLElement | null)?.closest?.('[data-md-copy]') as HTMLElement | null;
+                    if (!btn) return;
+                    const codeEl = btn.closest('.md-code-block')?.querySelector('pre code');
+                    if (codeEl) {
+                      void copyToClipboard(codeEl.textContent || '').then(() => {
+                        onToast('已复制代码块内容', 'success');
+                      });
+                    }
+                  }}
+                  dangerouslySetInnerHTML={{ __html: mdHtml }}
+                />
+              </div>
             )}
           </div>
           {searchRulerMarks.length > 0 && !(isMarkdown && mdMode === 'preview') && (
@@ -2806,10 +3252,34 @@ export function CodeEditor({
               type="button"
               class="ed-sel-btn"
               data-tip="将选中代码直接发送到 Antigravity 对话提问"
-              onClick={() => void handleSendSelectionToAI()}
+              onClick={() => void handleSendSelectionToAI('analyze')}
             >
               <SparklesIcon size={11} />
               <span>提问</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn"
+              data-tip="让 AI 解释这段代码逻辑与边界"
+              onClick={() => void handleSendSelectionToAI('explain')}
+            >
+              <span>解释</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn"
+              data-tip="让 AI 优化这段代码"
+              onClick={() => void handleSendSelectionToAI('optimize')}
+            >
+              <span>优化</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn"
+              data-tip="让 AI 为选中代码生成单元测试"
+              onClick={() => void handleSendSelectionToAI('test')}
+            >
+              <span>单测</span>
             </button>
             <button
               type="button"
@@ -2890,17 +3360,93 @@ export function CodeEditor({
               </button>
             )}
             {settings.lspEnabled !== false && fileInfo && LSP_SUPPORTED_LANGS.has(fileInfo.language) && (
-              <button
-                class="context-menu-item"
-                onClick={() => {
-                  setEditorCtxMenu(null);
-                  if (viewRef.current) openRenameAtCursor(viewRef.current);
-                }}
-              >
-                <span style={{ width: '13px', textAlign: 'center' }}>✎</span>
-                <span>重命名符号 (F2)</span>
-              </button>
+              <>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setEditorCtxMenu(null);
+                    void openQuickFixAtCursor(viewRef.current);
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center' }}>💡</span>
+                  <span>快速修复 / 自动导入 ({fmtShortcut('⌘.')})</span>
+                </button>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setEditorCtxMenu(null);
+                    void openInlinePeekAtCursor(viewRef.current);
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center' }}>👁</span>
+                  <span>原地预览定义 (⌥F12)</span>
+                </button>
+                {onGotoImplementation && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setEditorCtxMenu(null);
+                      const v = viewRef.current;
+                      if (v) {
+                        const head = v.state.selection.main.head;
+                        const ln = v.state.doc.lineAt(head);
+                        onGotoImplementation(ln.number, head - ln.from + 1, { x: editorCtxMenu.x, y: editorCtxMenu.y });
+                      }
+                    }}
+                  >
+                    <span style={{ width: '13px', textAlign: 'center' }}>↳</span>
+                    <span>转到实现 ({fmtShortcut('⌘F12')})</span>
+                  </button>
+                )}
+                {onGotoTypeDefinition && (
+                  <button
+                    class="context-menu-item"
+                    onClick={() => {
+                      setEditorCtxMenu(null);
+                      const v = viewRef.current;
+                      if (v) {
+                        const head = v.state.selection.main.head;
+                        const ln = v.state.doc.lineAt(head);
+                        onGotoTypeDefinition(ln.number, head - ln.from + 1, { x: editorCtxMenu.x, y: editorCtxMenu.y });
+                      }
+                    }}
+                  >
+                    <span style={{ width: '13px', textAlign: 'center' }}>◇</span>
+                    <span>转到类型定义</span>
+                  </button>
+                )}
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setEditorCtxMenu(null);
+                    void openCallHierarchyAtCursor('incoming');
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center' }}>🌳</span>
+                  <span>查看调用层级 (Call Hierarchy)</span>
+                </button>
+                <button
+                  class="context-menu-item"
+                  onClick={() => {
+                    setEditorCtxMenu(null);
+                    if (viewRef.current) openRenameAtCursor(viewRef.current);
+                  }}
+                >
+                  <span style={{ width: '13px', textAlign: 'center' }}>✎</span>
+                  <span>重命名符号 (F2)</span>
+                </button>
+              </>
             )}
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) setBookmarkedLines(toggleBookmarkAtLine(viewRef.current));
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center' }}>🔖</span>
+              <span>切换当前行书签 (⌥⌘K)</span>
+            </button>
             {(onGotoDefinition || onFindReferences) && <div class="context-menu-sep" />}
             <button
               class="context-menu-item"
@@ -3218,16 +3764,32 @@ export function CodeEditor({
                   </button>
                 )}
                 {isJson && !fileInfo?.isBinary && !fileInfo?.tooLarge && (
-                  <button
-                    class="context-menu-item"
-                    onClick={() => {
-                      setMoreMenuPos(null);
-                      handleJsonTransform('minify');
-                    }}
-                  >
-                    <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>{'{}'}</span>
-                    <span>压缩 JSON 为单行 (Minify)</span>
-                  </button>
+                  <>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setMoreMenuPos(null);
+                        if (!jsonTreeMode) {
+                          const txt = viewRef.current?.state.doc.toString() ?? fileInfo.content;
+                          setJsonTreeContent(txt);
+                        }
+                        setJsonTreeMode((v) => !v);
+                      }}
+                    >
+                      <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>🌲</span>
+                      <span>{jsonTreeMode ? '返回 JSON 源码编辑' : '交互式 JSON 树状视图'}</span>
+                    </button>
+                    <button
+                      class="context-menu-item"
+                      onClick={() => {
+                        setMoreMenuPos(null);
+                        handleJsonTransform('minify');
+                      }}
+                    >
+                      <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>{'{}'}</span>
+                      <span>压缩 JSON 为单行 (Minify)</span>
+                    </button>
+                  </>
                 )}
                 {fileInfo?.isImage && !fileInfo?.isBinary && (
                   <button
@@ -3398,6 +3960,108 @@ export function CodeEditor({
                 </button>
               ))
             )}
+          </div>,
+          document.body,
+        )}
+
+      {quickFixState && (
+        <QuickFixMenu
+          locale={locale}
+          x={quickFixState.x}
+          y={quickFixState.y}
+          loading={quickFixState.loading}
+          actions={quickFixState.actions}
+          onApply={(act) => void handleApplyCodeAction(act)}
+          onClose={() => {
+            setQuickFixState(null);
+            viewRef.current?.focus();
+          }}
+        />
+      )}
+
+      {callHierarchy.open && (
+        <CallHierarchyModal
+          locale={locale}
+          loading={callHierarchy.loading}
+          data={callHierarchy.data}
+          onSwitchDirection={(dir) => void openCallHierarchyAtCursor(dir, { line: callHierarchy.line, col: callHierarchy.col })}
+          onJump={(targetAbs, line, col) => onOpenLocationRef.current?.(targetAbs, line, col)}
+          onClose={() => setCallHierarchy((prev) => ({ ...prev, open: false }))}
+        />
+      )}
+
+      {bookmarkMenuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${bookmarkMenuPos.x}px`, top: `${bookmarkMenuPos.y}px`, minWidth: '220px', maxHeight: '260px', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ padding: '4px 10px', fontSize: '11px', color: 'var(--text-muted)' }}>
+              当前文件书签 ({bookmarkedLines.length})
+            </div>
+            <div class="context-menu-sep" />
+            {bookmarkedLines.map((ln) => {
+              const preview = viewRef.current && ln <= viewRef.current.state.doc.lines
+                ? viewRef.current.state.doc.line(ln).text.trim().slice(0, 60)
+                : '';
+              return (
+                <button
+                  key={ln}
+                  class="context-menu-item"
+                  onClick={() => {
+                    setBookmarkMenuPos(null);
+                    const v = viewRef.current;
+                    if (!v || ln < 1 || ln > v.state.doc.lines) return;
+                    const lineObj = v.state.doc.line(ln);
+                    v.dispatch({
+                      selection: { anchor: lineObj.from },
+                      effects: EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+                    });
+                    v.focus();
+                  }}
+                >
+                  <span class="kbd" style={{ fontSize: '9.5px' }}>L{ln}</span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{preview || '(空行)'}</span>
+                </button>
+              );
+            })}
+          </div>,
+          document.body,
+        )}
+
+      {colorPicker &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="color-picker-popover"
+            style={{
+              left: `${Math.max(8, Math.min(colorPicker.x, (window.innerWidth || 960) - 210))}px`,
+              top: `${Math.max(36, Math.min(colorPicker.y, (window.innerHeight || 720) - 90))}px`,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              type="color"
+              class="color-picker-native"
+              value={colorPicker.hex}
+              disabled={isProtectedReadOnly}
+              onInput={(e) => {
+                const nextHex = (e.target as HTMLInputElement).value;
+                const v = viewRef.current;
+                if (!v || isProtectedReadOnly) return;
+                const formatted = formatPickedColor(colorPicker.raw, nextHex);
+                v.dispatch({ changes: { from: colorPicker.from, to: colorPicker.to, insert: formatted } });
+                setColorPicker((prev) =>
+                  prev ? { ...prev, hex: nextHex, raw: formatted, to: prev.from + formatted.length } : null,
+                );
+              }}
+            />
+            <span class="color-picker-val">{colorPicker.raw}</span>
+            <button type="button" class="tab-icon-btn" onClick={() => setColorPicker(null)}>
+              ×
+            </button>
           </div>,
           document.body,
         )}
