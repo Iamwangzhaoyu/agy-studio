@@ -46,7 +46,7 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
       return !vis || vis.includes('model');
     });
 
-    expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio']);
+    expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio', 'get_agy_studio_context']);
 
     const openTool = publicTools[0] as unknown as {
       _meta?: {
@@ -78,7 +78,7 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
     }
     for (const t of tools) {
       assertNoDraft07TupleItems(t.inputSchema, t.name);
-      if (t.name !== 'open_agy_studio') {
+      if (t.name !== 'open_agy_studio' && t.name !== 'get_agy_studio_context') {
         const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
         expect(vis).toEqual(['app']);
       }

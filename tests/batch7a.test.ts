@@ -301,11 +301,11 @@ describe('Batch 7A: P0/P1 boundary fixes, Python .venv LSP, FsWatcher storm cap 
         const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
         return !vis || vis.includes('model');
       });
-      expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio']);
+      expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio', 'get_agy_studio_context']);
 
       for (const t of tools) {
         assertNoDraft07TupleItems(t.inputSchema, t.name);
-        if (t.name !== 'open_agy_studio') {
+        if (t.name !== 'open_agy_studio' && t.name !== 'get_agy_studio_context') {
           const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
           expect(vis).toEqual(['app']);
         }

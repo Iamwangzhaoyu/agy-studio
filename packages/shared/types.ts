@@ -105,6 +105,21 @@ export interface ProjectSessionState {
   expandedDirs?: string[];
 }
 
+export interface ActiveFocusContext {
+  projectId: string | null;
+  projectName?: string;
+  projectRoots?: string[];
+  activeFile?: string | null;
+  line?: number;
+  col?: number;
+  selection?: { startLine: number; endLine: number; text: string } | null;
+  viewKind?: 'edit' | 'diff' | 'preview' | 'empty';
+  diffRelPath?: string | null;
+  latestTerminalError?: string | null;
+  protectedPaths?: string[];
+  updatedAt: number;
+}
+
 export interface PersistedState {
   version: number;
   projects: ProjectTabConfig[];
@@ -112,6 +127,7 @@ export interface PersistedState {
   settings: EditorFeatureSettings;
   recentProjects?: RecentProjectEntry[];
   projectSessions?: Record<string, ProjectSessionState>;
+  protectedPaths?: string[];
 }
 
 export interface RepoInfo {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_SETTINGS,
+  type ActiveFocusContext,
   type DraftEntry,
   type EditorFeatureSettings,
   type PersistedState,
@@ -59,6 +60,9 @@ export class StateStore {
           parsed.projectSessions && typeof parsed.projectSessions === 'object'
             ? parsed.projectSessions
             : {};
+        const protectedPaths = Array.isArray(parsed.protectedPaths)
+          ? [...new Set(parsed.protectedPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0))]
+          : [];
         return {
           version: 1,
           projects,
@@ -73,6 +77,7 @@ export class StateStore {
           },
           recentProjects,
           projectSessions,
+          protectedPaths,
         };
       }
     } catch {
@@ -86,6 +91,7 @@ export class StateStore {
       settings: { ...DEFAULT_SETTINGS },
       recentProjects: [],
       projectSessions: {},
+      protectedPaths: [],
     };
   }
 
@@ -296,6 +302,66 @@ export class StateStore {
     this.state.settings = { ...DEFAULT_SETTINGS };
     this.persist();
     return this.getState();
+  }
+
+  // --- Scope Lock (Protected Paths against unintended AI edits) ---
+
+  getProtectedPaths(): string[] {
+    this.syncFromDiskIfChanged();
+    return [...(this.state.protectedPaths ?? [])];
+  }
+
+  toggleProtectedPath(absPath: string): { protectedPaths: string[]; isProtected: boolean } {
+    this.syncFromDiskIfChanged();
+    const norm = path.resolve(absPath);
+    const cur = new Set(this.state.protectedPaths ?? []);
+    let isProtected: boolean;
+    if (cur.has(norm)) {
+      cur.delete(norm);
+      isProtected = false;
+    } else {
+      cur.add(norm);
+      isProtected = true;
+    }
+    this.state.protectedPaths = [...cur];
+    this.persist();
+    return { protectedPaths: [...cur], isProtected };
+  }
+
+  // --- Cross-Process Active Focus Sync (Sidecar <-> MCP Agent) ---
+
+  private get focusFilePath(): string {
+    return path.join(this.dataDir, 'active-focus.json');
+  }
+
+  saveActiveFocus(focus: ActiveFocusContext): ActiveFocusContext {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    const payload: ActiveFocusContext = {
+      ...focus,
+      protectedPaths: focus.protectedPaths ?? this.getProtectedPaths(),
+      updatedAt: focus.updatedAt || Date.now(),
+    };
+    const tmp = `${this.focusFilePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmp, this.focusFilePath);
+    return payload;
+  }
+
+  readActiveFocus(): ActiveFocusContext | null {
+    try {
+      if (!fs.existsSync(this.focusFilePath)) return null;
+      const raw = fs.readFileSync(this.focusFilePath, 'utf8');
+      const parsed = JSON.parse(raw) as ActiveFocusContext;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...parsed,
+          protectedPaths: this.getProtectedPaths(),
+        };
+      }
+    } catch {
+      // ignore corrupt focus file
+    }
+    return null;
   }
 
   // --- Shadow Drafts (800ms auto-save to survive unexpected iframe unload) ---

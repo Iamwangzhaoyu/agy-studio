@@ -3,6 +3,7 @@ import { createPortal } from 'preact/compat';
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
 import { isImeComposing } from '../api';
+import { estimateTokens, formatTokenCount } from '../utils/tokenEstimate';
 import { SparklesIcon, XIcon } from './Icons';
 
 export interface ContextCartItem {
@@ -16,10 +17,14 @@ interface Props {
   items: ContextCartItem[];
   problemCount: number;
   changeCount: number;
+  repoCount?: number;
   hasTerminalError: boolean;
   onAddDiffSummary: () => Promise<void>;
   onAddProblems: () => void;
   onAddTerminalError: () => void;
+  onExtractTypes?: () => Promise<void>;
+  onBuildCrossRepoLink?: () => Promise<void>;
+  onStartSessionHandoff?: () => Promise<void>;
   onRemoveItem: (label: string) => void;
   onClearAll: () => void;
   onSendCombined: (prompt: string) => Promise<void>;
@@ -63,10 +68,14 @@ export function ContextCartDrawer({
   items,
   problemCount,
   changeCount,
+  repoCount = 1,
   hasTerminalError,
   onAddDiffSummary,
   onAddProblems,
   onAddTerminalError,
+  onExtractTypes,
+  onBuildCrossRepoLink,
+  onStartSessionHandoff,
   onRemoveItem,
   onClearAll,
   onSendCombined,
@@ -94,8 +103,7 @@ export function ContextCartDrawer({
   if (!open || typeof document === 'undefined') return null;
 
   const activeItems = items.filter((it) => !disabledSet.has(it.label));
-  const totalChars = activeItems.reduce((sum, it) => sum + it.text.length, 0);
-  const estTokens = totalChars > 0 ? Math.max(1, Math.round(totalChars / 3.5)) : 0;
+  const estTokens = activeItems.reduce((sum, it) => sum + estimateTokens(it.text), 0);
 
   const toggleItem = (label: string) => {
     setDisabledSet((prev) => {
@@ -164,6 +172,40 @@ export function ContextCartDrawer({
           >
             + {zh ? '终端末段报错' : 'Terminal Error'}
           </button>
+          {onExtractTypes && (
+            <button
+              type="button"
+              class="cart-source-btn"
+              onClick={() => void onExtractTypes()}
+              data-tip={zh ? '自动抽取当前活动文件及本地引用依赖的 interface/type 签名（极省 Token）' : 'Extract compact local type signatures'}
+            >
+              + {zh ? '补齐引用类型' : 'Extract Types'}
+            </button>
+          )}
+          {onBuildCrossRepoLink && repoCount >= 2 && (
+            <button
+              type="button"
+              class="cart-source-btn"
+              disabled={changeCount === 0}
+              onClick={() => void onBuildCrossRepoLink()}
+              data-tip={zh ? '打包多仓库改动 Diff 供前后端接口联调同步' : 'Pack multi-repo diffs for cross-repo sync'}
+            >
+              + {zh ? '多仓联调打包' : 'Cross-Repo Sync'}
+            </button>
+          )}
+          {onStartSessionHandoff && (
+            <button
+              type="button"
+              class="cart-source-btn"
+              onClick={() => {
+                void onStartSessionHandoff();
+                onClose();
+              }}
+              data-tip={zh ? '汇总分支、改动摘要、报错与焦点文件，一键在新对话无损续跑' : 'Start a fresh Antigravity conversation with full workspace handoff'}
+            >
+              {zh ? '新对话无损交接' : 'Session Handoff'}
+            </button>
+          )}
         </div>
 
         <div class="cart-list">
@@ -177,7 +219,7 @@ export function ContextCartDrawer({
             items.map((it) => {
               const checked = !disabledSet.has(it.label);
               const lines = it.text ? it.text.split('\n').length : 0;
-              const tok = Math.max(1, Math.round(it.text.length / 3.5));
+              const tok = estimateTokens(it.text);
               return (
                 <div key={it.label} class={`cart-item ${checked ? '' : 'muted'}`}>
                   <input
@@ -228,8 +270,8 @@ export function ContextCartDrawer({
           <div class="cart-footer">
             <span class="cart-token-est">
               {zh
-                ? `已选 ${activeItems.length}/${items.length} 项 · 约 ~${estTokens} tok`
-                : `${activeItems.length}/${items.length} selected · ~${estTokens} tok`}
+                ? `已选 ${activeItems.length}/${items.length} 项 · ${formatTokenCount(estTokens)}`
+                : `${activeItems.length}/${items.length} selected · ${formatTokenCount(estTokens)}`}
             </span>
             <div style={{ display: 'flex', gap: '6px' }}>
               {items.length > 0 && (

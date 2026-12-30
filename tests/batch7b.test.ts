@@ -319,12 +319,12 @@ describe('Batch 7B: Git Tags, LSP Signature Help, CSV/Compact Folders, Universal
         const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
         return !vis || vis.includes('model');
       });
-      expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio']);
+      expect(publicTools.map((t) => t.name)).toEqual(['open_agy_studio', 'get_agy_studio_context']);
 
       // Every private tool has APP_ONLY_META and zero JSON Schema Draft-07 tuple items
       for (const t of tools) {
         assertNoDraft07TupleItems(t.inputSchema, t.name);
-        if (t.name !== 'open_agy_studio') {
+        if (t.name !== 'open_agy_studio' && t.name !== 'get_agy_studio_context') {
           const vis = (t as { _meta?: { ui?: { visibility?: string[] } } })._meta?.ui?.visibility;
           expect(vis).toEqual(['app']);
         }

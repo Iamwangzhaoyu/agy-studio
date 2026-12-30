@@ -20,6 +20,7 @@ import {
   FilePlusIcon,
   FolderIcon,
   FolderPlusIcon,
+  LockIcon,
   PencilIcon,
   RefreshIcon,
   SearchNavIcon,
@@ -72,6 +73,8 @@ interface Props {
   onAddFolderToProject: () => void;
   onRefresh: () => void;
   aiItems?: AgentActivityItem[];
+  protectedPaths?: string[];
+  onToggleProtectedPath?: (absPath: string) => void;
   onRunScript?: (script: ProjectScriptItem) => void;
   pinnedScriptKeys?: string[];
   onTogglePinScript?: (script: ProjectScriptItem) => void;
@@ -146,6 +149,8 @@ export function FileTree({
   onAddFolderToProject,
   onRefresh,
   aiItems = [],
+  protectedPaths = [],
+  onToggleProtectedPath,
   onRunScript,
   pinnedScriptKeys = [],
   onTogglePinScript,
@@ -218,7 +223,7 @@ export function FileTree({
   }, [snapshot?.project.id, snapshot?.rev]);
 
   const aiModifiedMap = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, { label: string; action: 'edit' | 'create' | 'read'; heat: 'hot' | 'warm' | 'cool' }>();
     const now = Date.now();
     for (const item of aiItems) {
       if (!item.absPath || !item.ts) continue;
@@ -227,10 +232,21 @@ export function FileTree({
       const key = item.absPath.replace(/\\/g, '/');
       if (map.has(key)) continue;
       const mins = Math.floor(ageMs / 60000);
-      map.set(key, mins < 1 ? '刚刚' : `${mins}m`);
+      const heat: 'hot' | 'warm' | 'cool' = ageMs <= 2 * 60 * 1000 ? 'hot' : ageMs <= 10 * 60 * 1000 ? 'warm' : 'cool';
+      const prefix = item.action === 'read' ? '刚读' : '刚改';
+      map.set(key, {
+        label: mins < 1 ? prefix : `${prefix} · ${mins}m`,
+        action: item.action,
+        heat,
+      });
     }
     return map;
   }, [aiItems]);
+
+  const isPathProtected = (absPath: string): boolean => {
+    if (protectedPaths.length === 0) return false;
+    return protectedPaths.some((p) => isPathInside(absPath, p));
+  };
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -1040,11 +1056,23 @@ export function FileTree({
             </span>
           )}
 
-          {!node.isDir && aiModifiedMap.has(node.absPath.replace(/\\/g, '/')) && (
-            <span class="tree-ai-badge" data-tip="AI 最近 30 分钟内修改过此文件">
-              AI · {aiModifiedMap.get(node.absPath.replace(/\\/g, '/'))}
+          {isPathProtected(node.absPath) && (
+            <span class="tree-lock-badge" data-tip="已锁定保护（AI 修改此路径将触发警报与秒还原）">
+              <LockIcon size={10} />
             </span>
           )}
+          {!node.isDir && (() => {
+            const info = aiModifiedMap.get(node.absPath.replace(/\\/g, '/'));
+            if (!info) return null;
+            return (
+              <span
+                class={`tree-ai-badge heat-${info.heat} act-${info.action}`}
+                data-tip={`AI 最近触碰过此文件 (${info.label})`}
+              >
+                {info.label}
+              </span>
+            );
+          })()}
           {node.gitStatus && !node.isDir && <span class={`git-badge ${node.gitStatus}`}>{node.gitStatus}</span>}
           {node.gitStatus && node.isDir && <span class={`git-dir-dot ${node.gitStatus}`} />}
 
@@ -1115,6 +1143,19 @@ export function FileTree({
                           onClick: () => onOpenFileSplit(node.absPath, 'horizontal', effRepoPath, effRepoColor),
                         },
                       ]),
+                  ...(onToggleProtectedPath
+                    ? [
+                        {
+                          id: 'toggle-protect',
+                          label: isPathProtected(node.absPath)
+                            ? (locale === 'zh-CN' ? '解除 AI 修改保护' : 'Unlock Protection')
+                            : (locale === 'zh-CN' ? '锁定保护（防 AI 误改）' : 'Protect from AI Edits'),
+                          icon: <LockIcon size={12} />,
+                          separatorBefore: true,
+                          onClick: () => onToggleProtectedPath(node.absPath),
+                        },
+                      ]
+                    : []),
                   {
                     id: 'copy-path',
                     label: t(locale, 'copyPath'),
@@ -1792,6 +1833,23 @@ export function FileTree({
             <button class="context-menu-item" onClick={() => { onAttachPath(ctxMenu.absPath, ctxMenu.isDir, ctxMenu.name); setCtxMenu(null); }}>
               <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span><span>{t(locale, 'attachFileContext')}</span>
             </button>
+            {onToggleProtectedPath && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  const p = ctxMenu.absPath;
+                  setCtxMenu(null);
+                  onToggleProtectedPath(p);
+                }}
+              >
+                <LockIcon size={13} />
+                <span>
+                  {isPathProtected(ctxMenu.absPath)
+                    ? (locale === 'zh-CN' ? '解除 AI 修改保护' : 'Unlock AI Protection')
+                    : (locale === 'zh-CN' ? '锁定保护（防 AI 误改）' : 'Protect from AI Edits')}
+                </span>
+              </button>
+            )}
             <button class="context-menu-item" onClick={async () => { await copyToClipboard(ctxMenu.absPath); onToast(t(locale, 'copiedPath'), 'success'); setCtxMenu(null); }}>
               <CopyIcon size={13} /><span>{t(locale, 'copyPath')}</span>
             </button>

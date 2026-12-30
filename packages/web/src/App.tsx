@@ -44,6 +44,8 @@ import { SearchPanel } from './components/SearchPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { ShortcutsModal, type ShortcutEntry } from './components/ShortcutsModal';
 import { AiActivityPanel } from './components/AiActivityPanel';
+import { AiReviewCapsule, type AiLspCheckError } from './components/AiReviewCapsule';
+import { filterLastTurnAiItems } from './components/MultiBufferDiff';
 import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
 import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
@@ -196,6 +198,13 @@ export function App(): JSX.Element {
   const [contextPills, setContextPills] = useState<Array<{ label: string; text: string }>>([]);
   const [contextCartOpen, setContextCartOpen] = useState(false);
   const [terminalLatestError, setTerminalLatestError] = useState<{ label: string; text: string } | null>(null);
+  const [focusSyncEnabled, setFocusSyncEnabled] = useState(true);
+  const [activeSelection, setActiveSelection] = useState<{ startLine: number; endLine: number; text: string } | null>(null);
+  const [aiLspErrors, setAiLspErrors] = useState<AiLspCheckError[]>([]);
+  const [lastTurnRedoToken, setLastTurnRedoToken] = useState<string | null>(null);
+  const [protectedAlert, setProtectedAlert] = useState<{ absPath: string; fileName: string; ts: number } | null>(null);
+  const lastProtectedAlertTsRef = useRef<number>(Date.now());
+  const lastSilentCheckKeyRef = useRef<string>('');
   const [pinnedScriptsByProject, setPinnedScriptsByProject] = useState<Record<string, import('@shared/types').ProjectScriptItem[]>>(() => {
     try {
       const raw = localStorage.getItem('agy_pinned_scripts_v1');
@@ -2214,6 +2223,156 @@ export function App(): JSX.Element {
     showToast(status === 'sent' ? '已发送给 AI 协助分析' : '已复制上下文到剪贴板', 'success');
   };
 
+  const handleStartSessionHandoff = async () => {
+    if (!activeProject) return;
+    const repos = currentRuntime.snapshot?.repos || [];
+    const branchLines = repos.map(
+      (r) => `- ${r.repo.name} (${r.repo.branch}): ${r.staged.length} 暂存 / ${r.changes.length} 更改 / ${r.conflicts.length} 冲突`,
+    );
+    const changedFiles = repos.flatMap((r) =>
+      [...r.staged, ...r.changes].slice(0, 12).map((f) => `- ${r.repo.name}/${f.relPath}`),
+    );
+    const errLines = Object.values(diagnosticsByFile)
+      .flatMap((g) => g.diagnostics.filter((d) => d.severity === 'error').map((d) => `- ${g.relPath}:${d.line} ${d.message}`))
+      .slice(0, 12);
+    const focusLine =
+      focusedTab && (focusedTab.kind === 'edit' || focusedTab.kind === 'diff')
+        ? `${focusedTab.absPath}${focusedTab.kind === 'edit' ? `:${activeCursorLine}` : ' (Diff)'}`
+        : '无';
+
+    const sections = [
+      `请在新对话中无缝接手当前 AGY Studio 工作区开发任务（无损交接摘要）：`,
+      `### 项目与分支\n- 项目：${activeProject.name} (${activeProject.roots.join(', ')})\n${branchLines.join('\n') || '- 非 Git 目录'}`,
+      `### 当前焦点\n- 活动文件：${focusLine}`,
+      changedFiles.length > 0 ? `### 当前未提交改动 (${changedFiles.length})\n${changedFiles.join('\n')}` : '',
+      errLines.length > 0 ? `### 当前类型/语法报错\n${errLines.join('\n')}` : '',
+      terminalLatestError ? `### 终端最新报错\n${terminalLatestError.text.slice(0, 1200)}` : '',
+      (persisted.protectedPaths?.length ?? 0) > 0
+        ? `### 受保护路径（严禁修改）\n${persisted.protectedPaths!.map((p) => `- ${p}`).join('\n')}`
+        : '',
+      '请先基于以上现状确认上下文已就绪，并等待我继续指示下一步。',
+    ].filter(Boolean);
+
+    const status = await bridge.sendMessageToAI(sections.join('\n\n'), true);
+    showToast(
+      status === 'sent' ? '已生成交接摘要并在新对话开启续跑' : '已复制无损交接摘要到剪贴板',
+      'success',
+    );
+  };
+
+  // v4.0 Active Focus Sync (400ms debounced sync to shared active-focus.json for get_agy_studio_context)
+  useEffect(() => {
+    if (!connected || !focusSyncEnabled) return;
+    const timer = window.setTimeout(() => {
+      const viewKind =
+        !focusedTab
+          ? 'empty'
+          : focusedTab.kind === 'diff'
+            ? 'diff'
+            : focusedTab.kind === 'edit'
+              ? 'edit'
+              : 'preview';
+      void bridge
+        .callTool('agy_sync_active_focus', {
+          projectId: activeProject?.id ?? null,
+          projectName: activeProject?.name,
+          projectRoots: activeProject?.roots,
+          activeFile:
+            focusedTab && (focusedTab.kind === 'edit' || focusedTab.kind === 'diff')
+              ? focusedTab.absPath
+              : null,
+          line: focusedTab?.kind === 'edit' ? activeCursorLine : undefined,
+          selection: focusedTab?.kind === 'edit' ? activeSelection : null,
+          viewKind,
+          diffRelPath: focusedTab?.kind === 'diff' ? focusedTab.relPath : null,
+          latestTerminalError: terminalLatestError?.text ?? null,
+        })
+        .catch(() => {});
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [
+    connected,
+    focusSyncEnabled,
+    activeProject?.id,
+    activeProject?.name,
+    focusedTab?.key,
+    activeCursorLine,
+    activeSelection?.startLine,
+    activeSelection?.endLine,
+    activeSelection?.text,
+    terminalLatestError?.text,
+  ]);
+
+  // v4.0 Scope Lock watcher: alert immediately when AI modifies a protected file/dir
+  useEffect(() => {
+    const protectedList = persisted.protectedPaths ?? [];
+    if (protectedList.length === 0 || aiItems.length === 0) return;
+    const hit = aiItems.find(
+      (it) =>
+        it.action !== 'read' &&
+        it.ts > lastProtectedAlertTsRef.current &&
+        protectedList.some((p) => isPathInside(it.absPath, p)),
+    );
+    if (hit) {
+      lastProtectedAlertTsRef.current = hit.ts;
+      setProtectedAlert({
+        absPath: hit.absPath,
+        fileName: hit.absPath.split(/[\\/]/).pop() || hit.absPath,
+        ts: hit.ts,
+      });
+    }
+  }, [aiItems, persisted.protectedPaths]);
+
+  // v4.0 Silent LSP health check 2s after AI stops editing
+  useEffect(() => {
+    if (!connected || !settings.lspEnabled) return;
+    const edited = [...new Map(
+      filterLastTurnAiItems(aiItems)
+        .filter((it) => it.action !== 'read' && /\.(ts|tsx|js|jsx|vue|py)$/i.test(it.absPath))
+        .map((it) => [it.absPath, it]),
+    ).values()].slice(0, 8);
+    if (edited.length === 0) {
+      setAiLspErrors([]);
+      return;
+    }
+    const key = edited.map((e) => `${e.absPath}:${e.ts}`).join('|');
+    if (key === lastSilentCheckKeyRef.current) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      lastSilentCheckKeyRef.current = key;
+      void Promise.all(
+        edited.map(async (item) => {
+          try {
+            const res = await bridge.callTool<{ diagnostics?: EditorDiagnostic[] }>('agy_lsp_diagnostics', {
+              absPath: item.absPath,
+            });
+            const errs = (res.diagnostics || []).filter((d) => d.severity === 'error');
+            const fileName = item.absPath.split(/[\\/]/).pop() || item.absPath;
+            return errs.map((d) => ({
+              absPath: item.absPath,
+              fileName,
+              line: d.line,
+              col: d.col || 1,
+              message: d.message,
+              source: d.source,
+            }));
+          } catch {
+            return [] as AiLspCheckError[];
+          }
+        }),
+      ).then((groups) => {
+        if (!cancelled) {
+          setAiLspErrors(groups.flat());
+        }
+      });
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [connected, settings.lspEnabled, aiItems]);
+
   const handleRunScript = async (script: ProjectScriptItem) => {
     setBottomTab('terminal');
     setTerminalOpen(true);
@@ -2895,6 +3054,10 @@ export function App(): JSX.Element {
               relPath={activeTab.relPath}
               repoPath={activeTab.repoPath}
               isAiEdited={aiItems.some((it) => it.absPath === activeTab.absPath && it.action !== 'read')}
+              protectedPaths={persisted.protectedPaths ?? []}
+              onActiveSelectionChange={(sel) => {
+                if (isFocused) setActiveSelection(sel);
+              }}
               jumpLine={activeTab.jumpLine}
               jumpCol={activeTab.jumpCol}
               reloadNonce={reloadNonce}
@@ -3277,6 +3440,20 @@ export function App(): JSX.Element {
                     }}
                     revealSignal={revealSignal}
                     aiItems={aiItems}
+                    protectedPaths={persisted.protectedPaths ?? []}
+                    onToggleProtectedPath={(abs) => {
+                      void bridge
+                        .callTool<{ protectedPaths: string[]; isProtected: boolean }>('agy_toggle_protected_path', { absPath: abs })
+                        .then((res) => {
+                          setPersisted((prev) => ({ ...prev, protectedPaths: res.protectedPaths }));
+                          const base = abs.split(/[\\/]/).pop() || abs;
+                          showToast(
+                            res.isProtected ? `已锁定保护 "${base}"（AI 误改将立即警报）` : `已解除 "${base}" 的保护锁`,
+                            'info',
+                          );
+                        })
+                        .catch((err) => showToast(err instanceof Error ? err.message : String(err), 'error'));
+                    }}
                     onRunScript={(sc) => void handleRunScript(sc)}
                     pinnedScriptKeys={(pinnedScriptsByProject[activeProject.id] || []).map((s) => `${s.cwd}:${s.source}:${s.name}`)}
                     onTogglePinScript={(sc) => {
@@ -3431,26 +3608,31 @@ export function App(): JSX.Element {
                     onToggleFollowAi={() => setFollowAi((v) => !v)}
                     onOpenMultiBuffer={openMultiBufferTab}
                     onRollbackTurn={(items) => {
-                      const paths = [...new Set(items.map((x) => x.absPath))];
-                      if (paths.length === 0) return;
+                      const uniqueItems = [...new Map(items.map((x) => [x.absPath, x])).values()];
+                      if (uniqueItems.length === 0) return;
                       setConfirmRequest({
                         title: locale === 'zh-CN' ? '回滚本轮 AI 改动' : 'Rollback Last AI Turn',
                         message:
                           locale === 'zh-CN'
-                            ? `确认回滚本轮 AI 修改的 ${paths.length} 个文件？此操作将恢复到修改前状态。`
-                            : `Rollback ${paths.length} files modified by the last AI turn?`,
+                            ? `确认回滚本轮 AI 修改的 ${uniqueItems.length} 个文件？撤销后支持一键重做恢复。`
+                            : `Rollback ${uniqueItems.length} files modified by the last AI turn?`,
                         confirmLabel: locale === 'zh-CN' ? '确认回滚' : 'Rollback',
                         danger: true,
                         onConfirm: async () => {
                           try {
-                            const res = await bridge.callTool<{ restored?: string[]; skipped?: Array<{ absPath: string; reason: string }> }>(
-                              'agy_agent_rollback_turn',
-                              { absPaths: paths },
-                            );
+                            const res = await bridge.callTool<{
+                              restored?: string[];
+                              skipped?: Array<{ absPath: string; reason: string }>;
+                              redoToken?: string;
+                            }>('agy_agent_rollback_turn', {
+                              projectId: activeProject.id,
+                              files: uniqueItems.map((x) => ({ absPath: x.absPath, action: x.action, ts: x.ts })),
+                            });
                             const restoredCount = res.restored?.length ?? 0;
+                            if (res.redoToken) setLastTurnRedoToken(res.redoToken);
                             showToast(
                               locale === 'zh-CN'
-                                ? `已回滚 ${restoredCount} 个 AI 改动文件`
+                                ? `已回滚 ${restoredCount} 个 AI 改动文件（可点击底部「重做恢复」）`
                                 : `Rolled back ${restoredCount} files`,
                               'success',
                             );
@@ -3474,11 +3656,16 @@ export function App(): JSX.Element {
                         danger: true,
                         onConfirm: async () => {
                           try {
-                            const res = await bridge.callTool<{ restored?: string[]; skipped?: Array<{ absPath: string; reason: string }> }>(
-                              'agy_agent_rollback_turn',
-                              { absPaths: [item.absPath] },
-                            );
+                            const res = await bridge.callTool<{
+                              restored?: string[];
+                              skipped?: Array<{ absPath: string; reason: string }>;
+                              redoToken?: string;
+                            }>('agy_agent_rollback_turn', {
+                              projectId: activeProject.id,
+                              files: [{ absPath: item.absPath, action: item.action, ts: item.ts }],
+                            });
                             if ((res.restored?.length ?? 0) > 0) {
+                              if (res.redoToken) setLastTurnRedoToken(res.redoToken);
                               showToast(
                                 locale === 'zh-CN' ? `已回退 ${name}` : `Reverted ${name}`,
                                 'success',
@@ -3510,6 +3697,7 @@ export function App(): JSX.Element {
                       const first = unreviewedItems[0];
                       if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
                     }}
+                    onStartSessionHandoff={() => void handleStartSessionHandoff()}
                   />
                 )}
                 </ErrorBoundary>
@@ -3525,6 +3713,47 @@ export function App(): JSX.Element {
 
           {/* Right Column: Multi-file Drag-to-Split Editor Stage + Optional Bottom Multi-Terminal Dock */}
           <div class="editor-main-column">
+            {protectedAlert && (
+              <div class="protected-alert-bar">
+                <span>
+                  保护区警报：AI 修改了受保护文件 <strong>{protectedAlert.fileName}</strong>
+                </span>
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    class="btn-danger"
+                    style={{ height: '21px', fontSize: '11px', padding: '0 8px' }}
+                    onClick={async () => {
+                      if (!activeProject) return;
+                      const target = protectedAlert;
+                      setProtectedAlert(null);
+                      try {
+                        const res = await bridge.callTool<{ restored?: string[]; redoToken?: string }>('agy_agent_rollback_turn', {
+                          projectId: activeProject.id,
+                          files: [{ absPath: target.absPath, action: 'edit', ts: target.ts }],
+                        });
+                        if (res.redoToken) setLastTurnRedoToken(res.redoToken);
+                        showToast(`已秒还原受保护文件 ${target.fileName}`, 'success');
+                        await refreshProjectSnapshot(activeProject.id, true);
+                        triggerReloadOpenEditors();
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : String(err), 'error');
+                      }
+                    }}
+                  >
+                    一键秒还原
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-secondary"
+                    style={{ height: '21px', fontSize: '11px', padding: '0 7px' }}
+                    onClick={() => setProtectedAlert(null)}
+                  >
+                    忽略
+                  </button>
+                </div>
+              </div>
+            )}
             {aiReviewQueue && aiReviewQueue.items.length > 0 && (
               <div class="ai-review-bar">
                 <span class="ai-review-badge">
@@ -3613,6 +3842,87 @@ export function App(): JSX.Element {
                 </>
               )}
               {renderDropPreview()}
+              {(() => {
+                const lastTurnEdited = [...new Map(
+                  filterLastTurnAiItems(aiItems)
+                    .filter((x) => x.action !== 'read')
+                    .map((x) => [x.absPath, x]),
+                ).values()];
+                const unreviewed = lastTurnEdited.filter((x) => !viewedPaths.has(x.absPath));
+                return (
+                  <AiReviewCapsule
+                    locale={locale}
+                    remainingFiles={unreviewed.length}
+                    totalFiles={lastTurnEdited.length}
+                    lspErrors={aiLspErrors}
+                    redoToken={lastTurnRedoToken}
+                    onAcceptAll={() => {
+                      setViewedPaths((prev) => {
+                        const next = new Set(prev);
+                        for (const f of lastTurnEdited) next.add(f.absPath);
+                        return next;
+                      });
+                      setAiReviewQueue(null);
+                      showToast(`已接受本轮全部 ${lastTurnEdited.length} 个 AI 改动文件`, 'success');
+                    }}
+                    onUndoAll={() => {
+                      if (!activeProject || lastTurnEdited.length === 0) return;
+                      setConfirmRequest({
+                        title: '撤销本轮全部 AI 改动',
+                        message: `确认撤销本轮 AI 修改的 ${lastTurnEdited.length} 个文件？撤销后支持一键「重做恢复」。`,
+                        confirmLabel: '确认撤销',
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            const res = await bridge.callTool<{ restored?: string[]; redoToken?: string }>('agy_agent_rollback_turn', {
+                              projectId: activeProject.id,
+                              files: lastTurnEdited.map((x) => ({ absPath: x.absPath, action: x.action, ts: x.ts })),
+                            });
+                            if (res.redoToken) setLastTurnRedoToken(res.redoToken);
+                            showToast(`已撤销 ${res.restored?.length ?? 0} 个 AI 改动文件`, 'success');
+                            await refreshProjectSnapshot(activeProject.id, true);
+                            triggerReloadOpenEditors();
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : String(err), 'error');
+                          }
+                        },
+                      });
+                    }}
+                    onRedoLastUndo={() => {
+                      if (!lastTurnRedoToken) return;
+                      const token = lastTurnRedoToken;
+                      setLastTurnRedoToken(null);
+                      void bridge
+                        .callTool<{ restored?: string[] }>('agy_agent_redo_turn', { redoToken: token })
+                        .then(async (res) => {
+                          showToast(`已重做恢复 ${res.restored?.length ?? 0} 个文件`, 'success');
+                          if (activeProject) await refreshProjectSnapshot(activeProject.id, true);
+                          triggerReloadOpenEditors();
+                        })
+                        .catch((err) => showToast(err instanceof Error ? err.message : String(err), 'error'));
+                    }}
+                    onNextUnreviewed={() => {
+                      if (unreviewed.length === 0) return;
+                      setAiReviewQueue({
+                        items: unreviewed,
+                        index: 0,
+                        reviewed: new Set(viewedPaths),
+                      });
+                      const first = unreviewed[0];
+                      if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
+                    }}
+                    onFixLspErrors={() => {
+                      if (aiLspErrors.length === 0) return;
+                      const lines = aiLspErrors
+                        .slice(0, 20)
+                        .map((e) => `- \`${e.absPath}:${e.line}:${e.col}\`${e.source ? ` (${e.source})` : ''}: ${e.message}`);
+                      const prompt = `本轮 AI 改动经 LSP 自动体检发现 ${aiLspErrors.length} 处类型/语法错误，请直接定位并一次性修复：\n${lines.join('\n')}`;
+                      void handleAskAiPrompt(prompt);
+                      setAiLspErrors([]);
+                    }}
+                  />
+                );
+              })()}
             </main>
 
             {(terminalOpen || terminalGroups.length > 0) && (
@@ -3720,6 +4030,23 @@ export function App(): JSX.Element {
         autoSave={settings.autoSave}
         onToggleAutoSave={() => void handleUpdateSettings({ autoSave: !settings.autoSave })}
         contextPills={contextPills}
+        focusSyncEnabled={focusSyncEnabled}
+        focusFileLabel={
+          focusedTab?.kind === 'edit' || focusedTab?.kind === 'diff'
+            ? `${focusedTab.fileName}${focusedTab.kind === 'edit' && activeCursorLine > 0 ? `:${activeCursorLine}` : ''}`
+            : null
+        }
+        aiTrailItems={aiItems}
+        onToggleFocusSync={() => {
+          setFocusSyncEnabled((v) => {
+            const next = !v;
+            showToast(next ? '已开启人机焦点同步（Antigravity 可自动感知当前文件与选区）' : '已暂停人机焦点同步', 'info');
+            return next;
+          });
+        }}
+        onOpenAiTrailItem={(it) => {
+          void openAiFileRef.current(it.absPath, it.workspacePaths, it.action === 'edit');
+        }}
         pinnedScripts={activeProject ? (pinnedScriptsByProject[activeProject.id] || []) : []}
         onRunPinnedScript={(sc) => void handleRunScript(sc)}
         onUnpinScript={(sc) => {
@@ -4347,7 +4674,58 @@ export function App(): JSX.Element {
         items={contextPills}
         problemCount={Object.values(diagnosticsByFile).reduce((sum, g) => sum + g.diagnostics.length, 0)}
         changeCount={(currentRuntime.snapshot?.repos || []).reduce((sum, r) => sum + r.changes.length + r.staged.length + r.conflicts.length, 0)}
+        repoCount={currentRuntime.snapshot?.repos.length ?? 0}
         hasTerminalError={Boolean(terminalLatestError)}
+        onExtractTypes={async () => {
+          const targetPath = focusedTab && (focusedTab.kind === 'edit' || focusedTab.kind === 'diff') ? focusedTab.absPath : null;
+          if (!targetPath) {
+            showToast('请先打开一个代码文件再抽取引用类型', 'info');
+            return;
+          }
+          try {
+            const res = await bridge.callTool<{ summary?: string; filesIncluded?: string[] }>('agy_extract_type_context', {
+              absPath: targetPath,
+            });
+            if (!res.summary) {
+              showToast('当前文件未检测到可抽取的 TypeScript/JS 类型签名', 'info');
+              return;
+            }
+            const base = targetPath.split(/[\\/]/).pop() || targetPath;
+            await bridge.attachContextPill(`Types (${base}, ${res.filesIncluded?.length || 1} files)`, res.summary);
+            setContextPills(bridge.getContextPills());
+            showToast(`已抽取 ${res.filesIncluded?.length || 1} 个文件的紧凑类型签名`, 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err), 'error');
+          }
+        }}
+        onBuildCrossRepoLink={async () => {
+          if (!activeProject) return;
+          const repos = currentRuntime.snapshot?.repos || [];
+          const changedRepos = repos.filter((r) => r.changes.length + r.staged.length + r.conflicts.length > 0);
+          if (changedRepos.length === 0) {
+            showToast('当前多仓库均无未提交改动', 'info');
+            return;
+          }
+          const sections: string[] = [
+            `[多仓库联调同步上下文 · 项目 ${activeProject.name}]`,
+            '请结合以下改动仓库的接口/契约变化，核对并同步更新关联仓库的调用方与类型定义：',
+          ];
+          for (const r of changedRepos) {
+            try {
+              const res = await bridge.callTool<{ markdown?: string }>('agy_git_ai_diff_summary', {
+                repoPath: r.repo.path,
+              });
+              sections.push(`### 仓库 ${r.repo.name} (${r.repo.branch})\n${res.markdown || ''}`);
+            } catch {
+              const files = [...r.staged, ...r.changes].map((f) => `- ${f.relPath}`).join('\n');
+              sections.push(`### 仓库 ${r.repo.name} (${r.repo.branch})\n${files}`);
+            }
+          }
+          await bridge.attachContextPill(`多仓联调 (${changedRepos.map((r) => r.repo.name).join(' + ')})`, sections.join('\n\n'));
+          setContextPills(bridge.getContextPills());
+          showToast('已生成多仓联调上下文并装入篮子', 'success');
+        }}
+        onStartSessionHandoff={handleStartSessionHandoff}
         onAddDiffSummary={async () => {
           if (!activeProject) return;
           const repos = currentRuntime.snapshot?.repos || [];

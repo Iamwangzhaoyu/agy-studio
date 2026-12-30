@@ -2872,9 +2872,9 @@ export function registerAgyStudioCapabilities(
   mcp.registerTool(
     'agy_agent_rollback_turn',
     {
-      description: 'Batch rollback files modified or created by the last AI turn (Git checkout / Trash / Local History)',
+      description: 'Batch rollback files modified or created by the last AI turn (Git checkout / Trash / Local History) and return a redoToken for one-click redo',
       inputSchema: {
-        projectId: z.string().min(1),
+        projectId: z.string().optional(),
         files: z
           .array(
             z.object({
@@ -2883,14 +2883,46 @@ export function registerAgyStudioCapabilities(
               ts: z.number().optional(),
             }),
           )
-          .min(1),
+          .optional(),
+        absPaths: z.array(z.string().min(1)).optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const res = await rollbackAgentTurnFiles(services, args);
-        invalidateWarmCache(args.projectId);
+        const effectiveProjectId = args.projectId || state.getState().activeProjectId || '';
+        const normalizedFiles =
+          args.files && args.files.length > 0
+            ? args.files
+            : (args.absPaths || []).map((absPath) => ({ absPath, action: 'edit' as const }));
+        if (!effectiveProjectId || normalizedFiles.length === 0) {
+          throw new Error('Missing projectId or files to rollback');
+        }
+        const res = await rollbackAgentTurnFiles(services, {
+          projectId: effectiveProjectId,
+          files: normalizedFiles,
+        });
+        invalidateWarmCache(effectiveProjectId);
+        return okResult(res as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_agent_redo_turn',
+    {
+      description: 'Restore files backed up immediately before the last agy_agent_rollback_turn call using its redoToken',
+      inputSchema: {
+        redoToken: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const res = await redoAgentTurnFiles(services, args.redoToken);
+        invalidateWarmCache();
         return okResult(res as unknown as Record<string, unknown>);
       } catch (err) {
         return errResult(err);
@@ -3160,7 +3192,304 @@ export function registerAgyStudioCapabilities(
     },
   );
 
+  // --- v4.0 AI-Native Core: Active Focus Sync, Scope Lock & Type Signature Extraction ---
+
+  mcp.registerTool(
+    'agy_sync_active_focus',
+    {
+      description: 'Sync current active editor file, cursor/selection, diff and latest terminal error to local shared focus snapshot',
+      inputSchema: {
+        projectId: z.string().nullable().optional(),
+        projectName: z.string().optional(),
+        projectRoots: z.array(z.string()).optional(),
+        activeFile: z.string().nullable().optional(),
+        line: z.number().int().min(1).optional(),
+        col: z.number().int().min(1).optional(),
+        selection: z
+          .object({
+            startLine: z.number().int().min(1),
+            endLine: z.number().int().min(1),
+            text: z.string(),
+          })
+          .nullable()
+          .optional(),
+        viewKind: z.enum(['edit', 'diff', 'preview', 'empty']).optional(),
+        diffRelPath: z.string().nullable().optional(),
+        latestTerminalError: z.string().nullable().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const saved = state.saveActiveFocus({
+          projectId: args.projectId ?? null,
+          projectName: args.projectName,
+          projectRoots: args.projectRoots,
+          activeFile: args.activeFile ?? null,
+          line: args.line,
+          col: args.col,
+          selection: args.selection
+            ? {
+                startLine: args.selection.startLine,
+                endLine: args.selection.endLine,
+                text: args.selection.text.slice(0, 6000),
+              }
+            : null,
+          viewKind: args.viewKind,
+          diffRelPath: args.diffRelPath ?? null,
+          latestTerminalError: args.latestTerminalError ? args.latestTerminalError.slice(0, 4000) : null,
+          updatedAt: Date.now(),
+        });
+        return okResult({ ok: true, focus: saved });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // Public lightweight model-visible tool (~35 tokens): lets Antigravity see the user's live focus in AGY Studio
+  mcp.registerTool(
+    'get_agy_studio_context',
+    {
+      title: 'Get AGY Studio Active Context',
+      description:
+        'Read the user\'s current active file, cursor line, selected code, and latest terminal error in AGY Studio when the user refers to "this file / here / current error" without giving a path.',
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const focus = state.readActiveFocus();
+        const st = state.getState();
+        const activeProj = st.projects.find((p) => p.id === st.activeProjectId) || null;
+        return okResult({
+          ok: true,
+          focus,
+          activeProject: activeProj ? { id: activeProj.id, name: activeProj.name, roots: activeProj.roots } : null,
+          protectedPaths: st.protectedPaths ?? [],
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_toggle_protected_path',
+    {
+      description: 'Toggle Scope Lock protection on a file or directory to guard against unintended AI modifications',
+      inputSchema: {
+        absPath: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const allowedRoots = state.getAllAllowedRoots();
+        const realPath = assertWithinAllowedRoots(args.absPath, allowedRoots);
+        const res = state.toggleProtectedPath(realPath);
+        return okResult({ ok: true, absPath: realPath, ...res });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  mcp.registerTool(
+    'agy_extract_type_context',
+    {
+      description: 'Extract compact exported TypeScript/JS interfaces, types, and referenced local type definitions to feed AI with minimal tokens',
+      inputSchema: {
+        absPath: z.string().min(1),
+        maxBytes: z.number().int().min(512).max(16384).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const allowedRoots = state.getAllAllowedRoots();
+        const realPath = assertWithinAllowedRoots(args.absPath, allowedRoots);
+        const res = extractCompactTypeContext(realPath, allowedRoots, args.maxBytes ?? 6000);
+        return okResult({ ok: true, ...res });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
   return toolHandlers;
+}
+
+interface RedoFileBackup {
+  absPath: string;
+  existed: boolean;
+  content?: string;
+}
+
+const turnRedoStore = new Map<string, { createdAt: number; files: RedoFileBackup[] }>();
+
+function pruneRedoStore(): void {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [k, v] of turnRedoStore.entries()) {
+    if (v.createdAt < cutoff) turnRedoStore.delete(k);
+  }
+  while (turnRedoStore.size > 20) {
+    const oldest = turnRedoStore.keys().next().value;
+    if (oldest) turnRedoStore.delete(oldest);
+    else break;
+  }
+}
+
+export async function redoAgentTurnFiles(
+  services: Pick<ServerServices, 'state' | 'fs'>,
+  redoToken: string,
+): Promise<{ ok: true; restored: string[]; skipped: Array<{ absPath: string; reason: string }> }> {
+  const entry = turnRedoStore.get(redoToken);
+  if (!entry) {
+    throw new Error('Redo snapshot expired or not found');
+  }
+  const allowedRoots = services.state.getAllAllowedRoots();
+  const restored: string[] = [];
+  const skipped: Array<{ absPath: string; reason: string }> = [];
+
+  for (const f of entry.files) {
+    let realPath: string;
+    try {
+      realPath = assertWithinAllowedRoots(f.absPath, allowedRoots);
+    } catch (err) {
+      skipped.push({ absPath: f.absPath, reason: err instanceof Error ? err.message : '路径超出允许范围' });
+      continue;
+    }
+    try {
+      if (f.existed && typeof f.content === 'string') {
+        fs.mkdirSync(path.dirname(realPath), { recursive: true });
+        services.fs.writeFile({ absPath: realPath, content: f.content, force: true });
+        services.state.clearDraft(realPath);
+        restored.push(realPath);
+      } else {
+        skipped.push({ absPath: realPath, reason: '无内容可恢复' });
+      }
+    } catch (err) {
+      skipped.push({ absPath: realPath, reason: err instanceof Error ? err.message : '重做恢复失败' });
+    }
+  }
+  turnRedoStore.delete(redoToken);
+  return { ok: true, restored, skipped };
+}
+
+function extractDeclarationsFromSource(source: string): string[] {
+  const lines = source.split(/\r?\n/);
+  const blocks: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (/^(export\s+)?(interface|type|enum)\s+[A-Za-z0-9_$]+/.test(trimmed)) {
+      const start = i;
+      let braceDepth = 0;
+      let seenBrace = false;
+      const chunk: string[] = [];
+      while (i < lines.length && i - start < 45) {
+        const cur = lines[i];
+        chunk.push(cur);
+        for (const ch of cur) {
+          if (ch === '{') {
+            braceDepth++;
+            seenBrace = true;
+          } else if (ch === '}') {
+            braceDepth--;
+          }
+        }
+        i++;
+        if (seenBrace && braceDepth <= 0) break;
+        if (!seenBrace && (cur.trim().endsWith(';') || (i - start > 0 && cur.trim() === ''))) break;
+      }
+      blocks.push(chunk.join('\n'));
+      continue;
+    }
+    if (/^export\s+(async\s+)?(function|class)\s+[A-Za-z0-9_$]+/.test(trimmed)) {
+      const sig = trimmed.replace(/\{[\s\S]*$/, '').trim();
+      if (sig) blocks.push(sig);
+    }
+    i++;
+  }
+  return blocks;
+}
+
+export function extractCompactTypeContext(
+  realPath: string,
+  allowedRoots: string[],
+  maxBytes = 6000,
+): { summary: string; filesIncluded: string[]; totalBytes: number } {
+  const visited = new Set<string>();
+  const sections: string[] = [];
+  const filesIncluded: string[] = [];
+  let usedBytes = 0;
+
+  const appendSection = (filePath: string, decls: string[]) => {
+    if (decls.length === 0) return;
+    const header = `// ${path.basename(filePath)} (${filePath})\n`;
+    const body = decls.join('\n\n');
+    const block = `${header}${body}`;
+    if (usedBytes + block.length > maxBytes) {
+      const remain = Math.max(0, maxBytes - usedBytes - header.length - 20);
+      if (remain > 80) {
+        sections.push(`${header}${body.slice(0, remain)}\n// ...truncated`);
+        filesIncluded.push(filePath);
+        usedBytes = maxBytes;
+      }
+      return;
+    }
+    sections.push(block);
+    filesIncluded.push(filePath);
+    usedBytes += block.length + 2;
+  };
+
+  const resolveImportCandidate = (fromFile: string, spec: string): string | null => {
+    if (!spec.startsWith('.')) return null;
+    const base = path.resolve(path.dirname(fromFile), spec);
+    const exts = ['', '.ts', '.tsx', '.d.ts', '.js', '.jsx', '/index.ts', '/index.tsx', '/index.d.ts'];
+    for (const ext of exts) {
+      const cand = `${base}${ext}`;
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return assertWithinAllowedRoots(cand, allowedRoots);
+        }
+      } catch {
+        // ignore outside allowed roots
+      }
+    }
+    return null;
+  };
+
+  if (fs.existsSync(realPath) && fs.statSync(realPath).isFile()) {
+    visited.add(realPath);
+    const raw = fs.readFileSync(realPath, 'utf8');
+    appendSection(realPath, extractDeclarationsFromSource(raw));
+
+    const importRe = /import\s+(?:type\s+)?[\s\S]*?\s+from\s+['"]([^'"]+)['"]/g;
+    let m: RegExpExecArray | null;
+    let importCount = 0;
+    while ((m = importRe.exec(raw)) !== null && importCount < 8 && usedBytes < maxBytes) {
+      const spec = m[1];
+      const resolved = resolveImportCandidate(realPath, spec);
+      if (!resolved || visited.has(resolved)) continue;
+      visited.add(resolved);
+      importCount++;
+      try {
+        const depRaw = fs.readFileSync(resolved, 'utf8');
+        appendSection(resolved, extractDeclarationsFromSource(depRaw));
+      } catch {
+        // ignore unreadable dependency
+      }
+    }
+  }
+
+  const summary = sections.join('\n\n');
+  return {
+    summary,
+    filesIncluded,
+    totalBytes: Buffer.byteLength(summary, 'utf8'),
+  };
 }
 
 export async function rollbackAgentTurnFiles(
@@ -3170,7 +3499,7 @@ export async function rollbackAgentTurnFiles(
     files: Array<{ absPath: string; action?: 'edit' | 'create' | 'read'; ts?: number }>;
     trashDir?: string;
   },
-): Promise<{ ok: true; restored: string[]; skipped: Array<{ absPath: string; reason: string }> }> {
+): Promise<{ ok: true; restored: string[]; skipped: Array<{ absPath: string; reason: string }>; redoToken?: string }> {
   const { state, queue, fs: fsEngine, history } = services;
   const project = state.getProject(params.projectId);
   if (!project) throw new Error(`Project not found: ${params.projectId}`);
@@ -3189,13 +3518,16 @@ export async function rollbackAgentTurnFiles(
 
   const restored: string[] = [];
   const skipped: Array<{ absPath: string; reason: string }> = [];
+  const redoBackups: RedoFileBackup[] = [];
 
   const backupIfText = (realPath: string) => {
     try {
       if (!fs.existsSync(realPath) || !fs.statSync(realPath).isFile()) return;
       const buf = fs.readFileSync(realPath);
       if (!isBinaryBuffer(buf) && buf.length <= 512 * 1024) {
-        history.saveSnapshot(realPath, buf.toString('utf8'));
+        const text = buf.toString('utf8');
+        history.saveSnapshot(realPath, text);
+        redoBackups.push({ absPath: realPath, existed: true, content: text });
       }
     } catch {
       // non-fatal backup failure
@@ -3280,5 +3612,12 @@ export async function rollbackAgentTurnFiles(
     }
   }
 
-  return { ok: true, restored, skipped };
+  let redoToken: string | undefined;
+  if (restored.length > 0 && redoBackups.length > 0) {
+    pruneRedoStore();
+    redoToken = `redo_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    turnRedoStore.set(redoToken, { createdAt: Date.now(), files: redoBackups });
+  }
+
+  return { ok: true, restored, skipped, ...(redoToken ? { redoToken } : {}) };
 }

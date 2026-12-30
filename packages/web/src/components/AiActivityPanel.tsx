@@ -25,6 +25,7 @@ interface Props {
   onRollbackSingleFile: (item: AgentActivityItem) => void;
   onOpenAiItem: (item: AgentActivityItem, openSourceOnly?: boolean) => void;
   onStartNextUnreviewed: (unreviewedItems: AgentActivityItem[]) => void;
+  onStartSessionHandoff?: () => void;
 }
 
 interface AggregatedAiFile {
@@ -71,6 +72,7 @@ export function AiActivityPanel({
   onRollbackSingleFile,
   onOpenAiItem,
   onStartNextUnreviewed,
+  onStartSessionHandoff,
 }: Props): JSX.Element {
   const zh = locale === 'zh-CN';
   const lastTurnItems = useMemo(() => filterLastTurnAiItems(aiItems), [aiItems]);
@@ -171,6 +173,16 @@ export function AiActivityPanel({
           >
             <DiffIcon size={13} />
           </button>
+          {onStartSessionHandoff && (
+            <button
+              type="button"
+              class="icon-btn"
+              data-tip={zh ? '生成无损交接包并在新对话无缝续跑' : 'Session Handoff to New Chat'}
+              onClick={onStartSessionHandoff}
+            >
+              <ExternalIcon size={13} />
+            </button>
+          )}
           <button
             type="button"
             class="icon-btn"

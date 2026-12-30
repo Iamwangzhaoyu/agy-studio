@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import type { ProjectScriptItem, RepoInfo } from '@shared/types';
+import type { AgentActivityItem, ProjectScriptItem, RepoInfo } from '@shared/types';
 import { fmtShortcut } from '../utils/platform';
-import { ChevronIcon, GitBranchIcon, ListIcon, XIcon } from './Icons';
+import { estimateTokens, formatTokenCount } from '../utils/tokenEstimate';
+import { ChevronIcon, GitBranchIcon, ListIcon, SparklesIcon, XIcon } from './Icons';
 
 export interface EditorCursorState {
   line: number;
@@ -52,6 +53,11 @@ interface Props {
   autoSave?: boolean;
   contextPills?: Array<{ label: string; text: string }>;
   pinnedScripts?: ProjectScriptItem[];
+  focusSyncEnabled?: boolean;
+  focusFileLabel?: string | null;
+  aiTrailItems?: AgentActivityItem[];
+  onToggleFocusSync?: () => void;
+  onOpenAiTrailItem?: (item: AgentActivityItem) => void;
   onRunPinnedScript?: (sc: ProjectScriptItem) => void;
   onUnpinScript?: (sc: ProjectScriptItem) => void;
   onOpenContextCart?: () => void;
@@ -102,6 +108,11 @@ export function StatusBar({
   autoSave = false,
   contextPills = [],
   pinnedScripts = [],
+  focusSyncEnabled = true,
+  focusFileLabel = null,
+  aiTrailItems = [],
+  onToggleFocusSync,
+  onOpenAiTrailItem,
   onRunPinnedScript,
   onUnpinScript,
   onOpenContextCart,
@@ -208,8 +219,65 @@ export function StatusBar({
           data-tip="打开智能上下文装配篮（打包代码片段 + Diff + Problems + 终端报错发给 Antigravity）"
         >
           <ListIcon size={11} />
-          <span>{contextPills.length > 0 ? `${contextPills.length} 上下文` : '上下文篮'}</span>
+          <span>
+            {contextPills.length > 0
+              ? `${contextPills.length} 上下文 · ${formatTokenCount(contextPills.reduce((s, p) => s + estimateTokens(p.text), 0))}`
+              : '上下文篮'}
+          </span>
         </span>
+        {onToggleFocusSync && (
+          <button
+            type="button"
+            class={`status-btn status-focus-sync ${focusSyncEnabled ? 'active' : ''}`}
+            onClick={onToggleFocusSync}
+            data-tip={
+              focusSyncEnabled
+                ? `人机焦点同步已开启（Antigravity 可直接感知你正在看的文件与选区${focusFileLabel ? `: ${focusFileLabel}` : ''}），点击暂停`
+                : '人机焦点同步已暂停，点击开启'
+            }
+          >
+            <span class={`status-focus-dot ${focusSyncEnabled ? 'on' : ''}`} />
+            <span class="status-focus-label">
+              {focusSyncEnabled ? (focusFileLabel ? `同步 · ${focusFileLabel}` : '焦点同步') : '同步暂停'}
+            </span>
+          </button>
+        )}
+        {(() => {
+          const cutoff = Date.now() - 10 * 60 * 1000;
+          const seen = new Set<string>();
+          const recent: AgentActivityItem[] = [];
+          for (const it of aiTrailItems) {
+            if (!it.absPath || !it.ts || it.ts < cutoff) continue;
+            if (seen.has(it.absPath)) continue;
+            seen.add(it.absPath);
+            recent.push(it);
+            if (recent.length >= 4) break;
+          }
+          if (recent.length === 0) return null;
+          const ordered = recent.reverse();
+          return (
+            <span class="status-ai-trail" data-tip="AI 最近 10 分钟阅读与修改轨迹（点击任意节点直跳文件）">
+              <SparklesIcon size={10} />
+              {ordered.map((it, idx) => {
+                const name = it.absPath.split(/[\\/]/).pop() || it.absPath;
+                const verb = it.action === 'read' ? '读' : it.action === 'create' ? '新' : '改';
+                return (
+                  <span key={`${it.absPath}:${it.ts}`} class={`status-trail-step ${idx < ordered.length - 2 ? 'trail-extra' : ''}`}>
+                    {idx > 0 && <span class="status-trail-arrow">→</span>}
+                    <button
+                      type="button"
+                      class={`status-trail-link ${it.action !== 'read' ? 'edited' : ''}`}
+                      onClick={() => onOpenAiTrailItem?.(it)}
+                      data-tip={`${verb}: ${it.absPath}`}
+                    >
+                      {name}({verb})
+                    </button>
+                  </span>
+                );
+              })}
+            </span>
+          );
+        })()}
         {pinnedScripts.slice(0, 4).map((sc) => (
           <span key={`${sc.cwd}:${sc.source}:${sc.name}`} class="status-pinned-script">
             <button

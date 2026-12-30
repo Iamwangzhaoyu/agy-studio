@@ -93,6 +93,7 @@ import {
   InlineCommentListPopover,
   type InlineCommentDraftState,
 } from './InlineCommentPopovers';
+import { InlineEditPopover, type InlineEditAnchor } from './InlineEditPopover';
 
 const editorViewStateMap = new Map<string, { scrollTop: number; scrollLeft: number; anchor: number; head: number }>();
 const LSP_SUPPORTED_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python']);
@@ -140,6 +141,8 @@ interface Props {
   docSyncIn?: { absPath: string; content: string; sha256?: string; saved?: boolean; nonce: number } | null;
   onNextSearchMatch?: () => void;
   onPrevSearchMatch?: () => void;
+  protectedPaths?: string[];
+  onActiveSelectionChange?: (sel: { startLine: number; endLine: number; text: string } | null) => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
@@ -187,6 +190,8 @@ export function CodeEditor({
   docSyncIn = null,
   onNextSearchMatch,
   onPrevSearchMatch,
+  protectedPaths = [],
+  onActiveSelectionChange,
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
@@ -382,6 +387,10 @@ export function CodeEditor({
     endLine: number;
     text: string;
   } | null>(null);
+  const [inlineEditAnchor, setInlineEditAnchor] = useState<InlineEditAnchor | null>(null);
+  const onActiveSelectionChangeRef = useRef(onActiveSelectionChange);
+  onActiveSelectionChangeRef.current = onActiveSelectionChange;
+  const openInlineEditRef = useRef<(v: EditorView | null, overridePos?: { x: number; y: number }) => void>(() => {});
   const [editorCtxMenu, setEditorCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [blamePopover, setBlamePopover] = useState<{ info: GitBlameLineInfo; x: number; y: number } | null>(null);
@@ -470,6 +479,31 @@ export function CodeEditor({
   };
   const openInlineCommentAtSelectionRef = useRef(openInlineCommentAtSelection);
   openInlineCommentAtSelectionRef.current = openInlineCommentAtSelection;
+
+  openInlineEditRef.current = (view: EditorView | null, overridePos?: { x: number; y: number }) => {
+    if (!view) return;
+    const sel = view.state.selection.main;
+    const startLine = view.state.doc.lineAt(sel.from).number;
+    const endPos = sel.to > sel.from ? sel.to - 1 : sel.to;
+    const endLine = view.state.doc.lineAt(endPos).number;
+    const code = sel.empty
+      ? view.state.doc.line(startLine).text
+      : view.state.sliceDoc(sel.from, sel.to);
+    const coords = overridePos ?? view.coordsAtPos(sel.to);
+    const x = coords ? ('x' in coords ? coords.x : coords.left) : 240;
+    const y = coords ? ('y' in coords ? coords.y : coords.bottom + 8) : 120;
+    setSelectionBubble(null);
+    setInlineEditAnchor({
+      x,
+      y,
+      absPath,
+      fileName,
+      startLine,
+      endLine: Math.max(startLine, endLine),
+      language: fileInfo?.language || '',
+      code,
+    });
+  };
 
   const submitInlineComment = async () => {
     if (!commentDraft || !commentText.trim() || commentSubmitting) return;
@@ -1417,6 +1451,31 @@ export function CodeEditor({
           },
         },
         {
+          key: 'Mod-i',
+          run: (v) => {
+            openInlineEditRef.current(v);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-y',
+          run: () => {
+            const firstHunk = aiHunksRef.current[0];
+            if (!firstHunk) return false;
+            aiHunkActionRef.current.onKeep(firstHunk.index);
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-n',
+          run: () => {
+            const firstHunk = aiHunksRef.current[0];
+            if (!firstHunk) return false;
+            aiHunkActionRef.current.onReject(firstHunk.index);
+            return true;
+          },
+        },
+        {
           key: 'Shift-Alt-f',
           run: () => {
             void handleFormatRef.current(false);
@@ -2045,19 +2104,22 @@ export function CodeEditor({
                 if (selectedText.trim().length > 0) {
                   const startLine = update.state.doc.lineAt(sel.from).number;
                   const endLine = update.state.doc.lineAt(sel.to).number;
+                  onActiveSelectionChangeRef.current?.({ startLine, endLine, text: selectedText.slice(0, 4000) });
                   const coords = update.view.coordsAtPos(sel.from) || update.view.coordsAtPos(sel.to);
                   if (coords) {
                     const vw = window.innerWidth || 960;
-                    const bubbleW = 248;
+                    const bubbleW = 310;
                     const x = Math.max(10, Math.min(coords.left, vw - bubbleW - 10));
                     const y = coords.top > 56 ? coords.top - 38 : coords.bottom + 8;
                     setSelectionBubble({ x, y, startLine, endLine, text: selectedText });
                   }
                 } else {
                   setSelectionBubble(null);
+                  onActiveSelectionChangeRef.current?.(null);
                 }
               } else {
                 setSelectionBubble(null);
+                onActiveSelectionChangeRef.current?.(null);
               }
             }
             if (update.docChanged) {
@@ -3524,10 +3586,32 @@ export function CodeEditor({
             <button
               type="button"
               class="ed-sel-btn primary"
+              data-tip={`原地输入修改指令直发 Antigravity 精确改写此选区 (${fmtShortcut('⌘I')})`}
+              onClick={() => {
+                setInlineEditAnchor({
+                  x: selectionBubble.x,
+                  y: selectionBubble.y + 34,
+                  absPath,
+                  fileName,
+                  startLine: selectionBubble.startLine,
+                  endLine: selectionBubble.endLine,
+                  language: fileInfo?.language || '',
+                  code: selectionBubble.text,
+                });
+                setSelectionBubble(null);
+              }}
+            >
+              <SparklesIcon size={11} />
+              <span>AI 改写</span>
+              <span class="kbd">{fmtShortcut('⌘I')}</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn"
               data-tip={`将选中代码作为上下文引用附着到 Antigravity 对话 (${fmtShortcut('⌘L')})`}
               onClick={() => void handleQuoteSelection()}
             >
-              <span>@ 引用到对话</span>
+              <span>@ 引用</span>
               <span class="kbd">{fmtShortcut('⌘L')}</span>
             </button>
             <button
@@ -4506,6 +4590,21 @@ export function CodeEditor({
           </div>,
           document.body,
         )}
+      {inlineEditAnchor && (
+        <InlineEditPopover
+          locale={locale}
+          anchor={inlineEditAnchor}
+          protectedPaths={protectedPaths}
+          onSubmit={async (prompt) => {
+            const status = await bridge.sendMessageToAI(prompt, false);
+            onToast(
+              status === 'sent' ? '已发送局部改写指令给 Antigravity' : '已复制到剪贴板，请粘贴发送给 Antigravity',
+              'success',
+            );
+          }}
+          onClose={() => setInlineEditAnchor(null)}
+        />
+      )}
       {commentDraft && (
         <InlineCommentComposerPopover
           draft={commentDraft}
