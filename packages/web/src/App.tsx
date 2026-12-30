@@ -36,14 +36,14 @@ import { EmptyWorkspaceDashboard } from './components/EmptyWorkspaceDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
-import { FolderIcon, XIcon } from './components/Icons';
+import { FolderIcon, PaperclipIcon, XIcon } from './components/Icons';
 import { MultiBufferDiff, type MultiBufferMode } from './components/MultiBufferDiff';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { ShortcutsModal, type ShortcutEntry } from './components/ShortcutsModal';
-import { AiActivityPanel } from './components/AiActivityPanel';
+import { AiActivityPanel, resolveAiFileGitState } from './components/AiActivityPanel';
 import { AiReviewCapsule, type AiLspCheckError } from './components/AiReviewCapsule';
 import { filterLastTurnAiItems } from './components/MultiBufferDiff';
 import { SourceControl } from './components/SourceControl';
@@ -55,6 +55,14 @@ import { WelcomeView } from './components/WelcomeView';
 import type { GlobalSearchHighlightSpec } from './extensions/cursorExtras';
 import { t } from './i18n';
 import { extractClipboardErrorMatch, type ClipboardErrorMatch } from './utils/errorStackParser';
+import {
+  clearCrossDragSession,
+  getActiveCrossDragEntries,
+  isLeftEdgeDropOut,
+  subscribeCrossDrag,
+  toFileUri,
+  type CrossDragEntry,
+} from './utils/crossDrag';
 import { fmtShortcut, isMac } from './utils/platform';
 import { detectFilePreviewCategory, findOwningRepo, isUniversalBinaryExt } from './utils/universalFilePreview';
 
@@ -245,9 +253,13 @@ export function App(): JSX.Element {
   >([]);
   const navIdxRef = useRef(-1);
   const closedTabsRef = useRef<Record<string, OpenEditorTab[]>>({});
-  const openAiFileRef = useRef<(absPath: string, workspacePaths?: string[], preferDiff?: boolean) => Promise<void>>(
-    async () => {},
-  );
+  const openAiFileRef = useRef<
+    (absPath: string, workspacePaths?: string[], preferDiff?: boolean, activityTs?: number) => Promise<void>
+  >(async () => {});
+  const [activeCrossDrag, setActiveCrossDrag] = useState<CrossDragEntry[]>([]);
+  const [chatDockOver, setChatDockOver] = useState(false);
+  const internalDropConsumedRef = useRef(false);
+  const attachEntriesRef = useRef<(entries: CrossDragEntry[]) => Promise<void>>(async () => {});
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -502,9 +514,9 @@ export function App(): JSX.Element {
       showToast('当前没有待审阅的 AI 修改文件', 'info');
       return;
     }
-    setAiReviewQueue({ items: edited, index: 0, reviewed: new Set() });
+    setAiReviewQueue({ items: edited, index: 0, reviewed: new Set(viewedPaths) });
     const first = edited[0];
-    if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
+    if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true, first.ts);
   };
 
   const stepAiReview = (delta: -1 | 1) => {
@@ -512,7 +524,7 @@ export function App(): JSX.Element {
       if (!prev || prev.items.length === 0) return null;
       const nextIdx = (prev.index + delta + prev.items.length) % prev.items.length;
       const nextItem = prev.items[nextIdx];
-      if (nextItem) void openAiFileRef.current(nextItem.absPath, nextItem.workspacePaths, true);
+      if (nextItem) void openAiFileRef.current(nextItem.absPath, nextItem.workspacePaths, true, nextItem.ts);
       return { ...prev, index: nextIdx };
     });
   };
@@ -914,14 +926,14 @@ export function App(): JSX.Element {
                 if (!it?.absPath || seen.has(it.absPath)) continue;
                 seen.add(it.absPath);
                 merged.push(it);
-                if (merged.length >= 25) break;
+                if (merged.length >= 50) break;
               }
               return merged;
             });
             if (!firstRun && uiStateRef.current.followAi) {
               const latestEdit = aiRes.items.find((x) => x.action !== 'read');
               if (latestEdit) {
-                void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true);
+                void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true, latestEdit.ts);
               }
             }
           }
@@ -1787,7 +1799,12 @@ export function App(): JSX.Element {
     }
   };
 
-  openAiFileRef.current = async (absPath: string, workspacePaths?: string[], preferDiff = false) => {
+  openAiFileRef.current = async (
+    absPath: string,
+    workspacePaths?: string[],
+    preferDiff = false,
+    activityTs?: number,
+  ) => {
     try {
       const res = await bridge.callTool<{
         absPath: string;
@@ -1825,8 +1842,10 @@ export function App(): JSX.Element {
           ? absPath.slice(matchedRepo.path.length).replace(/^[\\/]/, '')
           : absPath.split(/[\\/]/).slice(-2).join('/');
       if (preferDiff && matchedRepo) {
+        const gitState = resolveAiFileGitState(absPath, snap);
+        const diffMode: 'working' | 'staged' = gitState === 'staged' ? 'staged' : 'working';
         openEditorTab(targetProjectId, {
-          key: `diff:working::${absPath}`,
+          key: `diff:${diffMode}:ai:${absPath}`,
           kind: 'diff',
           absPath,
           relPath,
@@ -1834,7 +1853,9 @@ export function App(): JSX.Element {
           repoPath: matchedRepo.path,
           repoName: matchedRepo.name,
           repoColor: matchedRepo.color,
-          diffMode: 'working',
+          diffMode,
+          smartFallback: true,
+          activityTs,
         });
       } else {
         openEditorTab(targetProjectId, {
@@ -2028,12 +2049,93 @@ export function App(): JSX.Element {
   };
 
   const handleAttachPath = async (absPath: string, isDir: boolean, label: string) => {
+    const cleanLabel = label || absPath.split(/[\\/]/).pop() || absPath;
     const text = isDir
       ? `Referenced Directory: ${absPath}\nPlease inspect files inside this directory as needed.`
       : `Referenced File: ${absPath}`;
-    const status = await bridge.attachContextPill(`${isDir ? '[目录] ' : ''}${label}`, text);
-    showToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
+    const status = await bridge.attachContextPill(
+      `${isDir ? '[目录] ' : ''}${cleanLabel}`,
+      text,
+      {
+        uri: toFileUri(absPath),
+        pageTitle: cleanLabel,
+        selection: absPath,
+      },
+    );
+    showToast(
+      status === 'attached'
+        ? `已挂入 Antigravity 对话：${cleanLabel}`
+        : t(locale, 'copiedFallback'),
+      'success',
+    );
   };
+
+  const handleAttachEntriesToChat = async (entries: CrossDragEntry[]) => {
+    const valid = entries.filter((e) => e && e.absPath);
+    if (valid.length === 0) return;
+    let attachedCount = 0;
+    for (const entry of valid) {
+      const name = entry.label || entry.absPath.split(/[\\/]/).pop() || entry.absPath;
+      const lineRef =
+        typeof entry.line === 'number' && entry.line > 0 ? `#L${Math.floor(entry.line)}` : '';
+      const text = entry.isDir
+        ? `Referenced Directory: ${entry.absPath}`
+        : `Referenced File: ${entry.absPath}${lineRef}`;
+      const st = await bridge.attachContextPill(
+        `${entry.isDir ? '[目录] ' : ''}${name}${lineRef}`,
+        text,
+        {
+          uri: toFileUri(entry.absPath),
+          pageTitle: `${name}${lineRef}`,
+          selection: `${entry.absPath}${lineRef}`,
+        },
+      );
+      if (st === 'attached') attachedCount++;
+    }
+    const firstName = valid[0].label || valid[0].absPath.split(/[\\/]/).pop() || valid[0].absPath;
+    if (attachedCount > 0) {
+      showToast(
+        valid.length === 1
+          ? `已挂入 Antigravity 对话：${firstName}`
+          : `已挂入 ${valid.length} 个文件到 Antigravity 对话`,
+        'success',
+      );
+    } else {
+      showToast(t(locale, 'copiedFallback'), 'info');
+    }
+  };
+  attachEntriesRef.current = handleAttachEntriesToChat;
+
+  useEffect(() => {
+    const unsub = subscribeCrossDrag((entries) => {
+      setActiveCrossDrag(entries);
+      if (entries.length > 0) {
+        internalDropConsumedRef.current = false;
+      } else {
+        setChatDockOver(false);
+      }
+    });
+    const onWindowDrop = () => {
+      internalDropConsumedRef.current = true;
+    };
+    const onWindowDragEnd = (e: DragEvent) => {
+      const entries = getActiveCrossDragEntries();
+      const shouldAttachByLeftEdge =
+        entries.length > 0 && !internalDropConsumedRef.current && isLeftEdgeDropOut(e);
+      clearCrossDragSession();
+      setChatDockOver(false);
+      if (shouldAttachByLeftEdge) {
+        void attachEntriesRef.current(entries);
+      }
+    };
+    window.addEventListener('drop', onWindowDrop, true);
+    window.addEventListener('dragend', onWindowDragEnd, true);
+    return () => {
+      unsub();
+      window.removeEventListener('drop', onWindowDrop, true);
+      window.removeEventListener('dragend', onWindowDragEnd, true);
+    };
+  }, []);
 
   const projectBadges: Record<string, ProjectBadgeInfo> = {};
   for (const p of persisted.projects) {
@@ -3066,9 +3168,25 @@ export function App(): JSX.Element {
                   return next;
                 })
               }
-              onOpenDiff={(repoPath, relPath, diffMode) => {
+              onOpenDiff={(repoPath, relPath, diffMode, commitHash) => {
                 const repo = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo;
                 const absPath = `${repoPath.replace(/[\\/]+$/, '')}/${relPath}`;
+                if (commitHash && activeProject) {
+                  const fileName = relPath.split('/').pop() || relPath;
+                  openEditorTab(activeProject.id, {
+                    key: `diff:commit:${commitHash}:${absPath}`,
+                    kind: 'diff',
+                    absPath,
+                    relPath,
+                    fileName,
+                    repoPath,
+                    repoName: repo?.name || repoPath.split('/').pop() || '',
+                    repoColor: repo?.color || '#3b82f6',
+                    diffMode: 'branch',
+                    commitHash,
+                  });
+                  return;
+                }
                 handleOpenDiff(
                   {
                     repoPath,
@@ -3317,6 +3435,8 @@ export function App(): JSX.Element {
                   compareRef={activeTab.compareRef}
                   compareLeftPath={activeTab.compareLeftPath}
                   commitHash={activeTab.commitHash}
+                  smartFallback={activeTab.smartFallback}
+                  activityTs={activeTab.activityTs}
                   reloadNonce={reloadNonce}
                   saveAllNonce={saveAllNonce}
                   diffFileCounter={curDiffIdx >= 0 ? { current: curDiffIdx + 1, total: allChanged.length } : undefined}
@@ -3494,6 +3614,41 @@ export function App(): JSX.Element {
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
       />
+
+      {activeCrossDrag.length > 0 && (
+        <div
+          class={`drag-to-chat-dock ${chatDockOver ? 'over' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+            if (!chatDockOver) setChatDockOver(true);
+          }}
+          onDragLeave={() => setChatDockOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            internalDropConsumedRef.current = true;
+            const entries = activeCrossDrag.slice();
+            clearCrossDragSession();
+            setChatDockOver(false);
+            void handleAttachEntriesToChat(entries);
+          }}
+        >
+          <div class="drag-to-chat-dock-inner">
+            <PaperclipIcon size={15} />
+            <span class="drag-to-chat-dock-title">
+              {locale === 'zh-CN' ? '松手挂入对话' : 'Drop to Chat'}
+            </span>
+            <span class="drag-to-chat-dock-sub">
+              {activeCrossDrag.length === 1
+                ? activeCrossDrag[0].label || activeCrossDrag[0].absPath.split(/[\\/]/).pop()
+                : locale === 'zh-CN'
+                  ? `${activeCrossDrag.length} 个项目`
+                  : `${activeCrossDrag.length} items`}
+            </span>
+          </div>
+        </div>
+      )}
 
       {booting ? (
         <div class="agy-boot-splash">
@@ -3744,11 +3899,20 @@ export function App(): JSX.Element {
                   <AiActivityPanel
                     locale={locale}
                     aiItems={aiItems}
+                    snapshot={currentRuntime.snapshot}
                     followAi={followAi}
                     reviewedPaths={[...viewedPaths]}
                     projectRoots={activeProject.roots}
                     onToggleFollowAi={() => setFollowAi((v) => !v)}
+                    onToggleReviewed={toggleViewedPath}
                     onOpenMultiBuffer={openMultiBufferTab}
+                    onAttachPath={(abs, isDir, label) => void handleAttachPath(abs, isDir, label)}
+                    onAskAiFile={(item) => {
+                      const fileName = item.absPath.split(/[\\/]/).pop() || item.absPath;
+                      void handleAskAiPrompt(
+                        `请帮我复核并简述你在 \`${item.absPath}\`（${fileName}）中所做的核心改动、潜在边界风险及验证建议。`,
+                      );
+                    }}
                     onRollbackTurn={(items) => {
                       const uniqueItems = [...new Map(items.map((x) => [x.absPath, x])).values()];
                       if (uniqueItems.length === 0) return;
@@ -3827,7 +3991,12 @@ export function App(): JSX.Element {
                       });
                     }}
                     onOpenAiItem={(item, openSourceOnly) => {
-                      void openAiFileRef.current(item.absPath, item.workspacePaths, !openSourceOnly && item.action === 'edit');
+                      void openAiFileRef.current(
+                        item.absPath,
+                        item.workspacePaths,
+                        !openSourceOnly && item.action !== 'read',
+                        item.ts,
+                      );
                     }}
                     onStartNextUnreviewed={(unreviewedItems) => {
                       if (unreviewedItems.length === 0) return;
@@ -3837,7 +4006,7 @@ export function App(): JSX.Element {
                         reviewed: new Set(viewedPaths),
                       });
                       const first = unreviewedItems[0];
-                      if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
+                      if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true, first.ts);
                     }}
                     onStartSessionHandoff={() => void handleStartSessionHandoff()}
                   />
@@ -3892,69 +4061,6 @@ export function App(): JSX.Element {
                     onClick={() => setProtectedAlert(null)}
                   >
                     忽略
-                  </button>
-                </div>
-              </div>
-            )}
-            {aiReviewQueue && aiReviewQueue.items.length > 0 && (
-              <div class="ai-review-bar">
-                <span class="ai-review-badge">
-                  AI 审阅: {aiReviewQueue.index + 1}/{aiReviewQueue.items.length}
-                </span>
-                <span class="ai-review-file" title={aiReviewQueue.items[aiReviewQueue.index]?.absPath}>
-                  {aiReviewQueue.items[aiReviewQueue.index]?.absPath.split(/[\\/]/).pop()}
-                  {aiReviewQueue.reviewed.has(aiReviewQueue.items[aiReviewQueue.index]?.absPath) && ' ✓ 已审阅'}
-                </span>
-                <div class="ai-review-actions">
-                  <button
-                    type="button"
-                    class="btn-secondary"
-                    style={{ height: '20px', fontSize: '11px', padding: '0 6px' }}
-                    disabled={aiReviewQueue.items.length <= 1}
-                    onClick={() => stepAiReview(-1)}
-                  >
-                    上一个
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-secondary"
-                    style={{ height: '20px', fontSize: '11px', padding: '0 6px' }}
-                    disabled={aiReviewQueue.items.length <= 1}
-                    onClick={() => stepAiReview(1)}
-                  >
-                    下一个
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-primary"
-                    style={{ height: '20px', fontSize: '11px', padding: '0 7px' }}
-                    onClick={() => {
-                      const curItem = aiReviewQueue.items[aiReviewQueue.index];
-                      if (!curItem) return;
-                      const nextReviewed = new Set(aiReviewQueue.reviewed);
-                      nextReviewed.add(curItem.absPath);
-                      setViewedPaths((prev) => new Set(prev).add(curItem.absPath));
-                      if (nextReviewed.size >= aiReviewQueue.items.length) {
-                        setAiReviewQueue(null);
-                        showToast(`已完成全部 ${aiReviewQueue.items.length} 个 AI 改动文件的审阅`, 'success');
-                        return;
-                      }
-                      const nextIdx = (aiReviewQueue.index + 1) % aiReviewQueue.items.length;
-                      setAiReviewQueue({ ...aiReviewQueue, index: nextIdx, reviewed: nextReviewed });
-                      const nextItem = aiReviewQueue.items[nextIdx];
-                      if (nextItem) void openAiFileRef.current(nextItem.absPath, nextItem.workspacePaths, true);
-                    }}
-                  >
-                    标记已审阅
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    style={{ width: '20px', height: '20px' }}
-                    data-tip="退出 AI 审阅模式"
-                    onClick={() => setAiReviewQueue(null)}
-                  >
-                    ×
                   </button>
                 </div>
               </div>
@@ -4028,40 +4134,85 @@ export function App(): JSX.Element {
               )}
               {renderDropPreview()}
               {(() => {
+                const projectRoots = activeProject?.roots || [];
                 const lastTurnEdited = [...new Map(
                   filterLastTurnAiItems(aiItems)
                     .filter((x) => x.action !== 'read')
+                    .filter((x) => projectRoots.length === 0 || projectRoots.some((r) => isPathInside(x.absPath, r)))
                     .map((x) => [x.absPath, x]),
                 ).values()];
                 const unreviewed = lastTurnEdited.filter((x) => !viewedPaths.has(x.absPath));
+                const undoableFiles = lastTurnEdited.filter((x) => {
+                  const st = resolveAiFileGitState(x.absPath, currentRuntime.snapshot);
+                  return st === 'uncommitted' || st === 'non-git';
+                });
+                const curQueueItem =
+                  aiReviewQueue && aiReviewQueue.items.length > 0
+                    ? aiReviewQueue.items[aiReviewQueue.index]
+                    : null;
                 return (
                   <AiReviewCapsule
                     locale={locale}
                     remainingFiles={unreviewed.length}
                     totalFiles={lastTurnEdited.length}
+                    canUndoAll={undoableFiles.length > 0}
+                    activeQueue={
+                      aiReviewQueue && curQueueItem
+                        ? {
+                            currentIndex: aiReviewQueue.index,
+                            total: aiReviewQueue.items.length,
+                            fileName: curQueueItem.absPath.split(/[\\/]/).pop() || curQueueItem.absPath,
+                            isCurrentReviewed:
+                              aiReviewQueue.reviewed.has(curQueueItem.absPath) ||
+                              viewedPaths.has(curQueueItem.absPath),
+                            onPrev: () => stepAiReview(-1),
+                            onNext: () => stepAiReview(1),
+                            onMarkCurrentReviewed: () => {
+                              const nextReviewed = new Set(aiReviewQueue.reviewed);
+                              nextReviewed.add(curQueueItem.absPath);
+                              setViewedPaths((prev) => new Set(prev).add(curQueueItem.absPath));
+                              if (nextReviewed.size >= aiReviewQueue.items.length) {
+                                setAiReviewQueue(null);
+                                showToast(`已完成全部 ${aiReviewQueue.items.length} 个 AI 改动文件的审阅`, 'success');
+                                return;
+                              }
+                              const nextIdx = (aiReviewQueue.index + 1) % aiReviewQueue.items.length;
+                              setAiReviewQueue({ ...aiReviewQueue, index: nextIdx, reviewed: nextReviewed });
+                              const nextItem = aiReviewQueue.items[nextIdx];
+                              if (nextItem) {
+                                void openAiFileRef.current(nextItem.absPath, nextItem.workspacePaths, true, nextItem.ts);
+                              }
+                            },
+                            onExit: () => setAiReviewQueue(null),
+                          }
+                        : null
+                    }
                     lspErrors={aiLspErrors}
                     redoToken={lastTurnRedoToken}
                     onAcceptAll={() => {
                       setViewedPaths((prev) => {
                         const next = new Set(prev);
                         for (const f of lastTurnEdited) next.add(f.absPath);
+                        if (aiReviewQueue) {
+                          for (const f of aiReviewQueue.items) next.add(f.absPath);
+                        }
                         return next;
                       });
                       setAiReviewQueue(null);
-                      showToast(`已接受本轮全部 ${lastTurnEdited.length} 个 AI 改动文件`, 'success');
+                      showToast(`已接受全部 ${Math.max(lastTurnEdited.length, aiReviewQueue?.items.length || 0)} 个 AI 改动文件`, 'success');
                     }}
                     onUndoAll={() => {
-                      if (!activeProject || lastTurnEdited.length === 0) return;
+                      if (!activeProject || undoableFiles.length === 0) return;
                       setConfirmRequest({
-                        title: '撤销本轮全部 AI 改动',
-                        message: `确认撤销本轮 AI 修改的 ${lastTurnEdited.length} 个文件？撤销后支持一键「重做恢复」。`,
+                        title: '撤销本轮未提交的 AI 改动',
+                        message: `确认撤销本轮未提交的 ${undoableFiles.length} 个 AI 修改文件？撤销后支持一键「重做恢复」。`,
                         confirmLabel: '确认撤销',
                         danger: true,
                         onConfirm: async () => {
                           try {
                             const res = await bridge.callTool<{ restored?: string[]; redoToken?: string }>('agy_agent_rollback_turn', {
                               projectId: activeProject.id,
-                              files: lastTurnEdited.map((x) => ({ absPath: x.absPath, action: x.action, ts: x.ts })),
+                              files: undoableFiles.map((x) => ({ absPath: x.absPath, action: x.action, ts: x.ts })),
                             });
                             if (res.redoToken) setLastTurnRedoToken(res.redoToken);
                             showToast(`已撤销 ${res.restored?.length ?? 0} 个 AI 改动文件`, 'success');
@@ -4094,7 +4245,7 @@ export function App(): JSX.Element {
                         reviewed: new Set(viewedPaths),
                       });
                       const first = unreviewed[0];
-                      if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
+                      if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true, first.ts);
                     }}
                     onFixLspErrors={() => {
                       if (aiLspErrors.length === 0) return;

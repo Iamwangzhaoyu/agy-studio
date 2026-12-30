@@ -605,23 +605,37 @@ class AgyBridge {
     return task;
   }
 
-  private contextPills: Array<{ id: string; label: string; text: string }> = [];
+  private contextPills: Array<{
+    id: string;
+    label: string;
+    text: string;
+    uri?: string;
+    pageTitle?: string;
+    selection?: string;
+  }> = [];
   private pillSeq = 0;
 
   getContextPills(): Array<{ label: string; text: string }> {
     return this.contextPills.map(({ label, text }) => ({ label, text }));
   }
 
-  private async syncContextPills(latestPill?: { id: string; label: string; text: string }): Promise<'attached' | 'copied'> {
+  private async syncContextPills(latestPill?: {
+    id: string;
+    label: string;
+    text: string;
+    uri?: string;
+    pageTitle?: string;
+    selection?: string;
+  }): Promise<'attached' | 'copied'> {
     const combined = this.contextPills.map((p) => p.text).join('\n\n');
     if (this.mode === 'sidecar' && window.sidecar?.ui?.addArtifactComment && latestPill) {
       try {
         await window.sidecar.ui.addArtifactComment({
           id: latestPill.id,
-          uri: `agy-studio://context/${encodeURIComponent(latestPill.id)}`,
+          uri: latestPill.uri || `agy-studio://context/${encodeURIComponent(latestPill.id)}`,
           comment: latestPill.text,
-          selection: latestPill.label,
-          pageTitle: 'AGY Studio',
+          selection: latestPill.selection || latestPill.label,
+          pageTitle: latestPill.pageTitle || latestPill.label || 'AGY Studio',
         });
         return 'attached';
       } catch {
@@ -646,14 +660,25 @@ class AgyBridge {
     return 'copied';
   }
 
-  async attachContextPill(label: string, text: string): Promise<'attached' | 'copied'> {
+  async attachContextPill(
+    label: string,
+    text: string,
+    opts?: { uri?: string; pageTitle?: string; selection?: string },
+  ): Promise<'attached' | 'copied'> {
     const idx = this.contextPills.findIndex((p) => p.label === label);
-    let item: { id: string; label: string; text: string };
+    let item: {
+      id: string;
+      label: string;
+      text: string;
+      uri?: string;
+      pageTitle?: string;
+      selection?: string;
+    };
     if (idx >= 0) {
-      item = { ...this.contextPills[idx], label, text };
+      item = { ...this.contextPills[idx], label, text, ...opts };
       this.contextPills[idx] = item;
     } else {
-      item = { id: `agy_pill_${++this.pillSeq}_${Date.now()}`, label, text };
+      item = { id: `agy_pill_${++this.pillSeq}_${Date.now()}`, label, text, ...opts };
       this.contextPills.push(item);
     }
     if (this.contextPills.length > 12) this.contextPills.shift();

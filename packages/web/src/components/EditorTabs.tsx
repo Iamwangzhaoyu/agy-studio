@@ -23,6 +23,8 @@ export interface OpenEditorTab {
   compareRef?: string;
   compareLeftPath?: string;
   commitHash?: string;
+  smartFallback?: boolean;
+  activityTs?: number;
   dirty?: boolean;
   pinned?: boolean;
   preview?: boolean;

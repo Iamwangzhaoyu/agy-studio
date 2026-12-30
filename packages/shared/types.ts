@@ -309,6 +309,9 @@ export interface DiffResult {
   hunks: DiffHunk[];
   editable: boolean;
   draft?: DraftEntry | null;
+  diffSource?: 'working' | 'staged' | 'commit' | 'branch';
+  resolvedCommitHash?: string;
+  resolvedCommitMessage?: string;
 }
 
 export interface BranchInfo {

@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const MAX_JSONL_BYTES = 128 * 1024;
 const KEEP_RECENT_LINES = 200;
-const TURN_WINDOW_MS = 8000;
+const TURN_WINDOW_MS = 90_000;
 
 function extractPaths(toolName, args, cwd) {
   const out = [];

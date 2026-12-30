@@ -1,6 +1,6 @@
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
-import { AlertTriangleIcon, CheckIcon, SparklesIcon, UndoIcon } from './Icons';
+import { AlertTriangleIcon, CheckIcon, SparklesIcon, UndoIcon, XIcon } from './Icons';
 
 export interface AiLspCheckError {
   absPath: string;
@@ -11,10 +11,23 @@ export interface AiLspCheckError {
   source?: string;
 }
 
+export interface ActiveReviewQueueInfo {
+  currentIndex: number;
+  total: number;
+  fileName: string;
+  isCurrentReviewed: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+  onMarkCurrentReviewed: () => void;
+  onExit: () => void;
+}
+
 interface Props {
   locale: Locale;
   remainingFiles: number;
   totalFiles: number;
+  canUndoAll?: boolean;
+  activeQueue?: ActiveReviewQueueInfo | null;
   lspErrors: AiLspCheckError[];
   redoToken: string | null;
   onAcceptAll: () => void;
@@ -25,13 +38,15 @@ interface Props {
 }
 
 /**
- * Floating bottom-center Cursor-style AI Review Capsule.
- * Only renders when there are unreviewed AI-modified files, silent LSP errors, or a pending Redo token.
+ * Unified, restrained bottom-center AI Review Capsule.
+ * Merges the old top review bar and bottom capsule into one refined Liquid Glass surface.
  */
 export function AiReviewCapsule({
   locale,
   remainingFiles,
   totalFiles,
+  canUndoAll = true,
+  activeQueue,
   lspErrors,
   redoToken,
   onAcceptAll,
@@ -41,68 +56,131 @@ export function AiReviewCapsule({
   onFixLspErrors,
 }: Props): JSX.Element | null {
   const zh = locale === 'zh-CN';
+  const hasQueue = Boolean(activeQueue && activeQueue.total > 0);
   const hasReviewWork = remainingFiles > 0;
   const hasErrors = lspErrors.length > 0;
 
-  if (!hasReviewWork && !hasErrors && !redoToken) {
+  if (!hasQueue && !hasReviewWork && !hasErrors && !redoToken) {
     return null;
   }
 
   return (
     <div class="ai-review-capsule" role="region" aria-label={zh ? 'AI 改动审阅胶囊' : 'AI Review Capsule'}>
-      {hasReviewWork && (
+      {hasQueue && activeQueue ? (
         <>
           <span class="ai-capsule-status">
             <SparklesIcon size={12} />
-            <span>
-              {zh
-                ? `AI 改动 · 剩 ${remainingFiles}/${totalFiles}`
-                : `AI Changes · ${remainingFiles}/${totalFiles} left`}
+            <span class="ai-capsule-fname" title={activeQueue.fileName}>{activeQueue.fileName}</span>
+            <span class="ai-capsule-counter">
+              {activeQueue.currentIndex + 1}/{activeQueue.total}
             </span>
           </span>
-          <button
-            type="button"
-            class="ai-capsule-btn accept"
-            data-tip={zh ? '标记本轮全部 AI 改动已审阅并收起胶囊' : 'Accept all AI changes in this turn'}
-            onClick={onAcceptAll}
-          >
-            <CheckIcon size={11} />
-            <span>{zh ? '全部接受' : 'Accept All'}</span>
-          </button>
-          <button
-            type="button"
-            class="ai-capsule-btn danger"
-            data-tip={zh ? '撤销本轮全部 AI 文件改动（支持撤销后一键重做恢复）' : 'Undo all AI changes in this turn'}
-            onClick={onUndoAll}
-          >
-            <UndoIcon size={11} />
-            <span>{zh ? '全部撤销' : 'Undo All'}</span>
-          </button>
+          {activeQueue.total > 1 && (
+            <span class="ai-capsule-nav">
+              <button
+                type="button"
+                class="ai-capsule-icon-btn"
+                data-tip={zh ? '上一个待审文件' : 'Previous file'}
+                onClick={activeQueue.onPrev}
+              >
+                ‹
+              </button>
+              <button
+                type="button"
+                class="ai-capsule-icon-btn"
+                data-tip={zh ? '下一个待审文件' : 'Next file'}
+                onClick={activeQueue.onNext}
+              >
+                ›
+              </button>
+            </span>
+          )}
           <button
             type="button"
             class="ai-capsule-btn primary"
-            data-tip={zh ? '打开下一个未审阅的 AI 改动文件 (支持 ⌘⇧Y / ⌘⇧N 键盘过审)' : 'Open next unreviewed AI file'}
-            onClick={onNextUnreviewed}
+            data-tip={zh ? '标记当前文件已审阅并自动跳到下一处 (⌘⇧Y)' : 'Mark current reviewed and advance'}
+            onClick={activeQueue.onMarkCurrentReviewed}
           >
-            <span>{zh ? '下一处 →' : 'Next →'}</span>
+            <CheckIcon size={11} />
+            <span>{activeQueue.isCurrentReviewed ? (zh ? '已阅 · 下一个' : 'Next') : (zh ? '通过并继续' : 'Approve')}</span>
+          </button>
+          <button
+            type="button"
+            class="ai-capsule-btn"
+            data-tip={zh ? '标记全部已审阅并收起' : 'Accept all and close'}
+            onClick={onAcceptAll}
+          >
+            <span>{zh ? '全过' : 'All'}</span>
+          </button>
+          <button
+            type="button"
+            class="ai-capsule-icon-btn"
+            data-tip={zh ? '退出审阅模式' : 'Exit review'}
+            onClick={activeQueue.onExit}
+          >
+            <XIcon size={10} />
           </button>
         </>
+      ) : (
+        hasReviewWork && (
+          <>
+            <span class="ai-capsule-status">
+              <SparklesIcon size={12} />
+              <span>
+                {zh
+                  ? `AI 改动 · 剩 ${remainingFiles}/${totalFiles}`
+                  : `AI · ${remainingFiles}/${totalFiles} left`}
+              </span>
+            </span>
+            <button
+              type="button"
+              class="ai-capsule-btn primary"
+              data-tip={zh ? '打开下一个未审阅的 AI 改动 Diff (支持 ⌘⇧Y / ⌘⇧N)' : 'Open next unreviewed AI file'}
+              onClick={onNextUnreviewed}
+            >
+              <span>{zh ? '审阅 →' : 'Review →'}</span>
+            </button>
+            <button
+              type="button"
+              class="ai-capsule-btn accept"
+              data-tip={zh ? '标记本轮全部 AI 改动已审阅并收起胶囊' : 'Accept all AI changes'}
+              onClick={onAcceptAll}
+            >
+              <CheckIcon size={11} />
+              <span>{zh ? '全部接受' : 'Accept'}</span>
+            </button>
+            {canUndoAll && (
+              <button
+                type="button"
+                class="ai-capsule-btn danger"
+                data-tip={zh ? '撤销本轮未提交的 AI 改动（支持一键重做恢复）' : 'Undo uncommitted AI changes'}
+                onClick={onUndoAll}
+              >
+                <UndoIcon size={11} />
+                <span>{zh ? '撤销' : 'Undo'}</span>
+              </button>
+            )}
+          </>
+        )
       )}
 
       {hasErrors && (
         <span class="ai-capsule-error-group">
-          <span class="ai-capsule-error-pill" data-tip={lspErrors.slice(0, 4).map((e) => `${e.fileName}:${e.line} ${e.message}`).join('\n')}>
+          <span
+            class="ai-capsule-error-pill"
+            data-tip={lspErrors.slice(0, 4).map((e) => `${e.fileName}:${e.line} ${e.message}`).join('\n')}
+          >
             <AlertTriangleIcon size={11} />
-            <span>{zh ? `${lspErrors.length} 个报错` : `${lspErrors.length} errors`}</span>
+            <span>{zh ? `${lspErrors.length} 报错` : `${lspErrors.length} err`}</span>
           </span>
           <button
             type="button"
             class="ai-capsule-btn fix"
-            data-tip={zh ? '一键汇总本轮 AI 改动产生的全部类型报错发给 Antigravity 修复' : 'Send all diagnostics to Antigravity to fix'}
+            data-tip={zh ? '一键汇总本轮 AI 改动产生的全部类型报错发给 Antigravity 修复' : 'Send diagnostics to Antigravity'}
             onClick={onFixLspErrors}
           >
             <SparklesIcon size={11} />
-            <span>{zh ? '让 AI 修' : 'Ask AI Fix'}</span>
+            <span>{zh ? '让 AI 修' : 'Fix'}</span>
           </button>
         </span>
       )}

@@ -911,7 +911,7 @@ export function FileTree({
               const dragEntries =
                 selectedPaths.length > 1 && selectedPaths.includes(node.absPath)
                   ? selectedPaths.map((p) => ({ absPath: p }))
-                  : [{ absPath: node.absPath, label: node.name }];
+                  : [{ absPath: node.absPath, label: node.name, isDir: node.isDir }];
               setCrossWindowFileDrag(e.dataTransfer, dragEntries, {
                 mime: AGY_DRAG_MIME,
                 data: JSON.stringify(
@@ -1240,7 +1240,7 @@ export function FileTree({
             setInternalDragActive(true);
             if (e.dataTransfer) {
               e.dataTransfer.effectAllowed = 'copyMove';
-              setCrossWindowFileDrag(e.dataTransfer, [{ absPath: root.path, label: root.name }], {
+              setCrossWindowFileDrag(e.dataTransfer, [{ absPath: root.path, label: root.name, isDir: true }], {
                 mime: AGY_DRAG_MIME,
                 data: JSON.stringify({ source: 'tree-dir', absPath: root.path }),
               });

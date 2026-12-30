@@ -275,6 +275,8 @@ export class GitEngine {
     ignoreWhitespace?: boolean;
     includeWorkingTree?: boolean;
     forceLoad?: boolean;
+    smartFallback?: boolean;
+    activityTs?: number;
   }): Promise<DiffResult> {
     const { realRepo, absPath } = this.ensureFileInRepo(params.repoPath, params.relPath);
     const gitRel = params.relPath.replace(/\\/g, '/');
@@ -469,11 +471,88 @@ export class GitEngine {
     const conflicts = conflicted ? parseConflictBlocks(modifiedContent) : [];
     const draft = editable ? this.state.getDraft(absPath) : null;
 
+    if (
+      params.smartFallback &&
+      params.mode === 'working' &&
+      !isUntracked &&
+      !isBinary &&
+      !tooLarge &&
+      !conflicted &&
+      hunks.length === 0
+    ) {
+      // 1) Fall back to staged diff (HEAD -> Index) if changes were already staged
+      try {
+        const stagedDiff = await this.getFileDiff({
+          ...params,
+          mode: 'staged',
+          smartFallback: false,
+        });
+        if (stagedDiff.hunks.length > 0 || stagedDiff.isDeleted) {
+          return {
+            ...stagedDiff,
+            diffSource: 'staged',
+            baseRef: 'HEAD → 已暂存',
+          };
+        }
+      } catch {
+        // non-fatal; continue to commit fallback
+      }
+
+      // 2) Fall back to latest relevant commit diff (commit~1 -> commit) if already committed
+      try {
+        const logRes = await execGit({
+          cwd: realRepo,
+          args: ['log', '-n', '8', '--format=%H%x1f%ct%x1f%s', '--', gitRel],
+        });
+        if (logRes.code === 0 && logRes.stdout.trim()) {
+          const commits = logRes.stdout
+            .trim()
+            .split('\n')
+            .map((line) => {
+              const [hash, secRaw, ...rest] = line.split('\x1f');
+              return {
+                hash: (hash || '').trim(),
+                tsMs: Number(secRaw || 0) * 1000,
+                subject: rest.join('\x1f').trim(),
+              };
+            })
+            .filter((c) => /^[0-9a-fA-F]{4,64}$/.test(c.hash));
+
+          if (commits.length > 0) {
+            let chosen = commits[0];
+            if (typeof params.activityTs === 'number' && Number.isFinite(params.activityTs) && params.activityTs > 0) {
+              const afterOrNear = commits.filter((c) => c.tsMs >= params.activityTs! - 2000);
+              if (afterOrNear.length > 0) {
+                chosen = afterOrNear.reduce((best, cur) => {
+                  const bestDelta = Math.abs(best.tsMs - params.activityTs!);
+                  const curDelta = Math.abs(cur.tsMs - params.activityTs!);
+                  // Prefer closest timestamp; on exact tie (same second), keep newer commit (earlier in git log)
+                  return curDelta < bestDelta ? cur : best;
+                }, afterOrNear[0]);
+              }
+            }
+            const commitDiff = await this.getCommitFileDiff(realRepo, chosen.hash, gitRel);
+            if (commitDiff.hunks.length > 0 || commitDiff.isUntracked || commitDiff.isDeleted) {
+              return {
+                ...commitDiff,
+                diffSource: 'commit',
+                resolvedCommitHash: chosen.hash,
+                resolvedCommitMessage: chosen.subject,
+              };
+            }
+          }
+        }
+      } catch {
+        // non-fatal; return original working diff below
+      }
+    }
+
     return {
       repoPath: realRepo,
       relPath: gitRel,
       absPath,
       mode: params.mode,
+      diffSource: params.mode,
       baseRef,
       baseContent,
       modifiedContent,

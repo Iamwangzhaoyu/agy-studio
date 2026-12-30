@@ -806,7 +806,7 @@ export function registerAgyStudioCapabilities(
         if (seen.has(it.absPath)) continue;
         seen.add(it.absPath);
         deduped.push(it);
-        if (deduped.length >= 30) break;
+        if (deduped.length >= 60) break;
       }
       const latestTs = deduped.reduce((mx, x) => Math.max(mx, x.ts || 0), 0);
       return { items: deduped, latestTs };
@@ -911,6 +911,8 @@ export function registerAgyStudioCapabilities(
         ignoreWhitespace: z.boolean().optional(),
         includeWorkingTree: z.boolean().optional(),
         forceLoad: z.boolean().optional(),
+        smartFallback: z.boolean().optional(),
+        activityTs: z.number().optional(),
       },
       _meta: APP_ONLY_META,
     },

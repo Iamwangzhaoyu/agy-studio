@@ -72,7 +72,7 @@ interface Props {
   initialMode: MultiBufferMode;
   viewedPaths: Set<string>;
   onToggleViewed: (absPath: string) => void;
-  onOpenDiff: (repoPath: string, relPath: string, mode: 'working' | 'staged') => void;
+  onOpenDiff: (repoPath: string, relPath: string, mode: 'working' | 'staged', commitHash?: string) => void;
   onOpenFile: (absPath: string, repoPath?: string) => void;
   onAskAi: (text: string) => void;
   onMutated: () => void;
@@ -262,6 +262,7 @@ export function MultiBufferDiff({
                 repoPath: f.repoPath,
                 relPath: f.relPath,
                 mode: f.stagedOnly ? 'staged' : 'working',
+                ...(mode !== 'working' ? { smartFallback: true, activityTs: f.ts } : {}),
               });
               if (cancelled) return;
               const d = res.diff;
@@ -687,6 +688,14 @@ export function MultiBufferDiff({
                     <span class="mb-card-rel">{f.relPath}</span>
                     {f.action === 'create' && <span class="mb-tag-new">NEW</span>}
                     {f.stagedOnly && <span class="mb-tag-staged">STAGED</span>}
+                    {card?.diff?.diffSource === 'commit' && card.diff.resolvedCommitHash && (
+                      <span
+                        class="mb-tag-committed"
+                        data-tip={card.diff.resolvedCommitMessage || undefined}
+                      >
+                        已提交 · {card.diff.resolvedCommitHash.slice(0, 7)}
+                      </span>
+                    )}
                     {card && (card.addedCount > 0 || card.removedCount > 0) && (
                       <span class="mb-card-counts">
                         <span class="mb-stat-add">+{card.addedCount}</span>
@@ -705,7 +714,14 @@ export function MultiBufferDiff({
                       <button
                         class="btn-secondary"
                         style={{ height: '21px', fontSize: '11px', padding: '0 7px' }}
-                        onClick={() => onOpenDiff(f.repoPath!, f.relPath, f.stagedOnly ? 'staged' : 'working')}
+                        onClick={() =>
+                          onOpenDiff(
+                            f.repoPath!,
+                            f.relPath,
+                            card?.diff?.diffSource === 'staged' || f.stagedOnly ? 'staged' : 'working',
+                            card?.diff?.diffSource === 'commit' ? card.diff.resolvedCommitHash : undefined,
+                          )
+                        }
                       >
                         单独打开 Diff
                       </button>
@@ -718,13 +734,15 @@ export function MultiBufferDiff({
                         打开文件
                       </button>
                     )}
-                    <button
-                      class={f.stagedOnly ? 'btn-secondary' : 'btn-danger'}
-                      style={{ height: '21px', fontSize: '11px', padding: '0 7px' }}
-                      onClick={() => handleRollbackSingle(f)}
-                    >
-                      {f.stagedOnly ? '取消暂存' : '单文件回退'}
-                    </button>
+                    {card?.diff?.diffSource !== 'commit' && (
+                      <button
+                        class={f.stagedOnly ? 'btn-secondary' : 'btn-danger'}
+                        style={{ height: '21px', fontSize: '11px', padding: '0 7px' }}
+                        onClick={() => handleRollbackSingle(f)}
+                      >
+                        {f.stagedOnly ? '取消暂存' : '单文件回退'}
+                      </button>
+                    )}
                   </div>
                 </div>
 

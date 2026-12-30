@@ -45,6 +45,8 @@ interface Props {
   compareRef?: string;
   compareLeftPath?: string;
   commitHash?: string;
+  smartFallback?: boolean;
+  activityTs?: number;
   reloadNonce?: number;
   saveAllNonce?: number;
   diffFileCounter?: { current: number; total: number };
@@ -264,6 +266,8 @@ export function DiffEditor({
   compareRef,
   compareLeftPath,
   commitHash,
+  smartFallback = false,
+  activityTs,
   reloadNonce = 0,
   saveAllNonce = 0,
   diffFileCounter,
@@ -636,6 +640,7 @@ export function DiffEditor({
           mode,
           compareRef,
           ignoreWhitespace: settings.diffIgnoreWhitespace,
+          ...(smartFallback ? { smartFallback: true, activityTs } : {}),
         });
         if (seq !== loadSeqRef.current) return;
         if (res.diff.sha256 && res.diff.sha256 !== shaRef.current) {
@@ -657,6 +662,7 @@ export function DiffEditor({
         mode,
         compareRef,
         ignoreWhitespace: settings.diffIgnoreWhitespace,
+        ...(smartFallback ? { smartFallback: true, activityTs } : {}),
         ...(forceLoad ? { forceLoad: true } : {}),
       });
       if (seq !== loadSeqRef.current) return;
@@ -857,7 +863,7 @@ export function DiffEditor({
   };
 
   const handleKeyboardHunk = (action: 'stage' | 'revert') => {
-    if (!diff || diff.conflicted || commitHash || compareLeftPath || mode !== 'working' || diff.hunks.length === 0) return;
+    if (!diff || diff.conflicted || commitHash || diff.diffSource === 'commit' || compareLeftPath || mode !== 'working' || diff.hunks.length === 0) return;
     const curLine = getCurrentSourceLine() || 1;
     const hit = diff.hunks.find((h) => {
       const start = Math.max(1, h.newStart || h.oldStart || 1);
@@ -1058,7 +1064,7 @@ export function DiffEditor({
           const totalH = Math.max(1, sc?.scrollHeight ?? 0, update.view.contentHeight);
           const block = update.view.lineBlockAt(head);
           setCursorPct(Math.max(0, Math.min(99.5, (block.top / totalH) * 100)));
-          if (!swapped && !commitHash && !compareLeftPath && !diff.conflicted && (mode === 'working' || mode === 'staged')) {
+          if (!swapped && !commitHash && diff.diffSource !== 'commit' && !compareLeftPath && !diff.conflicted && (mode === 'working' || mode === 'staged')) {
             const doc = update.state.doc;
             const s = doc.lineAt(sel.from).number;
             const endPos = sel.to > sel.from && doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
@@ -1112,7 +1118,7 @@ export function DiffEditor({
             EditorState.readOnly.of(true),
             EditorView.updateListener.of((update) => {
               if (!update.selectionSet) return;
-              if (!swapped && !commitHash && !compareLeftPath && !diff.conflicted && (mode === 'working' || mode === 'staged')) {
+              if (!swapped && !commitHash && diff.diffSource !== 'commit' && !compareLeftPath && !diff.conflicted && (mode === 'working' || mode === 'staged')) {
                 const sel = update.state.selection.main;
                 const doc = update.state.doc;
                 const s = doc.lineAt(sel.from).number;
@@ -1307,10 +1313,21 @@ export function DiffEditor({
       <div ref={toolbarRef} class={`editor-toolbar ${compactToolbar ? 'toolbar-compact' : ''}`}>
         <div class="breadcrumb" data-tip={absPath}>
           <span>{relPath}</span>
-          <span class="kbd">
+          <span
+            class={`kbd ${diff.diffSource === 'commit' ? 'diff-source-commit-badge' : ''}`}
+            data-tip={
+              diff.diffSource === 'commit' && diff.resolvedCommitMessage
+                ? `该文件已提交 (${diff.resolvedCommitHash?.slice(0, 7)})：${diff.resolvedCommitMessage}`
+                : undefined
+            }
+          >
             {commitHash
               ? `${commitHash.slice(0, 7)}~1 ↔ ${commitHash.slice(0, 7)}`
-              : `${diff.baseRef} ↔ ${diff.editable ? '工作区' : diff.mode}`}
+              : diff.diffSource === 'commit' && diff.resolvedCommitHash
+                ? `已提交 · ${diff.resolvedCommitHash.slice(0, 7)}`
+                : diff.diffSource === 'staged'
+                  ? 'HEAD ↔ 已暂存'
+                  : `${diff.baseRef} ↔ ${diff.editable ? '工作区' : diff.mode}`}
           </span>
           {dirty && <span style={{ color: 'var(--warning)' }}>●</span>}
         </div>
@@ -1346,12 +1363,13 @@ export function DiffEditor({
               <span>按左风格对齐右</span>
             </button>
           )}
-          {!diff.conflicted && diff.hunks.length > 0 && !commitHash && !compareLeftPath && !swapped && (() => {
+          {!diff.conflicted && diff.hunks.length > 0 && !commitHash && diff.diffSource !== 'commit' && !compareLeftPath && !swapped && (() => {
             const focusedHunk = diff.hunks[Math.min(activeChunkIdx, diff.hunks.length - 1)] || diff.hunks[0];
             if (!focusedHunk) return null;
+            const effectiveMode = diff.diffSource === 'staged' ? 'staged' : mode;
             return (
               <span class="diff-focused-hunk-actions">
-                {mode === 'working' && (
+                {effectiveMode === 'working' && (
                   <>
                     <button
                       class="btn-secondary diff-hunk-quick-btn"
@@ -1389,7 +1407,7 @@ export function DiffEditor({
                     )}
                   </>
                 )}
-                {mode === 'staged' && (
+                {effectiveMode === 'staged' && (
                   <button
                     class="btn-secondary diff-hunk-quick-btn"
                     data-tip={`取消暂存当前聚焦修改块 (#${focusedHunk.index + 1})`}
@@ -1694,7 +1712,7 @@ export function DiffEditor({
       )}
 
       {/* Dynamic Line-Selection Action Bar (zero height when no lines selected) */}
-      {!diff.conflicted && lineSelection && !commitHash && !compareLeftPath && !swapped && (mode === 'working' || mode === 'staged') && (
+      {!diff.conflicted && lineSelection && !commitHash && diff.diffSource !== 'commit' && !compareLeftPath && !swapped && (mode === 'working' || mode === 'staged') && (
         <div class="hunk-bar diff-line-only-bar">
           <span class="diff-line-action-bar">
             <span class="diff-line-range-label">已选 {formatLineRangeLabel(lineSelection)}</span>
@@ -1800,7 +1818,7 @@ export function DiffEditor({
             ref={hostRef}
             class="editor-stage cm-host-wrap diff-editor-stage"
             onContextMenu={(e) => {
-              if (commitHash || compareLeftPath || diff.conflicted || swapped || (mode !== 'working' && mode !== 'staged') || diff.hunks.length === 0) return;
+              if (commitHash || diff.diffSource === 'commit' || compareLeftPath || diff.conflicted || swapped || (mode !== 'working' && mode !== 'staged') || diff.hunks.length === 0) return;
               const isLeftPane = Boolean(mergeRef.current?.a.dom.contains(e.target as Node));
               const view = isLeftPane ? mergeRef.current!.a : getRightView();
               if (!view) return;

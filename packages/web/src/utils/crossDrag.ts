@@ -11,6 +11,54 @@ export interface CrossDragEntry {
   absPath: string;
   label?: string;
   line?: number;
+  isDir?: boolean;
+}
+
+type CrossDragListener = (entries: CrossDragEntry[]) => void;
+
+let activeCrossDragEntries: CrossDragEntry[] = [];
+const crossDragListeners = new Set<CrossDragListener>();
+
+function emitCrossDragState(): void {
+  const snapshot = activeCrossDragEntries.slice();
+  for (const fn of crossDragListeners) {
+    try {
+      fn(snapshot);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeCrossDrag(listener: CrossDragListener): () => void {
+  crossDragListeners.add(listener);
+  return () => {
+    crossDragListeners.delete(listener);
+  };
+}
+
+export function getActiveCrossDragEntries(): CrossDragEntry[] {
+  return activeCrossDragEntries.slice();
+}
+
+export function clearCrossDragSession(): void {
+  if (activeCrossDragEntries.length === 0) return;
+  activeCrossDragEntries = [];
+  emitCrossDragState();
+}
+
+/**
+ * Detect whether a drag gesture ended by crossing out past the left edge of the
+ * Sidecar pane toward the Antigravity chat composer without being consumed by an
+ * internal drop zone.
+ */
+export function isLeftEdgeDropOut(e: {
+  clientX: number;
+  dataTransfer?: { dropEffect?: string } | null;
+}): boolean {
+  const dropEffect = e.dataTransfer?.dropEffect;
+  const unconsumed = !dropEffect || dropEffect === 'none';
+  return unconsumed && Number.isFinite(e.clientX) && e.clientX <= 24;
 }
 
 /**
@@ -63,6 +111,14 @@ export function setCrossWindowFileDrag(
   if (!dt) return;
   const valid = entries.filter((e) => e && typeof e.absPath === 'string' && e.absPath.trim().length > 0);
   if (valid.length === 0) return;
+
+  activeCrossDragEntries = valid.map((e) => ({
+    absPath: e.absPath.trim(),
+    label: e.label?.trim() || getBasename(e.absPath),
+    line: e.line,
+    isDir: e.isDir,
+  }));
+  emitCrossDragState();
 
   const uris = valid.map((e) => toFileUri(e.absPath));
   const uriList = uris.join('\r\n');
