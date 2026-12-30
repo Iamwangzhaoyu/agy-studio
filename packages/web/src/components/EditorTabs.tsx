@@ -6,7 +6,7 @@ import { copyToClipboard } from '../api';
 import { t } from '../i18n';
 import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
-import { FileIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
+import { DiffIcon, ExternalIcon, FileIcon, SearchNavIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
 
 export interface OpenEditorTab {
   key: string;
@@ -192,10 +192,14 @@ export function EditorTabs({
                 }
               }}
             >
-              {tab.pinned && <span class="tab-pin-icon" style={{ fontSize: '10px', opacity: 0.85 }}>📌</span>}
-              {tab.kind === 'external-file' && <span class="tab-ext-badge" data-tip="外部拖入文件">📎</span>}
-              {tab.kind === 'search-result' && <span class="tab-ext-badge" data-tip="搜索结果页">🔍</span>}
-              {tab.kind === 'multibuffer' && <span class="tab-ext-badge" data-tip="瀑布流聚合 Diff">🌊</span>}
+              {tab.pinned && (
+                <span class="tab-pin-icon" style={{ display: 'inline-flex', opacity: 0.85 }} data-tip="已固定">
+                  <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2.5h5l-1 4.2 2.2 2.3H4.3l2.2-2.3-1-4.2Z"/><path d="M8 9v4.5"/></svg>
+                </span>
+              )}
+              {tab.kind === 'external-file' && <span class="tab-ext-badge" data-tip="外部拖入文件"><ExternalIcon size={11} /></span>}
+              {tab.kind === 'search-result' && <span class="tab-ext-badge" data-tip="搜索结果页"><SearchNavIcon size={11} /></span>}
+              {tab.kind === 'multibuffer' && <span class="tab-ext-badge" data-tip="瀑布流聚合 Diff"><DiffIcon size={11} /></span>}
               {tab.repoColor && <span class="repo-dot" style={{ background: tab.repoColor }} />}
               {tab.kind !== 'search-result' && tab.kind !== 'multibuffer' && <FileIcon name={tab.fileName} size={14} />}
               <span class="editor-tab-label">{tab.fileName}</span>
@@ -256,6 +260,16 @@ export function EditorTabs({
             <button class="context-menu-item" onClick={() => { onBatchClose?.('all', menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '关闭全部' : 'Close All'}</button>
             <div class="context-menu-sep" />
             <button class="context-menu-item" onClick={() => { onTogglePin?.(menu.tab.key); setMenu(null); }}>{menu.tab.pinned ? (locale === 'zh-CN' ? '取消固定' : 'Unpin Tab') : (locale === 'zh-CN' ? '固定标签' : 'Pin Tab')}</button>
+            {menu.tab.preview && onPromoteTab && (
+              <button class="context-menu-item" onClick={() => { onPromoteTab(menu.tab.key); setMenu(null); }}>{locale === 'zh-CN' ? '保持打开（退出预览）' : 'Keep Open'}</button>
+            )}
+            {onSplitActive && (
+              <>
+                <button class="context-menu-item" onClick={() => { onSelect(menu.tab.key); onSplitActive('horizontal'); setMenu(null); }}>{locale === 'zh-CN' ? '向右分屏' : 'Split Right'}</button>
+                <button class="context-menu-item" onClick={() => { onSelect(menu.tab.key); onSplitActive('vertical'); setMenu(null); }}>{locale === 'zh-CN' ? '向下分屏' : 'Split Down'}</button>
+              </>
+            )}
+            <div class="context-menu-sep" />
             <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.relPath); setMenu(null); }}>{locale === 'zh-CN' ? '复制相对路径' : 'Copy Relative Path'}</button>
             <button class="context-menu-item" onClick={() => { const ln = menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1); void copyToClipboard(`${menu.tab.relPath}:${ln}`); setMenu(null); }}>{locale === 'zh-CN' ? '复制带行号路径' : 'Copy Path with Line'} ({menu.tab.key === activeKey ? activeCursorLine : (menu.tab.jumpLine || 1)})</button>
             <button class="context-menu-item" onClick={() => { void copyToClipboard(menu.tab.absPath); setMenu(null); }}>{locale === 'zh-CN' ? '复制绝对路径' : 'Copy Full Path'}</button>

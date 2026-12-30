@@ -88,6 +88,20 @@ function resolveDefaultHtmlPath(): string {
   return candidates[0];
 }
 
+function resolveDefaultXtermBundlePath(htmlPathOverride?: string): string {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const htmlDir = path.dirname(htmlPathOverride || resolveDefaultHtmlPath());
+  const candidates = [
+    path.join(htmlDir, 'xterm-addon.json'),
+    path.resolve(__dirname, '../../dist/xterm-addon.json'),
+    path.resolve(process.cwd(), 'dist/xterm-addon.json'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
 export function sanitizeWorkspaceCandidate(raw?: string): string | undefined {
   if (!raw || typeof raw !== 'string') return undefined;
   let candidate = raw.trim();
@@ -163,7 +177,7 @@ function extractWorkspaceFromMeta(extra?: unknown): string | undefined {
   return undefined;
 }
 
-async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 600): Promise<string | undefined> {
+async function tryListClientRootsFast(mcp: McpServer, timeoutMs = 180): Promise<string | undefined> {
   // Only invoke listRoots() if the client advertised `roots` capability to avoid hanging hosts.
   const caps = mcp.server.getClientCapabilities();
   if (!caps?.roots) return undefined;
@@ -201,7 +215,7 @@ async function resolveCurrentWorkspace(
   explicitCandidate: string | undefined,
   extra: unknown,
   mcp: McpServer,
-  timeoutMs = 600,
+  timeoutMs = 180,
 ): Promise<string | undefined> {
   return (
     sanitizeWorkspaceCandidate(explicitCandidate) ||
@@ -238,6 +252,7 @@ export function registerAgyStudioCapabilities(
   };
 
   let htmlCache: { path: string; mtimeMs: number; html: string } | null = null;
+  let xtermBundleCache: { path: string; mtimeMs: number; payload: { js: string; css: string } } | null = null;
   const warmCache = new Map<
     string,
     { ts: number; snapshot: ProjectSnapshot; rootDirs: Record<string, FileTreeNode[]> }
@@ -340,7 +355,7 @@ export function registerAgyStudioCapabilities(
   // Pre-warm active project snapshot in background after startup (0ms blocking) so first UI open renders instantly
   const initTimer = setTimeout(() => {
     warmActiveProjectAsync(state.getState().activeProjectId);
-  }, 250);
+  }, 20);
   if (typeof initTimer.unref === 'function') initTimer.unref();
 
   // 1. UI Resource (mtime-cached in memory + supports live reload via AGY_STUDIO_HTML_PATH)
@@ -409,7 +424,7 @@ export function registerAgyStudioCapabilities(
     },
     async (args, extra) => {
       try {
-        const resolvedWorkspace = await resolveCurrentWorkspace(args.workspacePath, extra, mcp, 600);
+        const resolvedWorkspace = await resolveCurrentWorkspace(args.workspacePath, extra, mcp, 180);
 
         if (resolvedWorkspace) {
           state.addOrActivateProject(resolvedWorkspace);
@@ -468,7 +483,7 @@ export function registerAgyStudioCapabilities(
     async (args, extra) => {
       let detectedWorkspace: string | undefined;
       if (args.detectWorkspace) {
-        detectedWorkspace = await resolveCurrentWorkspace(args.hostWorkspace, extra, mcp, 600);
+        detectedWorkspace = await resolveCurrentWorkspace(args.hostWorkspace, extra, mcp, 180);
         if (detectedWorkspace) {
           state.addOrActivateProject(detectedWorkspace);
         }
@@ -485,6 +500,36 @@ export function registerAgyStudioCapabilities(
         initialSnapshot: freshWarm?.snapshot ?? null,
         initialRootDirs: freshWarm?.rootDirs,
       });
+    },
+  );
+
+  mcp.registerTool(
+    'agy_get_xterm_bundle',
+    {
+      description: 'Return lazy-loaded xterm.js runtime JS and CSS bundle (mtime-cached)',
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      try {
+        const targetPath = resolveDefaultXtermBundlePath(htmlPathOverride);
+        if (!fs.existsSync(targetPath)) {
+          throw new Error(`xterm-addon.json not found at ${targetPath}. Run "npm run build" first.`);
+        }
+        const mtimeMs = fs.statSync(targetPath).mtimeMs;
+        if (xtermBundleCache && xtermBundleCache.path === targetPath && xtermBundleCache.mtimeMs === mtimeMs) {
+          return okResult(xtermBundleCache.payload as unknown as Record<string, unknown>);
+        }
+        const raw = JSON.parse(fs.readFileSync(targetPath, 'utf8')) as { js?: string; css?: string };
+        if (!raw || typeof raw.js !== 'string' || typeof raw.css !== 'string') {
+          throw new Error('Invalid xterm-addon.json payload');
+        }
+        const payload = { js: raw.js, css: raw.css };
+        xtermBundleCache = { path: targetPath, mtimeMs, payload };
+        return okResult(payload as unknown as Record<string, unknown>);
+      } catch (err) {
+        return errResult(err);
+      }
     },
   );
 

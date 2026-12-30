@@ -36,7 +36,7 @@ import { EmptyWorkspaceDashboard } from './components/EmptyWorkspaceDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
-import { FilesNavIcon, FolderIcon, GitBranchIcon, SearchNavIcon, XIcon } from './components/Icons';
+import { FolderIcon, XIcon } from './components/Icons';
 import { MultiBufferDiff, type MultiBufferMode } from './components/MultiBufferDiff';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
@@ -111,7 +111,7 @@ export function App(): JSX.Element {
   const [connected, setConnected] = useState(false);
 
   const [runtimeByProject, setRuntimeByProject] = useState<Record<string, ProjectRuntimeCache>>({});
-  const [sidebarWidth, setSidebarWidth] = useState(255);
+  const [sidebarWidth, setSidebarWidth] = useState(190);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [splitRatio, setSplitRatio] = useState(0.5);
@@ -286,6 +286,7 @@ export function App(): JSX.Element {
   const revByProjectRef = useRef<Record<string, string>>({});
   const repoBranchesByProjectRef = useRef<Record<string, Record<string, string>>>({});
   const snapshotInFlightRef = useRef<Set<string>>(new Set());
+  const lastAutoRefreshRef = useRef<{ projectId: string; ts: number } | null>(null);
   const lastFocusCheckRef = useRef<number>(0);
   const hydratedFromToolRef = useRef(false);
 
@@ -349,7 +350,17 @@ export function App(): JSX.Element {
     forceRefresh = false,
     opts?: { notifyBranchChange?: boolean },
   ) => {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      lastAutoRefreshRef.current &&
+      lastAutoRefreshRef.current.projectId === projectId &&
+      now - lastAutoRefreshRef.current.ts < 600
+    ) {
+      return;
+    }
     if (!forceRefresh && snapshotInFlightRef.current.has(projectId)) return;
+    lastAutoRefreshRef.current = { projectId, ts: now };
     snapshotInFlightRef.current.add(projectId);
     try {
       const res = await bridge.callTool<{ snapshot: ProjectSnapshot; pollRev?: string }>('agy_project_snapshot', {
@@ -2570,8 +2581,7 @@ export function App(): JSX.Element {
     const startX = e.clientX;
     const startW = sidebarWidth;
     const onMove = (ev: MouseEvent) => {
-      const maxW = Math.max(260, Math.floor(window.innerWidth * 0.65));
-      setSidebarWidth(Math.max(170, Math.min(maxW, startW + (ev.clientX - startX))));
+      setSidebarWidth(Math.max(148, Math.min(420, startW + (ev.clientX - startX))));
     };
     const cleanup = () => {
       setDraggingSidebar(false);
@@ -2853,6 +2863,7 @@ export function App(): JSX.Element {
               absPath={activeTab.absPath}
               relPath={activeTab.relPath}
               repoPath={activeTab.repoPath}
+              isAiEdited={aiItems.some((it) => it.absPath === activeTab.absPath && it.action !== 'read')}
               jumpLine={activeTab.jumpLine}
               jumpCol={activeTab.jumpCol}
               reloadNonce={reloadNonce}
@@ -2922,6 +2933,24 @@ export function App(): JSX.Element {
               onDiagnosticsChange={handleDiagnosticsChange}
               onOpenLocalHistory={openLocalHistoryModal}
               onOpenGitFileHistory={openGitFileHistoryModal}
+              onOpenCommitDiff={(commitRepoPath, commitRelPath, commitHash) => {
+                openEditorTab(
+                  activeProject.id,
+                  {
+                    key: `diff:commit:${commitHash}:${activeTab.absPath}`,
+                    kind: 'diff',
+                    absPath: activeTab.absPath,
+                    relPath: commitRelPath,
+                    fileName: activeTab.fileName,
+                    repoPath: commitRepoPath,
+                    repoName: activeTab.repoName,
+                    repoColor: activeTab.repoColor,
+                    diffMode: 'branch',
+                    commitHash,
+                  },
+                  pane,
+                );
+              }}
               onDocSyncOut={(docAbsPath, content, sha256, saved) => {
                 setDocSyncPacket({
                   absPath: docAbsPath,
@@ -3062,6 +3091,18 @@ export function App(): JSX.Element {
       <ProjectTabs
         locale={locale}
         isDark={isDark}
+        activity={currentRuntime.activity}
+        onSelectActivity={(tab) => {
+          if (!activeProject) return;
+          if (!sidebarCollapsed && currentRuntime.activity === tab) {
+            setSidebarCollapsed(true);
+          } else {
+            setSidebarCollapsed(false);
+            updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: tab }));
+            if (tab === 'files') setRevealSignal((n) => n + 1);
+            if (tab === 'changes') void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
+          }
+        }}
         sidebarCollapsed={sidebarCollapsed}
         terminalOpen={terminalOpen}
         projects={persisted.projects}
@@ -3189,51 +3230,6 @@ export function App(): JSX.Element {
           {!sidebarCollapsed && (
             <>
               <aside class="sidebar" style={{ width: `${sidebarWidth}px` }}>
-                {/* Top Segmented 3-Tab Switcher ABOVE Tab Content (Zero wasted horizontal bar!) */}
-                <div class="sidebar-tabs-bar" role="tablist">
-                  <button
-                    class={`sidebar-tab-btn ${currentRuntime.activity === 'files' ? 'active' : ''}`}
-                    data-tip="文件资源管理器（浏览多仓文件树、新建与编辑）"
-                    onClick={() => {
-                      setRevealSignal((n) => n + 1);
-                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'files' }));
-                    }}
-                  >
-                    <FilesNavIcon size={13} />
-                    <span>{t(locale, 'files')}</span>
-                  </button>
-
-                  <button
-                    class={`sidebar-tab-btn ${currentRuntime.activity === 'search' ? 'active' : ''}`}
-                    data-tip="跨仓库全局搜索与批量替换 (⌘⇧F)"
-                    onClick={() =>
-                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'search' }))
-                    }
-                  >
-                    <SearchNavIcon size={13} />
-                    <span>{t(locale, 'search')}</span>
-                  </button>
-
-                  <button
-                    class={`sidebar-tab-btn ${currentRuntime.activity === 'changes' ? 'active' : ''}`}
-                    data-tip="多仓库 Git 更改、暂存、提交与可编辑双栏 Diff（点击立即检查最新分支）"
-                    onClick={() => {
-                      updateProjectRuntime(activeProject.id, (cur) => ({ ...cur, activity: 'changes' }));
-                      void refreshProjectSnapshot(activeProject.id, false, { notifyBranchChange: true });
-                    }}
-                  >
-                    <GitBranchIcon size={13} />
-                    <span>{t(locale, 'changes')}</span>
-                    {activeBadge && activeBadge.conflicts > 0 ? (
-                      <span class="sidebar-tab-badge conflict">!{activeBadge.conflicts}</span>
-                    ) : activeBadge && activeBadge.changes > 0 ? (
-                      <span class="sidebar-tab-badge">
-                        {activeBadge.changes > 99 ? '99+' : activeBadge.changes}
-                      </span>
-                    ) : null}
-                  </button>
-                </div>
-
                 <ErrorBoundary name="侧边栏" compact>
                 {currentRuntime.activity === 'files' && (
                   <FileTree
@@ -3599,6 +3595,8 @@ export function App(): JSX.Element {
         tabSize={settings.tabSize}
         editorConfigIndent={Boolean(focusedTab?.kind === 'edit' && editorConfigIndent?.fromEditorConfig)}
         wordWrap={settings.wordWrap}
+        autoSave={settings.autoSave}
+        onToggleAutoSave={() => void handleUpdateSettings({ autoSave: !settings.autoSave })}
         contextPills={contextPills}
         pinnedScripts={activeProject ? (pinnedScriptsByProject[activeProject.id] || []) : []}
         onRunPinnedScript={(sc) => void handleRunScript(sc)}
@@ -3770,6 +3768,12 @@ export function App(): JSX.Element {
           <SettingsDrawer
             locale={locale}
             settings={settings}
+            isDark={isDark}
+            onToggleThemeReveal={handleToggleThemeReveal}
+            onOpenShortcuts={() => {
+              setSettingsOpen(false);
+              setShortcutsOpen(true);
+            }}
             activeProject={activeProject}
             onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
             onResetSettings={async () => {

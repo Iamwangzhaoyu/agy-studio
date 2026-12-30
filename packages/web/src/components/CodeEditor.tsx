@@ -15,6 +15,7 @@ import type { JSX } from 'preact';
 import type {
   DefinitionLocation,
   DefinitionResult,
+  DiffResult,
   EditorDiagnostic,
   EditorFeatureSettings,
   FileReadResult,
@@ -34,6 +35,7 @@ import type {
 import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { publishEditorCursor } from './StatusBar';
 import {
+  buildAiInlineDiffExtension,
   buildBookmarkExtension,
   buildCmdLinkHighlight,
   buildColorSwatchExtension,
@@ -53,9 +55,12 @@ import {
   insertTurboConsoleLog,
   joinSelectedLines,
   jumpBookmark,
+  jumpToMatchingBracket,
   removeAllTurboLogs,
   runFoldAll,
   runUnfoldAll,
+  selectSelectionMatches,
+  setAiHunksEffect,
   setBlameMapEffect,
   setCmdLinkEffect,
   setDiagnosticsEffect,
@@ -64,7 +69,9 @@ import {
   sortSelectedLines,
   sortSelectedLinesDesc,
   toggleBookmarkAtLine,
+  toggleComment,
   transformSelectionCase,
+  type AiInlineHunk,
   type GlobalSearchHighlightSpec,
 } from '../extensions/cursorExtras';
 import { EditorFindBar } from './EditorFindBar';
@@ -75,10 +82,10 @@ import { extractMarkdownToc, renderMarkdownSafe, type MarkdownTocItem } from '..
 import { fmtShortcut } from '../utils/platform';
 import { parseCsvRfc4180, type CsvParseResult } from '../utils/universalFilePreview';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon } from './Icons';
+import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon, XIcon } from './Icons';
 import { JsonTreeView } from './JsonTreeView';
 
-const editorViewStateMap = new Map<string, { scrollTop: number; anchor: number; head: number }>();
+const editorViewStateMap = new Map<string, { scrollTop: number; scrollLeft: number; anchor: number; head: number }>();
 const LSP_SUPPORTED_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python']);
 
 interface Props {
@@ -86,6 +93,7 @@ interface Props {
   absPath: string;
   relPath: string;
   repoPath?: string;
+  isAiEdited?: boolean;
   jumpLine?: number;
   jumpCol?: number;
   reloadNonce?: number;
@@ -118,6 +126,7 @@ interface Props {
   onDiagnosticsChange?: (absPath: string, relPath: string, diags: EditorDiagnostic[]) => void;
   onOpenLocalHistory?: (absPath: string, relPath: string) => void;
   onOpenGitFileHistory?: (repoPath: string, relPath: string, absPath: string) => void;
+  onOpenCommitDiff?: (repoPath: string, relPath: string, commitHash: string) => void;
   onDocSyncOut?: (absPath: string, content: string, sha256?: string, saved?: boolean) => void;
   docSyncIn?: { absPath: string; content: string; sha256?: string; saved?: boolean; nonce: number } | null;
   onNextSearchMatch?: () => void;
@@ -131,6 +140,7 @@ export function CodeEditor({
   absPath,
   relPath,
   repoPath,
+  isAiEdited = false,
   jumpLine,
   jumpCol,
   reloadNonce = 0,
@@ -163,6 +173,7 @@ export function CodeEditor({
   onDiagnosticsChange,
   onOpenLocalHistory,
   onOpenGitFileHistory,
+  onOpenCommitDiff,
   onDocSyncOut,
   docSyncIn = null,
   onNextSearchMatch,
@@ -364,6 +375,14 @@ export function CodeEditor({
   } | null>(null);
   const [editorCtxMenu, setEditorCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [blamePopover, setBlamePopover] = useState<{ info: GitBlameLineInfo; x: number; y: number } | null>(null);
+  const keptAiHunksRef = useRef<Set<number>>(new Set());
+  const aiHunksRef = useRef<AiInlineHunk[]>([]);
+  const aiHunkActionRef = useRef<{
+    onKeep: (idx: number) => void;
+    onReject: (idx: number) => void;
+    onOpenDiff: () => void;
+  }>({ onKeep: () => {}, onReject: () => {}, onOpenDiff: () => {} });
   const [hoverDef, setHoverDef] = useState<{
     x: number;
     y: number;
@@ -1754,7 +1773,18 @@ export function CodeEditor({
             ? [buildColorSwatchExtension((info) => setColorPicker(info))]
             : []),
           buildInternalDragGuard(),
-          buildGitBlameExtension(),
+          buildGitBlameExtension((info, rect) => {
+            setBlamePopover({
+              info,
+              x: Math.max(12, Math.min(rect.left, (window.innerWidth || 960) - 340)),
+              y: Math.max(12, Math.min(rect.bottom + 6, (window.innerHeight || 720) - 180)),
+            });
+          }),
+          buildAiInlineDiffExtension({
+            onKeep: (idx) => aiHunkActionRef.current.onKeep(idx),
+            onReject: (idx) => aiHunkActionRef.current.onReject(idx),
+            onOpenDiff: () => aiHunkActionRef.current.onOpenDiff(),
+          }),
           buildErrorLensExtension(),
           tabSizeComp.current.of(
             EditorState.tabSize.of(fileInfo.editorConfig?.indentSize || curSettings.tabSize),
@@ -1951,7 +1981,7 @@ export function CodeEditor({
                   onDocSyncOutRef.current(absPath, text);
                 }
 
-                // 800ms shadow draft persistence (+ optional 1.2s autoSave; disabled for encodingWarning / readOnly)
+                // 800ms debounced Auto Save & shadow draft persistence (disabled for encodingWarning / readOnly)
                 if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
                 draftTimerRef.current = window.setTimeout(() => {
                   if (text !== diskContentRef.current) {
@@ -1966,7 +1996,7 @@ export function CodeEditor({
                   } else {
                     void bridge.callTool('agy_draft_clear', { absPath }).catch(() => {});
                   }
-                }, settingsRef.current.autoSave ? 1000 : 620);
+                }, settingsRef.current.autoSave ? 800 : 620);
 
                 // 300ms debounced LSP didChange sync (replaces agy_fs_lint when LSP is active)
                 const useLspSync =
@@ -2130,13 +2160,24 @@ export function CodeEditor({
         clearCmdHover(view);
       }
     };
+    const flushAutoSave = () => {
+      if (settingsRef.current.autoSave && dirtyRef.current && !isProtectedReadOnlyRef.current && !fileInfo.encodingWarning) {
+        void handleSaveRef.current(false);
+      }
+    };
     const onWindowBlur = () => {
       cmdKeyHeldRef.current = false;
       lastMouseCoordsRef.current = null;
       clearCmdHover(view);
       setHoverDef(null);
       setSigHelp(null);
+      setBlamePopover(null);
+      flushAutoSave();
     };
+    const onEditorFocusOut = () => {
+      flushAutoSave();
+    };
+    view.contentDOM.addEventListener('focusout', onEditorFocusOut);
     const onGutterMouseMove = (e: MouseEvent) => {
       const anchorLn = gutterDragAnchorLineRef.current;
       if (anchorLn === null) return;
@@ -2197,7 +2238,10 @@ export function CodeEditor({
           },
         });
         requestAnimationFrame(() => {
-          if (viewRef.current) viewRef.current.scrollDOM.scrollTop = savedState.scrollTop;
+          if (viewRef.current) {
+            viewRef.current.scrollDOM.scrollTop = savedState.scrollTop;
+            viewRef.current.scrollDOM.scrollLeft = savedState.scrollLeft || 0;
+          }
         });
       }
     }
@@ -2283,11 +2327,14 @@ export function CodeEditor({
     }
 
     return () => {
+      flushAutoSave();
       editorViewStateMap.set(absPath, {
         scrollTop: view.scrollDOM.scrollTop,
+        scrollLeft: view.scrollDOM.scrollLeft,
         anchor: view.state.selection.main.anchor,
         head: view.state.selection.main.head,
       });
+      view.contentDOM.removeEventListener('focusout', onEditorFocusOut);
       view.dom.removeEventListener('mousedown', onGutterMouseDown);
       view.scrollDOM.removeEventListener('scroll', onEditorScroll);
       window.removeEventListener('keydown', onGlobalKeyDown);
@@ -2435,6 +2482,113 @@ export function CodeEditor({
       cancelled = true;
     };
   }, [loading, fileInfo?.absPath, fileInfo?.sha256, fileInfo?.mtimeMs, settings.gitBlameInline, repoPath]);
+
+  // Reset per-file kept AI hunks whenever switching files or file content changes
+  useEffect(() => {
+    keptAiHunksRef.current.clear();
+  }, [absPath, fileInfo?.sha256]);
+
+  // Dismiss Inline Git Blame Commit popover on outside mousedown or Escape
+  useEffect(() => {
+    if (!blamePopover) return;
+    const onOutside = () => setBlamePopover(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setBlamePopover(null);
+      }
+    };
+    window.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [blamePopover]);
+
+  // In-editor Inline AI Diff Review (zero overhead for non-AI files or non-Git repos)
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    if (!isAiEdited || !repoPath || loading || !fileInfo || fileInfo.largeFileMode) {
+      aiHunksRef.current = [];
+      view.dispatch({ effects: setAiHunksEffect.of([]) });
+      return;
+    }
+    let cancelled = false;
+    const normRepo = repoPath.replace(/[\\/]+$/, '');
+    const rel = absPath.startsWith(`${normRepo}/`) || absPath.startsWith(`${normRepo}\\`) ? absPath.slice(normRepo.length).replace(/^[\\/]/, '') : relPath;
+
+    const syncAiHunks = async () => {
+      try {
+        const diffRes = await bridge.callTool<DiffResult>('agy_git_diff', {
+          repoPath,
+          relPath: rel,
+          mode: 'working',
+        });
+        if (cancelled || !viewRef.current) return;
+        const parsed: AiInlineHunk[] = (diffRes.hunks || [])
+          .filter((h) => !keptAiHunksRef.current.has(h.index))
+          .map((h) => {
+            let addedCount = 0;
+            let deletedCount = 0;
+            for (const ln of h.lines || []) {
+              if (ln.startsWith('+') && !ln.startsWith('+++')) addedCount++;
+              else if (ln.startsWith('-') && !ln.startsWith('---')) deletedCount++;
+            }
+            return {
+              index: h.index,
+              newStart: h.newStart,
+              newLines: h.newLines,
+              addedCount,
+              deletedCount,
+            };
+          });
+        aiHunksRef.current = parsed;
+        viewRef.current.dispatch({ effects: setAiHunksEffect.of(parsed) });
+      } catch {
+        if (!cancelled && viewRef.current) {
+          aiHunksRef.current = [];
+          viewRef.current.dispatch({ effects: setAiHunksEffect.of([]) });
+        }
+      }
+    };
+
+    aiHunkActionRef.current = {
+      onKeep: (hunkIndex: number) => {
+        keptAiHunksRef.current.add(hunkIndex);
+        const next = aiHunksRef.current.filter((h) => h.index !== hunkIndex);
+        aiHunksRef.current = next;
+        viewRef.current?.dispatch({ effects: setAiHunksEffect.of(next) });
+        onToast('已保留该处 AI 修改', 'success');
+      },
+      onReject: (hunkIndex: number) => {
+        void bridge
+          .callTool('agy_git_hunk_action', {
+            repoPath,
+            relPath: rel,
+            hunkIndex,
+            action: 'revert',
+          })
+          .then(async () => {
+            onToast('已撤销该处 AI 修改', 'info');
+            await loadFile(false);
+            onSaved();
+          })
+          .catch((err) => {
+            onToast(err instanceof Error ? err.message : '撤销 AI 修改失败', 'error');
+          });
+      },
+      onOpenDiff: () => {
+        onOpenDiff?.();
+      },
+    };
+
+    void syncAiHunks();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAiEdited, repoPath, absPath, relPath, loading, fileInfo?.sha256, fileInfo?.mtimeMs]);
 
   // Toggle ErrorLens on/off dynamically
   useEffect(() => {
@@ -3523,6 +3677,45 @@ export function CodeEditor({
               onClick={() => {
                 setEditorCtxMenu(null);
                 if (viewRef.current) {
+                  toggleComment(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>//</span>
+              <span>切换行注释 ({fmtShortcut('⌘/')})</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  selectSelectionMatches(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>∀</span>
+              <span>选中所有匹配项 ({fmtShortcut('⌘⇧L')})</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
+                  jumpToMatchingBracket(viewRef.current);
+                  viewRef.current.focus();
+                }
+              }}
+            >
+              <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>{'{}'}</span>
+              <span>跳转到匹配括号 ({fmtShortcut('⌘⇧\\')})</span>
+            </button>
+            <button
+              class="context-menu-item"
+              onClick={() => {
+                setEditorCtxMenu(null);
+                if (viewRef.current) {
                   joinSelectedLines(viewRef.current);
                   viewRef.current.focus();
                 }
@@ -3653,6 +3846,66 @@ export function CodeEditor({
                 {hoverDef.loc.docComment && <div class="def-hover-doc">{hoverDef.loc.docComment}</div>}
               </>
             ) : null}
+          </div>,
+          document.body,
+        )}
+
+      {blamePopover &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            class="blame-commit-popover"
+            style={{ left: `${blamePopover.x}px`, top: `${blamePopover.y}px` }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="blame-popover-header">
+              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, color: 'var(--accent)' }}>
+                {blamePopover.info.commit.slice(0, 7)}
+              </span>
+              <button
+                class="tab-icon-btn"
+                onClick={() => setBlamePopover(null)}
+                aria-label="关闭"
+              >
+                <XIcon size={11} />
+              </button>
+            </div>
+            <div class="blame-popover-msg">{blamePopover.info.summary || '(无提交说明)'}</div>
+            <div class="blame-popover-meta">
+              {blamePopover.info.author}
+              {blamePopover.info.authorTime
+                ? ` · ${new Date(blamePopover.info.authorTime * 1000).toLocaleString()}`
+                : ''}
+            </div>
+            <div class="blame-popover-actions">
+              <button
+                class="btn-secondary"
+                onClick={() => {
+                  const sha = blamePopover.info.commit.slice(0, 7);
+                  void copyToClipboard(sha);
+                  onToast(`已复制 SHA: ${sha}`, 'success');
+                }}
+              >
+                复制 SHA
+              </button>
+              {repoPath && (
+                <button
+                  class="btn-primary"
+                  onClick={() => {
+                    const sha = blamePopover.info.commit;
+                    setBlamePopover(null);
+                    if (onOpenCommitDiff) {
+                      onOpenCommitDiff(repoPath, relPath, sha);
+                    } else if (onOpenGitFileHistory) {
+                      onOpenGitFileHistory(repoPath, relPath, absPath);
+                    }
+                  }}
+                >
+                  查看 Commit Diff
+                </button>
+              )}
+            </div>
           </div>,
           document.body,
         )}

@@ -25,9 +25,16 @@ const filesToCopy = [
   'skills/studio/SKILL.md',
   'dist/server.mjs',
   'dist/app.html',
+  'dist/xterm-addon.json',
 ];
 
-const requiredFiles = new Set(['plugin.json', 'mcp_config.json', 'dist/server.mjs', 'dist/app.html']);
+const requiredFiles = new Set([
+  'plugin.json',
+  'mcp_config.json',
+  'dist/server.mjs',
+  'dist/app.html',
+  'dist/xterm-addon.json',
+]);
 
 for (const rel of filesToCopy) {
   const src = path.join(rootDir, rel);

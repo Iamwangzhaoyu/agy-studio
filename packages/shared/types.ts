@@ -64,7 +64,7 @@ export const DEFAULT_SETTINGS: EditorFeatureSettings = {
   syntaxTheme: 'github-dark-default',
   fontSize: 13,
   tabSize: 2,
-  wordWrap: false,
+  wordWrap: true,
   indentRainbow: true,
   indentGuides: true,
   highlightMatchingTag: true,

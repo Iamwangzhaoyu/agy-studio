@@ -38,7 +38,7 @@ export function isInternalDragActive(): boolean {
   return internalDragActive;
 }
 
-const TREE_ROW_HEIGHT = 26;
+const TREE_ROW_HEIGHT = 22;
 const VIRTUAL_THRESHOLD = 120;
 
 interface Props {
@@ -765,7 +765,7 @@ export function FileTree({
       rows.push(
         <form
           key={`__create__:${parentDir}`}
-          style={{ padding: `3px 8px 3px ${depth * 14 + 12}px` }}
+          style={{ padding: `2px 6px 2px ${depth * 10 + 10}px` }}
           onSubmit={(e) => handleCreateSubmit(e, parentOwning?.path, parentOwning?.color)}
         >
           <input
@@ -785,7 +785,7 @@ export function FileTree({
 
     if (nodes.length === 0 && !creatingIn) {
       rows.push(
-        <div key={`__empty__:${parentDir}`} class="tree-empty-hint" style={{ paddingLeft: `${depth * 14 + 20}px` }}>
+        <div key={`__empty__:${parentDir}`} class="tree-empty-hint" style={{ paddingLeft: `${depth * 10 + 16}px` }}>
           (空目录)
         </div>,
       );
@@ -880,7 +880,7 @@ export function FileTree({
             else rowRefs.current.delete(node.absPath);
           }}
           class={`tree-row ${isSelected ? 'selected' : ''} ${isDrop ? 'drop-target' : ''}`}
-          style={{ paddingLeft: `${depth * 14 + 6}px` }}
+          style={{ paddingLeft: `${depth * 10 + 6}px` }}
           draggable
           onDragStart={(e) => {
             setInternalDragActive(true);
@@ -1465,7 +1465,9 @@ export function FileTree({
                         onTogglePinScript(sc);
                       }}
                     >
-                      📌
+                      <svg width="10" height="10" viewBox="0 0 16 16" fill="none">
+                        <path d="M9.5 2.5L13.5 6.5L10.5 9.5L11.5 13L8 9.5L3.5 14L2 12.5L6.5 8L3 4.5L6.5 5.5L9.5 2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill={isPinned ? 'currentColor' : 'none'} />
+                      </svg>
                     </button>
                   )}
                   <button
@@ -1476,7 +1478,9 @@ export function FileTree({
                       onRunScript?.(sc);
                     }}
                   >
-                    ▶
+                    <svg width="9" height="9" viewBox="0 0 12 12" fill="currentColor">
+                      <path d="M3 2.2L10 6 3 9.8V2.2Z" />
+                    </svg>
                   </button>
                 </div>
                 );

@@ -180,6 +180,51 @@ export function buildInternalDragGuard(): Extension {
 // 1. Indent Rainbow (oderwat.indent-rainbow) + Indenticator (sirtori.indenticator)
 // =========================================================================
 
+export interface ActiveIndentBlock {
+  activeIndentLevel: number;
+  activeBlockStart: number;
+  activeBlockEnd: number;
+}
+
+export function computeActiveIndentBlock(
+  getLineText: (lineNumber: number) => string,
+  totalLines: number,
+  cursorLineNumber: number,
+  tabSize: number,
+  maxScan = 120,
+): ActiveIndentBlock {
+  const step = Math.max(2, tabSize);
+  const getIndentWidth = (text: string) => {
+    const m = text.match(/^[ \t]+/);
+    if (!m) return 0;
+    let w = 0;
+    for (const ch of m[0]) w += ch === '\t' ? step : 1;
+    return w;
+  };
+  if (cursorLineNumber < 1 || cursorLineNumber > totalLines) {
+    return { activeIndentLevel: -1, activeBlockStart: -1, activeBlockEnd: -1 };
+  }
+  const curWidth = getIndentWidth(getLineText(cursorLineNumber));
+  const curLevel = Math.floor(curWidth / step);
+  if (curLevel <= 0) {
+    return { activeIndentLevel: -1, activeBlockStart: -1, activeBlockEnd: -1 };
+  }
+  const minWidth = curLevel * step;
+  let start = cursorLineNumber;
+  let end = cursorLineNumber;
+  for (let ln = cursorLineNumber - 1; ln >= Math.max(1, cursorLineNumber - maxScan); ln--) {
+    const txt = getLineText(ln);
+    if (txt.trim() === '' || getIndentWidth(txt) >= minWidth) start = ln;
+    else break;
+  }
+  for (let ln = cursorLineNumber + 1; ln <= Math.min(totalLines, cursorLineNumber + maxScan); ln++) {
+    const txt = getLineText(ln);
+    if (txt.trim() === '' || getIndentWidth(txt) >= minWidth) end = ln;
+    else break;
+  }
+  return { activeIndentLevel: curLevel - 1, activeBlockStart: start, activeBlockEnd: end };
+}
+
 function buildIndentRainbowAndGuides(tabSize: number, rainbow: boolean, guides: boolean): Extension {
   const rainbowClasses = ['cm-indent-r0', 'cm-indent-r1', 'cm-indent-r2', 'cm-indent-r3'];
   const step = Math.max(2, tabSize);
@@ -204,35 +249,15 @@ function buildIndentRainbowAndGuides(tabSize: number, rainbow: boolean, guides: 
         let activeBlockEnd = -1;
         if (guides) {
           const headLine = view.state.doc.lineAt(view.state.selection.main.head);
-          const getIndentWidth = (text: string) => {
-            const m = text.match(/^[ \t]+/);
-            if (!m) return 0;
-            let w = 0;
-            for (const ch of m[0]) w += ch === '\t' ? step : 1;
-            return w;
-          };
-          const curWidth = getIndentWidth(headLine.text);
-          const curLevel = Math.floor(curWidth / step);
-          if (curLevel > 0) {
-            activeIndentLevel = curLevel - 1;
-            const minWidth = curLevel * step;
-            let start = headLine.number;
-            let end = headLine.number;
-            const maxScan = 120;
-            for (let ln = headLine.number - 1; ln >= Math.max(1, headLine.number - maxScan); ln--) {
-              const txt = view.state.doc.line(ln).text;
-              if (txt.trim() === '' || getIndentWidth(txt) >= minWidth) start = ln;
-              else break;
-            }
-            const totalLines = view.state.doc.lines;
-            for (let ln = headLine.number + 1; ln <= Math.min(totalLines, headLine.number + maxScan); ln++) {
-              const txt = view.state.doc.line(ln).text;
-              if (txt.trim() === '' || getIndentWidth(txt) >= minWidth) end = ln;
-              else break;
-            }
-            activeBlockStart = start;
-            activeBlockEnd = end;
-          }
+          const block = computeActiveIndentBlock(
+            (ln) => view.state.doc.line(ln).text,
+            view.state.doc.lines,
+            headLine.number,
+            step,
+          );
+          activeIndentLevel = block.activeIndentLevel;
+          activeBlockStart = block.activeBlockStart;
+          activeBlockEnd = block.activeBlockEnd;
         }
 
         for (const { from, to } of view.visibleRanges) {
@@ -619,21 +644,42 @@ function formatRelativeTime(unixSec: number): string {
 }
 
 class GitBlameWidget extends WidgetType {
-  constructor(readonly text: string) {
+  constructor(
+    readonly text: string,
+    readonly info: GitBlameLineInfo,
+    readonly onClick?: (info: GitBlameLineInfo, rect: DOMRect) => void,
+  ) {
     super();
   }
   eq(other: GitBlameWidget) {
-    return other.text === this.text;
+    return other.text === this.text && other.info.commit === this.info.commit;
   }
   toDOM() {
     const span = document.createElement('span');
     span.className = 'cm-git-blame-inline';
     span.textContent = this.text;
+    if (this.onClick && this.info.commit && !/^0+$/.test(this.info.commit)) {
+      span.style.cursor = 'pointer';
+      span.title = '点击查看 Commit 详情与 Diff';
+      span.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onClick?.(this.info, span.getBoundingClientRect());
+      });
+      span.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+    }
     return span;
+  }
+  ignoreEvent() {
+    return true;
   }
 }
 
-export function buildGitBlameExtension(): Extension {
+export function buildGitBlameExtension(
+  onClickBlame?: (info: GitBlameLineInfo, rect: DOMRect) => void,
+): Extension {
   const blameMapField = StateField.define<Map<number, GitBlameLineInfo>>({
     create: () => new Map(),
     update(value, tr) {
@@ -689,7 +735,7 @@ export function buildGitBlameExtension(): Extension {
         builder.add(
           headLine.to,
           headLine.to,
-          Decoration.widget({ widget: new GitBlameWidget(label), side: 1 }),
+          Decoration.widget({ widget: new GitBlameWidget(label, info, onClickBlame), side: 1 }),
         );
         return builder.finish();
       }
@@ -1369,7 +1415,7 @@ export function buildCmdLinkHighlight(): Extension {
 // 13. Auto-Surround Selection (Batch 4B)
 // =========================================================================
 
-const SURROUND_PAIRS: Record<string, string> = {
+export const SURROUND_PAIRS: Record<string, string> = {
   '"': '"',
   "'": "'",
   '`': '`',
@@ -1378,8 +1424,41 @@ const SURROUND_PAIRS: Record<string, string> = {
   '{': '}',
 };
 
+/** Pure helper for Auto-Surround (multi-cursor safe, IME guarded by caller) */
+export function computeAutoSurround(
+  docText: string,
+  ranges: ReadonlyArray<{ from: number; to: number }>,
+  openChar: string,
+): { text: string; ranges: Array<{ from: number; to: number }> } | null {
+  const close = SURROUND_PAIRS[openChar];
+  if (!close || !ranges.some((r) => r.to > r.from)) return null;
+  const sorted = [...ranges].sort((a, b) => a.from - b.from);
+  let out = '';
+  let last = 0;
+  let delta = 0;
+  const nextRanges: Array<{ from: number; to: number }> = [];
+  for (const r of sorted) {
+    out += docText.slice(last, r.from);
+    if (r.to === r.from) {
+      out += openChar;
+      const pos = r.from + delta + 1;
+      nextRanges.push({ from: pos, to: pos });
+      delta += 1;
+    } else {
+      const sel = docText.slice(r.from, r.to);
+      out += `${openChar}${sel}${close}`;
+      nextRanges.push({ from: r.from + delta + 1, to: r.to + delta + 1 });
+      delta += 2;
+    }
+    last = r.to;
+  }
+  out += docText.slice(last);
+  return { text: out, ranges: nextRanges };
+}
+
 function buildAutoSurround(): Extension {
   return EditorView.inputHandler.of((view, from, to, text) => {
+    if (view.composing) return false;
     const close = SURROUND_PAIRS[text];
     if (!close || from === to) return false;
     const ranges = view.state.selection.ranges;
@@ -1405,6 +1484,28 @@ function buildAutoSurround(): Extension {
 // =========================================================================
 // 14. Multi-Cursor, Matching Bracket Jump & Smart Expand/Shrink Selection
 // =========================================================================
+
+/** Pure helper for vertical multi-cursor addition (⌥⌘↑ / ⌥⌘↓) */
+export function computeVerticalCursors(
+  lines: ReadonlyArray<{ from: number; to: number }>,
+  cursors: ReadonlyArray<{ line: number; col: number }>,
+  dir: -1 | 1,
+): Array<{ line: number; col: number }> {
+  const next = [...cursors];
+  const existing = new Set(next.map((c) => `${c.line}:${c.col}`));
+  for (const c of cursors) {
+    const targetLine = c.line + dir;
+    if (targetLine < 1 || targetLine > lines.length) continue;
+    const targetLen = lines[targetLine - 1].to - lines[targetLine - 1].from;
+    const col = Math.min(targetLen, c.col);
+    const key = `${targetLine}:${col}`;
+    if (!existing.has(key)) {
+      existing.add(key);
+      next.push({ line: targetLine, col });
+    }
+  }
+  return next;
+}
 
 function addCursorVertical(view: EditorView, dir: -1 | 1): boolean {
   const { doc, selection } = view.state;
@@ -1445,10 +1546,8 @@ function addCursorsToLineEnds(view: EditorView): boolean {
 const OPEN_TO_CLOSE: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
 const CLOSE_TO_OPEN: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
-export function jumpToMatchingBracket(view: EditorView): boolean {
-  const { doc, selection } = view.state;
-  const head = selection.main.head;
-  const text = doc.toString();
+/** Pure helper for matching bracket jump (⌘⇧\) */
+export function findMatchingBracketPos(text: string, head: number): number | null {
   let pos = head;
   let ch = text[pos];
   if (!OPEN_TO_CLOSE[ch] && !CLOSE_TO_OPEN[ch] && pos > 0) {
@@ -1462,10 +1561,7 @@ export function jumpToMatchingBracket(view: EditorView): boolean {
       if (text[i] === ch) depth++;
       else if (text[i] === target) {
         depth--;
-        if (depth === 0) {
-          view.dispatch({ selection: EditorSelection.cursor(i + 1), scrollIntoView: true });
-          return true;
-        }
+        if (depth === 0) return i + 1;
       }
     }
   } else if (CLOSE_TO_OPEN[ch]) {
@@ -1475,15 +1571,22 @@ export function jumpToMatchingBracket(view: EditorView): boolean {
       if (text[i] === ch) depth++;
       else if (text[i] === target) {
         depth--;
-        if (depth === 0) {
-          view.dispatch({ selection: EditorSelection.cursor(i), scrollIntoView: true });
-          return true;
-        }
+        if (depth === 0) return i;
       }
     }
   }
-  return false;
+  return null;
 }
+
+export function jumpToMatchingBracket(view: EditorView): boolean {
+  const { doc, selection } = view.state;
+  const targetPos = findMatchingBracketPos(doc.toString(), selection.main.head);
+  if (targetPos === null) return false;
+  view.dispatch({ selection: EditorSelection.cursor(targetPos), scrollIntoView: true });
+  return true;
+}
+
+export { selectSelectionMatches, toggleComment };
 
 const expandHistoryMap = new WeakMap<EditorView, Array<{ from: number; to: number }>>();
 
@@ -2131,4 +2234,134 @@ export function buildLocalFindHighlight(): Extension {
     },
     provide: (f) => EditorView.decorations.from(f),
   });
+}
+
+// =========================================================================
+// v3 Module 3: In-Editor Inline AI Diff Review Hunks (Keep / Reject / Diff)
+// =========================================================================
+
+export interface AiInlineHunk {
+  index: number;
+  newStart: number;
+  newLines: number;
+  addedCount: number;
+  deletedCount: number;
+}
+
+export const setAiHunksEffect = StateEffect.define<AiInlineHunk[]>();
+
+class AiHunkActionWidget extends WidgetType {
+  constructor(
+    readonly hunk: AiInlineHunk,
+    readonly onKeep: (hunkIndex: number) => void,
+    readonly onReject: (hunkIndex: number) => void,
+    readonly onOpenDiff: () => void,
+  ) {
+    super();
+  }
+  eq(other: AiHunkActionWidget) {
+    return (
+      other.hunk.index === this.hunk.index &&
+      other.hunk.newStart === this.hunk.newStart &&
+      other.hunk.addedCount === this.hunk.addedCount &&
+      other.hunk.deletedCount === this.hunk.deletedCount
+    );
+  }
+  toDOM() {
+    const bar = document.createElement('div');
+    bar.className = 'cm-ai-hunk-bar';
+
+    const label = document.createElement('span');
+    label.className = 'cm-ai-hunk-label';
+    label.textContent = `AI 修改 +${this.hunk.addedCount} / -${this.hunk.deletedCount}`;
+    bar.appendChild(label);
+
+    const keepBtn = document.createElement('button');
+    keepBtn.type = 'button';
+    keepBtn.className = 'cm-ai-hunk-btn keep';
+    keepBtn.textContent = 'Keep';
+    keepBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onKeep(this.hunk.index);
+    });
+    bar.appendChild(keepBtn);
+
+    const rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'cm-ai-hunk-btn reject';
+    rejectBtn.textContent = 'Reject';
+    rejectBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onReject(this.hunk.index);
+    });
+    bar.appendChild(rejectBtn);
+
+    const diffBtn = document.createElement('button');
+    diffBtn.type = 'button';
+    diffBtn.className = 'cm-ai-hunk-btn';
+    diffBtn.textContent = 'Diff';
+    diffBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onOpenDiff();
+    });
+    bar.appendChild(diffBtn);
+
+    return bar;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+const aiHunkLineDeco = Decoration.line({ class: 'cm-ai-hunk-line' });
+
+export function buildAiInlineDiffExtension(callbacks: {
+  onKeep: (hunkIndex: number) => void;
+  onReject: (hunkIndex: number) => void;
+  onOpenDiff: () => void;
+}): Extension {
+  const field = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(value, tr) {
+      let next = tr.docChanged ? value.map(tr.changes) : value;
+      for (const ef of tr.effects) {
+        if (ef.is(setAiHunksEffect)) {
+          const hunks = ef.value;
+          if (!hunks || hunks.length === 0) {
+            next = Decoration.none;
+          } else {
+            const builder = new RangeSetBuilder<Decoration>();
+            const totalLines = tr.newDoc.lines;
+            const sorted = [...hunks].sort((a, b) => a.newStart - b.newStart);
+            for (const h of sorted) {
+              const startLineNum = Math.max(1, Math.min(totalLines, h.newStart || 1));
+              const startLine = tr.newDoc.line(startLineNum);
+              builder.add(
+                startLine.from,
+                startLine.from,
+                Decoration.widget({
+                  widget: new AiHunkActionWidget(h, callbacks.onKeep, callbacks.onReject, callbacks.onOpenDiff),
+                  block: true,
+                  side: -1,
+                }),
+              );
+              const spanCount = Math.max(1, h.newLines || 1);
+              const endLineNum = Math.min(totalLines, startLineNum + spanCount - 1);
+              for (let ln = startLineNum; ln <= endLineNum; ln++) {
+                const lineObj = tr.newDoc.line(ln);
+                builder.add(lineObj.from, lineObj.from, aiHunkLineDeco);
+              }
+            }
+            next = builder.finish();
+          }
+        }
+      }
+      return next;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+  return field;
 }

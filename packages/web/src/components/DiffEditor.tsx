@@ -229,6 +229,23 @@ function computeMarksFromHunks(diff: DiffResult, view: EditorView, totalHeightOv
   });
 }
 
+export const NARROW_DIFF_THRESHOLD_PX = 780;
+
+/**
+ * Resolve effective Diff layout based on user preference, container width, and manual override.
+ * When container width < 780px, automatically falls back to 'unified' unless user manually overrode to 'split'.
+ */
+export function resolveEffectiveDiffLayout(
+  preferredLayout: 'split' | 'unified',
+  containerWidth: number,
+  manualSplitOverride = false,
+): 'split' | 'unified' {
+  if (containerWidth > 0 && containerWidth < NARROW_DIFF_THRESHOLD_PX && !manualSplitOverride) {
+    return 'unified';
+  }
+  return preferredLayout;
+}
+
 export function DiffEditor({
   locale,
   repoPath,
@@ -256,10 +273,27 @@ export function DiffEditor({
   onRequestConfirm,
   onToast,
 }: Props): JSX.Element {
+  const rootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const rulerRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [compactToolbar, setCompactToolbar] = useState(false);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const [manualSplitOverride, setManualSplitOverride] = useState(false);
+  const effectiveDiffLayout = resolveEffectiveDiffLayout(
+    settings.diffLayout,
+    containerWidth,
+    manualSplitOverride,
+  );
+  const toggleDiffLayout = () => {
+    const next = effectiveDiffLayout === 'split' ? 'unified' : 'split';
+    if (containerWidth > 0 && containerWidth < NARROW_DIFF_THRESHOLD_PX) {
+      setManualSplitOverride(next === 'split');
+    } else {
+      setManualSplitOverride(false);
+    }
+    onUpdateSettings({ diffLayout: next });
+  };
   const onCloseSelfRef = useRef(onCloseSelf);
   onCloseSelfRef.current = onCloseSelf;
   const onNavigateDiffFileRef = useRef(onNavigateDiffFile);
@@ -752,11 +786,20 @@ export function DiffEditor({
   handleKeyboardHunkRef.current = handleKeyboardHunk;
 
   useEffect(() => {
-    const el = toolbarRef.current;
+    const el = rootRef.current || toolbarRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
+    const syncWidth = (w: number) => {
+      if (w <= 0) return;
+      setCompactToolbar(w < 640);
+      setContainerWidth(w);
+      if (w >= NARROW_DIFF_THRESHOLD_PX) {
+        setManualSplitOverride(false);
+      }
+    };
+    syncWidth(el.clientWidth);
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect?.width ?? el.clientWidth;
-      setCompactToolbar(w > 0 && w < 640);
+      syncWidth(w);
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -947,9 +990,9 @@ export function DiffEditor({
 
     setLineSelection(null);
     const collapseConfig = settings.diffCollapseUnchanged ? { margin: 3, minSize: 4 } : undefined;
-    const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${commitHash || ''}:${settings.diffLayout}`;
+    const scrollKey = `${diff.absPath}:${diff.baseRef}:${diff.mode}:${commitHash || ''}:${effectiveDiffLayout}`;
 
-    if (settings.diffLayout === 'split') {
+    if (effectiveDiffLayout === 'split') {
       const hostEl = hostRef.current;
       const mv = new MergeView({
         parent: hostEl,
@@ -1098,7 +1141,7 @@ export function DiffEditor({
     swapped,
     isDark,
     locale,
-    settings.diffLayout,
+    effectiveDiffLayout,
     settings.diffCollapseUnchanged,
     settings.fontSize,
     settings.wordWrap,
@@ -1154,7 +1197,7 @@ export function DiffEditor({
   const approxBytes = Math.max(diff.baseContent.length, diff.modifiedContent.length);
 
   return (
-    <div class="diff-editor-root" style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+    <div ref={rootRef} class="diff-editor-root" style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       {/* Minimal Cursor-style Diff Breadcrumb Bar */}
       <div ref={toolbarRef} class={`editor-toolbar ${compactToolbar ? 'toolbar-compact' : ''}`}>
         <div class="breadcrumb" data-tip={absPath}>
@@ -1212,11 +1255,9 @@ export function DiffEditor({
                 ⇄
               </button>
               <button
-                class={`icon-btn ${settings.diffLayout === 'split' ? 'active' : ''}`}
+                class={`icon-btn ${effectiveDiffLayout === 'split' ? 'active' : ''}`}
                 data-tip={t(locale, 'diffLayoutTip')}
-                onClick={() =>
-                  onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' })
-                }
+                onClick={toggleDiffLayout}
               >
                 <SplitHIcon size={13} />
               </button>
@@ -1837,11 +1878,11 @@ export function DiffEditor({
                   class="context-menu-item"
                   onClick={() => {
                     setMoreMenuPos(null);
-                    onUpdateSettings({ diffLayout: settings.diffLayout === 'split' ? 'unified' : 'split' });
+                    toggleDiffLayout();
                   }}
                 >
                   <SplitHIcon size={12} />
-                  <span>{settings.diffLayout === 'split' ? '切换为单栏 Diff' : '切换为分栏 Diff'}</span>
+                  <span>{effectiveDiffLayout === 'split' ? '切换为单栏 Diff' : '切换为分栏 Diff'}</span>
                 </button>
                 <button
                   class="context-menu-item"

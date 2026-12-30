@@ -1,11 +1,11 @@
 import { createPortal } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
-import { Terminal, type ITheme } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
+import type { Terminal, ITheme } from '@xterm/xterm';
+import type { FitAddon } from '@xterm/addon-fit';
 import type { Locale, TerminalPollResult } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
+import { loadXtermRuntime } from '../utils/lazyXterm';
 import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME } from './FileTree';
 import { ExternalIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
@@ -261,6 +261,15 @@ function XtermPane({
   const [searchMatches, setSearchMatches] = useState<Array<{ row: number; col: number; len: number }>>([]);
   const [searchIdx, setSearchIdx] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [runtimeState, setRuntimeState] = useState<'loading' | 'ready' | 'error'>(() =>
+    globalThis.__AGY_XTERM__ ? 'ready' : 'loading',
+  );
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const pendingOutputRef = useRef<string[]>([]);
+  const isDarkRef = useRef(isDark);
+  isDarkRef.current = isDark;
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
 
   useEffect(() => {
     if (!termCtxMenu) return;
@@ -443,179 +452,214 @@ function XtermPane({
     }
   };
 
-  // Mount xterm.js once per sessionId so screen buffer & Powerlevel10k state persist across switches
+  // Lazy-load and mount xterm.js once per sessionId so screen buffer & Powerlevel10k state persist across switches
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
+    let disposed = false;
+    let cleanupInner: (() => void) | null = null;
 
-    const term = new Terminal({
-      fontFamily:
-        pane.fontFamily ||
-        "'MesloLGS NF', 'JetBrains Mono', 'SF Mono', Menlo, Monaco, Consolas, monospace",
-      fontSize: 12.5,
-      lineHeight: 1.24,
-      cursorBlink: true,
-      cursorStyle: 'block',
-      scrollback: 5000,
-      allowProposedApi: false,
-      theme: isDark ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
-      macOptionIsMeta: true,
-      drawBoldTextInBrightColors: true,
-    });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(el);
-    termRef.current = term;
-    fitRef.current = fit;
-    registerClear(pane.sessionId, () => {
-      term.clear();
-      onErrorDetected(pane.sessionId, false);
-      term.focus();
-    });
-    registerTailReader(pane.sessionId, (maxLines = 40) => readAllBufferText(maxLines));
-
-    const onDataDisp = term.onData((data) => {
-      enqueueInput(data);
-    });
-
-    const onSelDisp = term.onSelectionChange(() => {
-      const sel = term.getSelection().trim();
-      setSelectedText(sel);
-      onSelectionChange?.(pane.sessionId, sel);
-    });
-
-    const linkDisp = term.registerLinkProvider({
-      provideLinks: (bufferLineNumber, callback) => {
-        const line = term.buffer.active.getLine(bufferLineNumber - 1)?.translateToString(true) || '';
-        const links: Array<{
-          range: { start: { x: number; y: number }; end: { x: number; y: number } };
-          text: string;
-          activate: () => void;
-        }> = [];
-        const urlRe = /https?:\/\/[^\s"'`<>()]+/g;
-        let um: RegExpExecArray | null;
-        while ((um = urlRe.exec(line)) !== null) {
-          const url = um[0].replace(/[.,;:!?]+$/, '');
-          links.push({
-            range: {
-              start: { x: um.index + 1, y: bufferLineNumber },
-              end: { x: um.index + url.length, y: bufferLineNumber },
-            },
-            text: url,
-            activate: () => {
-              window.open(url, '_blank', 'noopener,noreferrer');
-            },
-          });
+    const mount = async () => {
+      try {
+        if (!globalThis.__AGY_XTERM__) {
+          setRuntimeState('loading');
+          setRuntimeError(null);
         }
-        const pathRe = /(?:^|[\s("'`])((?:\/|\.\.?\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._\/\-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
-        let pm: RegExpExecArray | null;
-        while ((pm = pathRe.exec(line)) !== null) {
-          const rawPath = pm[1];
-          const lineNum = Number(pm[2]);
-          const colNum = pm[3] ? Number(pm[3]) : undefined;
-          const matchStart = pm.index + pm[0].indexOf(rawPath);
-          const fullText = `${rawPath}:${pm[2]}${pm[3] ? `:${pm[3]}` : ''}`;
-          links.push({
-            range: {
-              start: { x: matchStart + 1, y: bufferLineNumber },
-              end: { x: matchStart + fullText.length, y: bufferLineNumber },
-            },
-            text: fullText,
-            activate: () => {
-              if (!onOpenFileRef.current) return;
-              const resolved = rawPath.startsWith('/')
-                ? rawPath
-                : `${paneCwdRef.current.replace(/[\\/]+$/, '')}/${rawPath.replace(/^\.\//, '')}`;
-              onOpenFileRef.current(resolved, lineNum, colNum);
-            },
-          });
-        }
-        callback(links.length > 0 ? links : undefined);
-      },
-    });
+        const { Terminal, FitAddon } = await loadXtermRuntime();
+        if (disposed || !hostRef.current) return;
+        setRuntimeState('ready');
 
-    term.attachCustomKeyEventHandler((e) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const key = e.key.toLowerCase();
+        const term = new Terminal({
+          fontFamily:
+            pane.fontFamily ||
+            "'MesloLGS NF', 'JetBrains Mono', 'SF Mono', Menlo, Monaco, Consolas, monospace",
+          fontSize: 12.5,
+          lineHeight: 1.24,
+          cursorBlink: true,
+          cursorStyle: 'block',
+          scrollback: 5000,
+          allowProposedApi: false,
+          theme: isDarkRef.current ? DARK_XTERM_THEME : LIGHT_XTERM_THEME,
+          macOptionIsMeta: true,
+          drawBoldTextInBrightColors: true,
+        });
+        const fit = new FitAddon();
+        term.loadAddon(fit);
+        term.open(el);
+        termRef.current = term;
+        fitRef.current = fit;
 
-      if (e.metaKey && (key === 'j' || key === 'b' || key === 'p' || key === 'w')) {
-        return false;
-      }
-      if (mod && (e.code === 'Backquote' || e.key === '`')) {
-        return false;
-      }
-
-      if (mod && e.key === '\\') {
-        if (e.type === 'keydown') onSplitSelfRef.current?.();
-        return false;
-      }
-
-      if (mod && key === 'f' && !e.shiftKey) {
-        if (e.type === 'keydown') {
-          setSearchOpen(true);
-          window.setTimeout(() => {
-            searchInputRef.current?.focus();
-            searchInputRef.current?.select();
-          }, 20);
-        }
-        return false;
-      }
-
-      if (e.metaKey && key === 'c' && term.hasSelection()) {
-        if (e.type === 'keydown') {
-          void copyToClipboard(term.getSelection());
-        }
-        return false;
-      }
-
-      if (e.metaKey && key === 'v') {
-        return true;
-      }
-
-      if (e.metaKey && key === 'k') {
-        if (e.type === 'keydown') term.clear();
-        return false;
-      }
-
-      if (mod && key === 'l' && term.hasSelection()) {
-        if (e.type === 'keydown') {
-          const sel = term.getSelection().trim();
-          if (sel) {
-            onAttachTextRef.current(
-              `Terminal: ${paneTitleRef.current}`,
-              `\`\`\`bash\n# ${paneCwdRef.current}\n${sel}\n\`\`\``,
-            );
+        if (pendingOutputRef.current.length > 0) {
+          for (const queued of pendingOutputRef.current) {
+            term.write(queued);
           }
+          pendingOutputRef.current = [];
         }
-        return false;
+
+        registerClear(pane.sessionId, () => {
+          term.clear();
+          onErrorDetected(pane.sessionId, false);
+          term.focus();
+        });
+        registerTailReader(pane.sessionId, (maxLines = 40) => readAllBufferText(maxLines));
+
+        const onDataDisp = term.onData((data) => {
+          enqueueInput(data);
+        });
+
+        const onSelDisp = term.onSelectionChange(() => {
+          const sel = term.getSelection().trim();
+          setSelectedText(sel);
+          onSelectionChange?.(pane.sessionId, sel);
+        });
+
+        const linkDisp = term.registerLinkProvider({
+          provideLinks: (bufferLineNumber, callback) => {
+            const line = term.buffer.active.getLine(bufferLineNumber - 1)?.translateToString(true) || '';
+            const links: Array<{
+              range: { start: { x: number; y: number }; end: { x: number; y: number } };
+              text: string;
+              activate: () => void;
+            }> = [];
+            const urlRe = /https?:\/\/[^\s"'`<>()]+/g;
+            let um: RegExpExecArray | null;
+            while ((um = urlRe.exec(line)) !== null) {
+              const url = um[0].replace(/[.,;:!?]+$/, '');
+              links.push({
+                range: {
+                  start: { x: um.index + 1, y: bufferLineNumber },
+                  end: { x: um.index + url.length, y: bufferLineNumber },
+                },
+                text: url,
+                activate: () => {
+                  window.open(url, '_blank', 'noopener,noreferrer');
+                },
+              });
+            }
+            const pathRe = /(?:^|[\s("'`])((?:\/|\.\.?\/|[A-Za-z0-9._-]+\/)[A-Za-z0-9._\/\-]+\.[A-Za-z0-9]{1,8}):(\d+)(?::(\d+))?/g;
+            let pm: RegExpExecArray | null;
+            while ((pm = pathRe.exec(line)) !== null) {
+              const rawPath = pm[1];
+              const lineNum = Number(pm[2]);
+              const colNum = pm[3] ? Number(pm[3]) : undefined;
+              const matchStart = pm.index + pm[0].indexOf(rawPath);
+              const fullText = `${rawPath}:${pm[2]}${pm[3] ? `:${pm[3]}` : ''}`;
+              links.push({
+                range: {
+                  start: { x: matchStart + 1, y: bufferLineNumber },
+                  end: { x: matchStart + fullText.length, y: bufferLineNumber },
+                },
+                text: fullText,
+                activate: () => {
+                  if (!onOpenFileRef.current) return;
+                  const resolved = rawPath.startsWith('/')
+                    ? rawPath
+                    : `${paneCwdRef.current.replace(/[\\/]+$/, '')}/${rawPath.replace(/^\.\//, '')}`;
+                  onOpenFileRef.current(resolved, lineNum, colNum);
+                },
+              });
+            }
+            callback(links.length > 0 ? links : undefined);
+          },
+        });
+
+        term.attachCustomKeyEventHandler((e) => {
+          const mod = e.metaKey || e.ctrlKey;
+          const key = e.key.toLowerCase();
+
+          if (e.metaKey && (key === 'j' || key === 'b' || key === 'p' || key === 'w')) {
+            return false;
+          }
+          if (mod && (e.code === 'Backquote' || e.key === '`')) {
+            return false;
+          }
+
+          if (mod && e.key === '\\') {
+            if (e.type === 'keydown') onSplitSelfRef.current?.();
+            return false;
+          }
+
+          if (mod && key === 'f' && !e.shiftKey) {
+            if (e.type === 'keydown') {
+              setSearchOpen(true);
+              window.setTimeout(() => {
+                searchInputRef.current?.focus();
+                searchInputRef.current?.select();
+              }, 20);
+            }
+            return false;
+          }
+
+          if (e.metaKey && key === 'c' && term.hasSelection()) {
+            if (e.type === 'keydown') {
+              void copyToClipboard(term.getSelection());
+            }
+            return false;
+          }
+
+          if (e.metaKey && key === 'v') {
+            return true;
+          }
+
+          if (e.metaKey && key === 'k') {
+            if (e.type === 'keydown') term.clear();
+            return false;
+          }
+
+          if (mod && key === 'l' && term.hasSelection()) {
+            if (e.type === 'keydown') {
+              const sel = term.getSelection().trim();
+              if (sel) {
+                onAttachTextRef.current(
+                  `Terminal: ${paneTitleRef.current}`,
+                  `\`\`\`bash\n# ${paneCwdRef.current}\n${sel}\n\`\`\``,
+                );
+              }
+            }
+            return false;
+          }
+
+          return true;
+        });
+
+        const ro = new ResizeObserver(() => {
+          syncResize();
+        });
+        ro.observe(el);
+
+        const initFitTimer = window.setTimeout(() => {
+          syncResize();
+          if (focusedRef.current) term.focus();
+        }, 60);
+
+        cleanupInner = () => {
+          registerClear(pane.sessionId, null);
+          registerTailReader(pane.sessionId, null);
+          window.clearTimeout(initFitTimer);
+          ro.disconnect();
+          linkDisp.dispose();
+          onDataDisp.dispose();
+          onSelDisp.dispose();
+          term.dispose();
+          termRef.current = null;
+          fitRef.current = null;
+        };
+      } catch (err) {
+        if (!disposed) {
+          setRuntimeState('error');
+          setRuntimeError(err instanceof Error ? err.message : String(err));
+        }
       }
+    };
 
-      return true;
-    });
-
-    const ro = new ResizeObserver(() => {
-      syncResize();
-    });
-    ro.observe(el);
-
-    const initFitTimer = window.setTimeout(() => {
-      syncResize();
-      if (focused) term.focus();
-    }, 60);
+    void mount();
 
     return () => {
-      registerClear(pane.sessionId, null);
-      registerTailReader(pane.sessionId, null);
-      window.clearTimeout(initFitTimer);
+      disposed = true;
       if (writeFlushTimerRef.current) window.clearTimeout(writeFlushTimerRef.current);
       if (gitRefreshTimerRef.current) window.clearTimeout(gitRefreshTimerRef.current);
-      ro.disconnect();
-      linkDisp.dispose();
-      onDataDisp.dispose();
-      onSelDisp.dispose();
-      term.dispose();
-      termRef.current = null;
-      fitRef.current = null;
+      cleanupInner?.();
+      cleanupInner = null;
     };
   }, [pane.sessionId]);
 
@@ -663,7 +707,11 @@ function XtermPane({
           if (p.chunk) {
             idleTicks = 0;
             const out = modeRef.current === 'pty' ? p.chunk : p.chunk.replace(/\r?\n/g, '\r\n');
-            termRef.current?.write(out);
+            if (termRef.current) {
+              termRef.current.write(out);
+            } else {
+              pendingOutputRef.current.push(out);
+            }
             if (TERM_ERROR_RE.test(stripAnsiCodes(p.chunk))) {
               onErrorDetected(pane.sessionId, true);
             }
@@ -766,6 +814,38 @@ function XtermPane({
         }}
       >
         <div ref={hostRef} class="term-xterm-host" />
+        {runtimeState === 'loading' && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: '12px',
+              color: 'var(--text-muted)',
+              pointerEvents: 'none',
+            }}
+          >
+            正在按需加载终端引擎...
+          </div>
+        )}
+        {runtimeState === 'error' && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: '12px',
+              fontSize: '12px',
+              color: 'var(--danger, #f85149)',
+            }}
+          >
+            {runtimeError || '终端引擎加载失败'}
+          </div>
+        )}
         {searchOpen && (
           <div class="term-search-bar" onMouseDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
             <input

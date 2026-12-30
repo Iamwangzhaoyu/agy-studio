@@ -11,8 +11,9 @@
   },
   "scripts": {
     "build:web": "vite build",
+    "build:xterm": "node scripts/build-xterm.mjs",
     "build:server": "node scripts/build-server.mjs",
-    "build": "npm run build:web && npm run build:server && node scripts/check-bundle.mjs",
+    "build": "npm run build:web && npm run build:xterm && npm run build:server && node scripts/check-bundle.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "dev:web": "vite",

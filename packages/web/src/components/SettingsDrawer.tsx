@@ -15,14 +15,18 @@ import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t, type I18nKey } from '../i18n';
 import { SYNTAX_THEME_LIST } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { PlusIcon, SettingsIcon, XIcon } from './Icons';
+import { BookOpenIcon, DiffIcon, MoonIcon, PlusIcon, SettingsIcon, SparklesIcon, SunIcon, XIcon } from './Icons';
+import { fmtShortcut } from '../utils/platform';
 
 interface Props {
   locale: Locale;
+  isDark?: boolean;
   settings: EditorFeatureSettings;
   activeProject: ProjectTabConfig | null;
   onUpdateSettings: (patch: Partial<EditorFeatureSettings>) => void;
   onResetSettings?: () => Promise<void>;
+  onToggleThemeReveal?: (e: MouseEvent) => void;
+  onOpenShortcuts?: () => void;
   onRequestConfirm?: (req: ConfirmDialogRequest) => void;
   onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
   onAddRoot: () => void;
@@ -54,10 +58,13 @@ const FEATURE_TOGGLES: Array<{ key: keyof EditorFeatureSettings; label: I18nKey 
 
 export function SettingsDrawer({
   locale,
+  isDark = true,
   settings,
   activeProject,
   onUpdateSettings,
   onResetSettings,
+  onToggleThemeReveal,
+  onOpenShortcuts,
   onRequestConfirm,
   onToast,
   onAddRoot,
@@ -246,20 +253,53 @@ export function SettingsDrawer({
 
           {showSection('appearance') && (
             <>
+              {(onToggleThemeReveal || onOpenShortcuts) && (
+                <div class="settings-quick-actions">
+                  {onToggleThemeReveal && (
+                    <button
+                      type="button"
+                      class="settings-quick-btn"
+                      onClick={(e) => onToggleThemeReveal(e)}
+                    >
+                      {isDark ? <SunIcon size={13} /> : <MoonIcon size={13} />}
+                      <span>{isDark ? (zh ? '切换为浅色主题' : 'Switch to Light') : (zh ? '切换为深色主题' : 'Switch to Dark')}</span>
+                    </button>
+                  )}
+                  {onOpenShortcuts && (
+                    <button
+                      type="button"
+                      class="settings-quick-btn"
+                      onClick={onOpenShortcuts}
+                    >
+                      <span class="kbd">{fmtShortcut('⌘K ⌘S')}</span>
+                      <span>{zh ? '快捷键速查卡' : 'Shortcuts'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
               <div class="settings-section-title">
                 {zh ? '一键场景预设' : 'Quick Presets'}
               </div>
               <div class="settings-presets-grid">
                 <button type="button" class="settings-preset-card" onClick={() => applyPreset('minimal')}>
-                  <strong>📖 {zh ? '极简阅读' : 'Minimal'}</strong>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    <BookOpenIcon size={12} />
+                    <span>{zh ? '极简阅读' : 'Minimal'}</span>
+                  </strong>
                   <span>{zh ? '去噪护眼 · 14px 折行' : 'Clean · 14px Wrap'}</span>
                 </button>
                 <button type="button" class="settings-preset-card" onClick={() => applyPreset('pro')}>
-                  <strong>🚀 {zh ? '全能开发' : 'Pro IDE'}</strong>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    <SparklesIcon size={12} />
+                    <span>{zh ? '全能开发' : 'Pro IDE'}</span>
+                  </strong>
                   <span>{zh ? 'LSP · 补全 · 吸顶全开' : 'LSP · Hints · Sticky'}</span>
                 </button>
                 <button type="button" class="settings-preset-card" onClick={() => applyPreset('ai-review')}>
-                  <strong>🔍 {zh ? 'AI 审阅' : 'AI Review'}</strong>
+                  <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    <DiffIcon size={12} />
+                    <span>{zh ? 'AI 审阅' : 'AI Review'}</span>
+                  </strong>
                   <span>{zh ? 'Blame · 卫士 · 聚焦 Diff' : 'Blame · Hygiene · Diff'}</span>
                 </button>
               </div>

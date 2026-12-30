@@ -11,14 +11,14 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #080c15;
-        color: #eef2f7;
+        background: #181818;
+        color: #cccccc;
         font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', system-ui, sans-serif;
       }
       @media (prefers-color-scheme: light) {
         html:not([data-theme='dark']), html:not([data-theme='dark']) body, html:not([data-theme='dark']) #root {
-          background: #e9eff8;
-          color: #1d1d1f;
+          background: #ffffff;
+          color: #1f2328;
         }
       }
       #agy-splash-overlay {
@@ -28,211 +28,101 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 20px;
-        box-sizing: border-box;
-        background:
-          radial-gradient(ellipse 68% 55% at 18% 16%, rgba(56, 152, 255, 0.28), transparent 62%),
-          radial-gradient(ellipse 56% 50% at 84% 24%, rgba(168, 85, 247, 0.22), transparent 60%),
-          radial-gradient(ellipse 60% 48% at 50% 92%, rgba(20, 184, 166, 0.16), transparent 62%),
-          #080c15;
-        transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+        background: #181818;
+        transition: opacity 0.18s ease;
       }
       #agy-splash-overlay.dismissing {
         opacity: 0;
-        transform: scale(1.018);
         pointer-events: none;
       }
       [data-theme='light'] #agy-splash-overlay {
-        background:
-          radial-gradient(ellipse 68% 55% at 18% 16%, rgba(0, 122, 255, 0.18), transparent 62%),
-          radial-gradient(ellipse 56% 50% at 84% 24%, rgba(168, 85, 247, 0.14), transparent 60%),
-          #e9eff8;
+        background: #ffffff;
       }
-      .agy-boot-splash {
-        width: 100%;
-        height: 100%;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        padding: 20px;
-        box-sizing: border-box;
+      @media (prefers-color-scheme: light) {
+        html:not([data-theme='dark']) #agy-splash-overlay {
+          background: #ffffff;
+        }
       }
-      .agy-boot-card {
-        width: min(370px, 100%);
-        padding: 24px 24px 20px;
-        border-radius: 18px;
-        background: rgba(20, 27, 42, 0.62);
-        backdrop-filter: blur(30px) saturate(200%);
-        -webkit-backdrop-filter: blur(30px) saturate(200%);
-        border: 1px solid rgba(255, 255, 255, 0.16);
-        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      .agy-boot-min {
+        width: min(260px, 76vw);
         display: flex;
         flex-direction: column;
-        gap: 15px;
-        position: relative;
+        align-items: center;
+        gap: 12px;
+      }
+      .agy-boot-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.2px;
+        color: #e4e4e7;
+      }
+      [data-theme='light'] .agy-boot-brand {
+        color: #1f2328;
+      }
+      @media (prefers-color-scheme: light) {
+        html:not([data-theme='dark']) .agy-boot-brand {
+          color: #1f2328;
+        }
+      }
+      .agy-boot-track {
+        width: 100%;
+        height: 2px;
+        border-radius: 2px;
+        background: rgba(255, 255, 255, 0.1);
         overflow: hidden;
       }
-      [data-theme='light'] .agy-boot-card {
-        background: rgba(255, 255, 255, 0.68);
-        border-color: rgba(255, 255, 255, 0.78);
-        box-shadow: 0 18px 48px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      [data-theme='light'] .agy-boot-track {
+        background: rgba(0, 0, 0, 0.08);
       }
-      .agy-boot-head {
-        display: flex;
-        align-items: center;
-        gap: 11px;
+      .agy-boot-fill {
+        height: 100%;
+        width: 18%;
+        background: #a1a1aa;
+        transition: width 0.2s ease;
       }
-      .agy-boot-logo {
-        width: 34px;
-        height: 34px;
-        border-radius: 9px;
-        background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(168, 85, 247, 0.22));
-        border: 1px solid rgba(56, 189, 248, 0.35);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-        position: relative;
-      }
-      .agy-boot-spinner {
-        width: 17px;
-        height: 17px;
-        border: 2.2px solid rgba(56, 189, 248, 0.22);
-        border-top-color: #38bdf8;
-        border-right-color: #a855f7;
-        border-radius: 50%;
-        animation: agy-spin 0.85s linear infinite;
-      }
-      .agy-boot-title {
-        font-size: 14.5px;
-        font-weight: 650;
-        letter-spacing: 0.2px;
-      }
-      .agy-boot-sub {
-        font-size: 11.5px;
-        opacity: 0.65;
-        margin-top: 2px;
-      }
-      .agy-boot-bar-wrap {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
+      [data-theme='light'] .agy-boot-fill {
+        background: #52525b;
       }
       .agy-boot-meta {
+        width: 100%;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        font-size: 11.5px;
-        gap: 8px;
+        font-size: 11px;
+        color: #71717a;
       }
       .agy-boot-stage-text {
-        color: #7dd3fc;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      [data-theme='light'] .agy-boot-stage-text {
-        color: #0969da;
-      }
       .agy-boot-nums {
         font-family: 'SF Mono', Menlo, Monaco, monospace;
-        font-size: 11px;
-        opacity: 0.72;
+        font-size: 10.5px;
         flex-shrink: 0;
-      }
-      .agy-boot-track {
-        width: 100%;
-        height: 6px;
-        border-radius: 999px;
-        background: rgba(148, 163, 184, 0.16);
-        overflow: hidden;
-        position: relative;
-      }
-      .agy-boot-fill {
-        height: 100%;
-        width: 12%;
-        border-radius: 999px;
-        background: linear-gradient(90deg, #0ea5e9, #38bdf8, #a855f7, #38bdf8);
-        background-size: 220% 100%;
-        transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-        animation: agy-shimmer 1.8s linear infinite;
-      }
-      .agy-boot-steps {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 6px 10px;
-        font-size: 11px;
-        padding-top: 2px;
-      }
-      .agy-boot-step {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        opacity: 0.45;
-        transition: opacity 0.2s ease, color 0.2s ease;
-      }
-      .agy-boot-step.active {
-        opacity: 1;
-        color: #e6edf3;
-        font-weight: 500;
-      }
-      [data-theme='light'] .agy-boot-step.active {
-        color: #1f2328;
-      }
-      .agy-boot-step.done {
-        opacity: 0.85;
-        color: #3fb950;
-      }
-      .agy-boot-dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: currentColor;
-        flex-shrink: 0;
-      }
-      .agy-boot-step.active .agy-boot-dot {
-        background: #38bdf8;
-        box-shadow: 0 0 8px #38bdf8;
-      }
-      .agy-boot-tip {
-        font-size: 11px;
-        opacity: 0.62;
-        line-height: 1.45;
-        padding-top: 6px;
-        border-top: 1px solid rgba(148, 163, 184, 0.14);
-      }
-      @keyframes agy-spin {
-        to { transform: rotate(360deg); }
-      }
-      @keyframes agy-shimmer {
-        from { background-position: 200% 0; }
-        to { background-position: 0% 0; }
+        margin-left: 8px;
       }
     </style>
   </head>
   <body>
     <div id="root"></div>
     <div id="agy-splash-overlay" role="status" aria-live="polite">
-      <div class="agy-boot-card">
-        <div class="agy-boot-head">
-          <div class="agy-boot-logo"><div class="agy-boot-spinner"></div></div>
-          <div>
-            <div class="agy-boot-title">AGY Studio</div>
-            <div class="agy-boot-sub">轻量多项目 IDE · Git 工作台 · 真终端</div>
-          </div>
+      <div class="agy-boot-min">
+        <div class="agy-boot-brand">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+            <path d="M9 4v16"></path>
+            <path d="M13 10l2.5 2L13 14"></path>
+          </svg>
+          <span>AGY Studio</span>
         </div>
-        <div class="agy-boot-bar-wrap">
-          <div class="agy-boot-meta">
-            <span class="agy-boot-stage-text" id="agy-boot-stage">正在加载界面运行引擎...</span>
-            <span class="agy-boot-nums"><span id="agy-boot-pct">14%</span> · <span id="agy-boot-sec">0.0s</span></span>
-          </div>
-          <div class="agy-boot-track"><div class="agy-boot-fill" id="agy-boot-fill"></div></div>
-        </div>
-        <div class="agy-boot-steps" id="agy-boot-steps">
-          <div class="agy-boot-step active"><span class="agy-boot-dot"></span><span>加载运行引擎</span></div>
-          <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>连接宿主通道</span></div>
-          <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>探测当前项目</span></div>
-          <div class="agy-boot-step"><span class="agy-boot-dot"></span><span>同步目录与 Git</span></div>
+        <div class="agy-boot-track"><div class="agy-boot-fill" id="agy-boot-fill"></div></div>
+        <div class="agy-boot-meta">
+          <span class="agy-boot-stage-text" id="agy-boot-stage">正在启动工作台...</span>
+          <span class="agy-boot-nums"><span id="agy-boot-pct">18%</span> · <span id="agy-boot-sec">0.0s</span></span>
         </div>
       </div>
     </div>
@@ -240,29 +130,21 @@
       (function () {
         var t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         window.__AGY_BOOT_T0__ = t0;
-        var pct = 14;
+        var pct = 18;
         var dismissed = false;
-        var updateSteps = function (stepIdx) {
-          var box = document.getElementById('agy-boot-steps');
-          if (!box) return;
-          var nodes = box.children;
-          for (var i = 0; i < nodes.length; i++) {
-            nodes[i].className = 'agy-boot-step' + (i < stepIdx ? ' done' : i === stepIdx ? ' active' : '');
-          }
-        };
         var timer = setInterval(function () {
           var fill = document.getElementById('agy-boot-fill');
           if (!fill || dismissed) { clearInterval(timer); return; }
           var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
           var sec = ((now - t0) / 1000).toFixed(1);
-          pct = Math.min(88, pct + (pct < 38 ? 3 : 0.6));
+          pct = Math.min(88, pct + (pct < 45 ? 4 : 0.8));
           fill.style.width = Math.round(pct) + '%';
           var pEl = document.getElementById('agy-boot-pct');
           var sEl = document.getElementById('agy-boot-sec');
           if (pEl) pEl.textContent = Math.round(pct) + '%';
           if (sEl) sEl.textContent = sec + 's';
         }, 120);
-        window.__AGY_BOOT_UPDATE__ = function (label, nextPct, stepIdx) {
+        window.__AGY_BOOT_UPDATE__ = function (label, nextPct) {
           if (dismissed) return;
           if (typeof nextPct === 'number' && nextPct > pct) pct = Math.min(100, nextPct);
           var st = document.getElementById('agy-boot-stage');
@@ -271,7 +153,6 @@
           if (st && label) st.textContent = label;
           if (fill) fill.style.width = Math.round(pct) + '%';
           if (pEl) pEl.textContent = Math.round(pct) + '%';
-          if (typeof stepIdx === 'number') updateSteps(stepIdx);
         };
         window.__AGY_BOOT_STOP__ = function () { clearInterval(timer); };
         window.__AGY_BOOT_DISMISS__ = function () {
@@ -281,18 +162,17 @@
           var fill = document.getElementById('agy-boot-fill');
           var pEl = document.getElementById('agy-boot-pct');
           var st = document.getElementById('agy-boot-stage');
-          if (st) st.textContent = 'AGY Studio 已就绪';
+          if (st) st.textContent = '已就绪';
           if (fill) fill.style.width = '100%';
           if (pEl) pEl.textContent = '100%';
-          updateSteps(4);
           var overlay = document.getElementById('agy-splash-overlay');
           if (!overlay) return;
           setTimeout(function () {
             overlay.classList.add('dismissing');
             setTimeout(function () {
               if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
-            }, 300);
-          }, 180);
+            }, 200);
+          }, 80);
         };
       })();
     </script>

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { ProjectScriptItem, RepoInfo } from '@shared/types';
 import { fmtShortcut } from '../utils/platform';
-import { GitBranchIcon, XIcon } from './Icons';
+import { ChevronIcon, GitBranchIcon, ListIcon, XIcon } from './Icons';
 
 export interface EditorCursorState {
   line: number;
@@ -49,6 +49,7 @@ interface Props {
   tabSize?: number;
   editorConfigIndent?: boolean;
   wordWrap?: boolean;
+  autoSave?: boolean;
   contextPills?: Array<{ label: string; text: string }>;
   pinnedScripts?: ProjectScriptItem[];
   onRunPinnedScript?: (sc: ProjectScriptItem) => void;
@@ -60,9 +61,26 @@ interface Props {
   onToggleTabSize?: () => void;
   onToggleWrap?: () => void;
   onToggleLineEnding?: () => void;
+  onToggleAutoSave?: () => void;
   onOpenSettings?: () => void;
   onRemovePill?: (label: string) => void;
   onClearPills?: () => void;
+}
+
+function shortLangCode(lang: string): string {
+  const l = (lang || '').toLowerCase();
+  if (!l || l === 'plaintext' || l === 'text') return 'TXT';
+  if (l === 'typescript') return 'TS';
+  if (l === 'javascript') return 'JS';
+  if (l === 'markdown') return 'MD';
+  if (l === 'python') return 'PY';
+  if (l === 'json') return 'JSON';
+  if (l === 'html') return 'HTML';
+  if (l === 'css' || l === 'scss' || l === 'less') return l.toUpperCase();
+  if (l === 'vue') return 'VUE';
+  if (l === 'yaml' || l === 'yml') return 'YAML';
+  if (l === 'shell' || l === 'bash') return 'SH';
+  return l.slice(0, 4).toUpperCase();
 }
 
 export function StatusBar({
@@ -81,6 +99,7 @@ export function StatusBar({
   tabSize = 2,
   editorConfigIndent = false,
   wordWrap = false,
+  autoSave = false,
   contextPills = [],
   pinnedScripts = [],
   onRunPinnedScript,
@@ -92,11 +111,13 @@ export function StatusBar({
   onToggleTabSize,
   onToggleWrap,
   onToggleLineEnding,
+  onToggleAutoSave,
   onOpenSettings,
   onRemovePill,
   onClearPills,
 }: Props): JSX.Element {
   const [pillsOpen, setPillsOpen] = useState(false);
+  const [metaOpen, setMetaOpen] = useState(false);
   const [liveCursor, setLiveCursor] = useState<EditorCursorState>(currentCursorState);
 
   useEffect(() => {
@@ -113,12 +134,15 @@ export function StatusBar({
   const displaySelCount = selectionCount ?? liveCursor.selectionCount;
 
   useEffect(() => {
-    if (!pillsOpen) return;
-    const close = () => setPillsOpen(false);
+    if (!pillsOpen && !metaOpen) return;
+    const close = () => {
+      setPillsOpen(false);
+      setMetaOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopImmediatePropagation();
-        setPillsOpen(false);
+        close();
       }
     };
     window.addEventListener('click', close);
@@ -127,22 +151,21 @@ export function StatusBar({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [pillsOpen]);
+  }, [pillsOpen, metaOpen]);
 
   return (
     <footer class="status-bar" style={{ position: 'relative' }}>
-      <div class="status-group">
+      <div class="status-group status-left">
         {activeRepo ? (
           <span
-            class="status-btn"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+            class="status-btn status-repo-btn"
             data-tip="点击打开 Git 更改与分支/Worktree 管理面板 (⌘⇧G)"
             onClick={() => onOpenBranchPanel?.()}
           >
             <span class="repo-dot" style={{ background: activeRepo.color }} />
             <GitBranchIcon size={11} />
-            <strong>{activeRepo.name}</strong>
-            <span>({activeRepo.branch})</span>
+            <strong class="status-repo-name">{activeRepo.name}</strong>
+            <span class="status-repo-branch">({activeRepo.branch})</span>
             {(activeRepo.ahead > 0 || activeRepo.behind > 0) && (
               <span style={{ color: 'var(--accent)' }}>
                 {activeRepo.ahead > 0 ? `↑${activeRepo.ahead}` : ''}
@@ -151,34 +174,41 @@ export function StatusBar({
             )}
           </span>
         ) : (
-          <span>{totalRepos > 0 ? `${totalRepos} repos` : 'AGY Studio'}</span>
+          <span class="status-muted-text">{totalRepos > 0 ? `${totalRepos} repos` : 'AGY Studio'}</span>
         )}
         {onToggleProblems && (
           <span
-            class="status-btn"
+            class="status-btn status-problems-btn"
             onClick={onToggleProblems}
             data-tip={`打开/切换问题面板 (${fmtShortcut('Mod+Shift+M')})`}
             style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
               color: errorCount > 0 ? 'var(--danger)' : warningCount > 0 ? 'var(--warning)' : 'var(--text-secondary)',
             }}
           >
-            <span>⊗ {errorCount}</span>
-            <span>⚠ {warningCount}</span>
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
+              <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" />
+              <path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            <span>{errorCount}</span>
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0, marginLeft: '2px' }}>
+              <path d="M8 2.2L14 13H2L8 2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <path d="M8 6.2v3.2M8 11.2v.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span>{warningCount}</span>
           </span>
         )}
         <span
-          class={`status-btn ${contextPills.length > 0 ? 'active-pill' : ''}`}
+          class={`status-btn status-cart-btn ${contextPills.length > 0 ? 'active-pill' : ''}`}
           onClick={(e) => {
             e.stopPropagation();
+            setMetaOpen(false);
             if (onOpenContextCart) onOpenContextCart();
             else setPillsOpen((v) => !v);
           }}
           data-tip="打开智能上下文装配篮（打包代码片段 + Diff + Problems + 终端报错发给 Antigravity）"
         >
-          📎 {contextPills.length > 0 ? `${contextPills.length} 上下文` : '上下文篮'}
+          <ListIcon size={11} />
+          <span>{contextPills.length > 0 ? `${contextPills.length} 上下文` : '上下文篮'}</span>
         </span>
         {pinnedScripts.slice(0, 4).map((sc) => (
           <span key={`${sc.cwd}:${sc.source}:${sc.name}`} class="status-pinned-script">
@@ -188,7 +218,10 @@ export function StatusBar({
               data-tip={`一键运行置顶任务：${sc.command}`}
               onClick={() => onRunPinnedScript?.(sc)}
             >
-              ▶ {sc.name}
+              <svg width="9" height="9" viewBox="0 0 12 12" fill="currentColor" style={{ flexShrink: 0 }}>
+                <path d="M3 2.2L10 6 3 9.8V2.2Z" />
+              </svg>
+              <span>{sc.name}</span>
             </button>
             {onUnpinScript && (
               <button
@@ -200,69 +233,61 @@ export function StatusBar({
                   onUnpinScript(sc);
                 }}
               >
-                ×
+                <XIcon size={9} />
               </button>
             )}
           </span>
         ))}
-        {pillsOpen && contextPills.length > 0 && (() => {
-          const totalChars = contextPills.reduce((s, p) => s + p.text.length, 0);
-          const totalTok = Math.max(1, Math.round(totalChars / 3.5));
-          return (
-            <div
-              class="context-menu"
-              style={{ position: 'absolute', left: '12px', bottom: '24px', minWidth: '280px', maxWidth: '380px', zIndex: 999 }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div style={{ padding: '4px 10px', fontSize: '11px', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
-                <span>已附加 {contextPills.length} 项上下文</span>
-                <span>约 {totalChars} 字符 · ~{totalTok} tok</span>
-              </div>
-              <div class="context-menu-sep" />
-              {contextPills.map((p) => {
-                const lineCnt = p.text ? p.text.split('\n').length : 0;
-                const estTok = Math.max(1, Math.round(p.text.length / 3.5));
-                return (
-                  <div key={p.label} class="context-menu-item" style={{ justifyContent: 'space-between', gap: '8px' }}>
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={p.label}>
-                      {p.label}
-                    </span>
-                    <span style={{ fontSize: '10px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                      {lineCnt}行 · ~{estTok}t
-                    </span>
-                    <button class="tab-icon-btn" onClick={() => onRemovePill?.(p.label)}><XIcon size={10} /></button>
-                  </div>
-                );
-              })}
-              <div class="context-menu-sep" />
-              <button class="context-menu-item danger" onClick={() => { onClearPills?.(); setPillsOpen(false); }}>清空全部引用</button>
-            </div>
-          );
-        })()}
       </div>
 
-      <div class="status-group">
-        {language && <span class="status-secondary" style={{ textTransform: 'uppercase' }}>{language}</span>}
-        <span class="status-btn" onClick={onJumpLine} data-tip={`点击跳行 (${fmtShortcut('Ctrl+G')})`}>
+      <div class="status-group status-right">
+        {/* Wide screen metadata (>= 880px) */}
+        {language && <span class="status-wide-meta" style={{ textTransform: 'uppercase' }}>{language}</span>}
+        <span
+          class="status-btn status-wide-meta"
+          onClick={onJumpLine}
+          data-tip={`点击跳行 (${fmtShortcut('Ctrl+G')})`}
+        >
           Ln {displayLine}, Col {displayCol}
-          {displaySelChars > 0 ? ` (${displaySelChars} 选中)` : ''}
+          {displaySelChars > 0 ? ` (${displaySelChars})` : ''}
           {displaySelCount > 1 ? ` · ${displaySelCount} 光标` : ''}
         </span>
         {onToggleLineEnding && (
-          <span class="status-btn status-secondary" onClick={onToggleLineEnding} data-tip="切换换行符 LF / CRLF">
+          <span class="status-btn status-wide-meta" onClick={onToggleLineEnding} data-tip="切换换行符 LF / CRLF">
             {lineEnding}
           </span>
         )}
         <span
-          class="status-btn status-secondary"
+          class="status-btn status-wide-meta"
           onClick={onToggleTabSize}
           data-tip={editorConfigIndent ? '当前缩进由 .editorconfig 指定（点击可切换 2 / 4 空格）' : '切换缩进 2 / 4 空格'}
         >
           Spaces: {tabSize}{editorConfigIndent ? ' · .ec' : ''}
         </span>
-        <span class="status-btn status-secondary" onClick={onToggleWrap} data-tip="切换自动换行">
+        <span class="status-btn status-wide-meta" onClick={onToggleWrap} data-tip="切换自动换行">
           {wordWrap ? 'Wrap: On' : 'Wrap: Off'}
         </span>
+
+        {/* Narrow screen (< 880px) collapsed cursor & metadata popover trigger */}
+        <button
+          type="button"
+          class={`status-btn status-compact-meta-btn ${metaOpen ? 'active-pill' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setPillsOpen(false);
+            setMetaOpen((v) => !v);
+          }}
+          data-tip="编辑器状态与快捷切换（跳行 / 缩进 / 换行符 / 自动换行 / 自动保存）"
+        >
+          <span>
+            Ln {displayLine}:{displayCol}
+            {language ? ` · ${shortLangCode(language)}` : ''}
+          </span>
+          <span class="status-compact-caret">
+            <ChevronIcon open={metaOpen} size={9} />
+          </span>
+        </button>
+
         {lspStatus?.active && (
           <span
             class="status-btn lsp-badge"
@@ -273,12 +298,121 @@ export function StatusBar({
           </span>
         )}
         <span
+          class="status-mcp-indicator"
           style={{ color: connected ? 'var(--success)' : 'var(--warning)' }}
           data-tip={connected ? 'MCP App 原生连接' : '独立预览模式'}
         >
-          ● {connected ? 'MCP' : 'Preview'}
+          <span class={connected ? 'status-mcp-dot ok' : 'status-mcp-dot'} style={{ background: connected ? 'var(--success)' : 'var(--warning)' }} />
+          <span class="status-mcp-text">{connected ? 'MCP' : 'Preview'}</span>
         </span>
       </div>
+
+      {pillsOpen && contextPills.length > 0 && (() => {
+        const totalChars = contextPills.reduce((s, p) => s + p.text.length, 0);
+        const totalTok = Math.max(1, Math.round(totalChars / 3.5));
+        return (
+          <div
+            class="context-menu status-popover"
+            style={{ position: 'absolute', left: '12px', bottom: '26px', minWidth: '280px', maxWidth: '380px', zIndex: 130 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ padding: '4px 10px', fontSize: '11px', color: 'var(--text-muted)', display: 'flex', justifyContent: 'space-between' }}>
+              <span>已附加 {contextPills.length} 项上下文</span>
+              <span>约 {totalChars} 字符 · ~{totalTok} tok</span>
+            </div>
+            <div class="context-menu-sep" />
+            {contextPills.map((p) => {
+              const lineCnt = p.text ? p.text.split('\n').length : 0;
+              const estTok = Math.max(1, Math.round(p.text.length / 3.5));
+              return (
+                <div key={p.label} class="context-menu-item" style={{ justifyContent: 'space-between', gap: '8px' }}>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={p.label}>
+                    {p.label}
+                  </span>
+                  <span style={{ fontSize: '10px', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                    {lineCnt}行 · ~{estTok}t
+                  </span>
+                  <button type="button" class="tab-icon-btn" onClick={() => onRemovePill?.(p.label)}><XIcon size={10} /></button>
+                </div>
+              );
+            })}
+            <div class="context-menu-sep" />
+            <button type="button" class="context-menu-item danger" onClick={() => { onClearPills?.(); setPillsOpen(false); }}>清空全部引用</button>
+          </div>
+        );
+      })()}
+
+      {metaOpen && (
+        <div
+          class="context-menu status-meta-popover"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            class="context-menu-item"
+            style={{ justifyContent: 'space-between' }}
+            onClick={() => {
+              setMetaOpen(false);
+              onJumpLine?.();
+            }}
+          >
+            <span>跳到指定行 (Ln {displayLine}, Col {displayCol})</span>
+            <span class="kbd">{fmtShortcut('Ctrl+G')}</span>
+          </button>
+          <div class="context-menu-sep" />
+          <button
+            type="button"
+            class="context-menu-item"
+            style={{ justifyContent: 'space-between' }}
+            onClick={() => onToggleTabSize?.()}
+          >
+            <span>缩进空格</span>
+            <span style={{ color: 'var(--text-secondary)' }}>Spaces: {tabSize}{editorConfigIndent ? ' (.ec)' : ''}</span>
+          </button>
+          {onToggleLineEnding && (
+            <button
+              type="button"
+              class="context-menu-item"
+              style={{ justifyContent: 'space-between' }}
+              onClick={() => onToggleLineEnding()}
+            >
+              <span>行尾序列</span>
+              <span style={{ color: 'var(--text-secondary)' }}>{lineEnding}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            class="context-menu-item"
+            style={{ justifyContent: 'space-between' }}
+            onClick={() => onToggleWrap?.()}
+          >
+            <span>自动换行 (Word Wrap)</span>
+            <span style={{ color: wordWrap ? 'var(--accent)' : 'var(--text-muted)' }}>
+              {wordWrap ? 'On' : 'Off'}
+            </span>
+          </button>
+          {onToggleAutoSave && (
+            <button
+              type="button"
+              class="context-menu-item"
+              style={{ justifyContent: 'space-between' }}
+              onClick={() => onToggleAutoSave()}
+            >
+              <span>自动保存 (Auto Save)</span>
+              <span style={{ color: autoSave ? 'var(--accent)' : 'var(--text-muted)' }}>
+                {autoSave ? 'On' : 'Off'}
+              </span>
+            </button>
+          )}
+          <div class="context-menu-sep" />
+          <div class="status-meta-footer">
+            <span>语言: {(language || 'plaintext').toUpperCase()}</span>
+            <span style={{ color: connected ? 'var(--success)' : 'var(--warning)' }}>
+              ● {connected ? 'MCP 已连接' : 'Preview'}
+            </span>
+          </div>
+        </div>
+      )}
     </footer>
   );
 }
