@@ -5,6 +5,7 @@ import type { Locale, SplitDirection } from '@shared/types';
 import { copyToClipboard } from '../api';
 import { t } from '../i18n';
 import { fmtShortcut } from '../utils/platform';
+import { setCrossWindowFileDrag } from '../utils/crossDrag';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { DiffIcon, ExternalIcon, FileIcon, SearchNavIcon, SplitHIcon, SplitVIcon, XIcon } from './Icons';
 
@@ -145,7 +146,12 @@ export function EditorTabs({
                 setInternalDragActive(true);
                 if (e.dataTransfer) {
                   e.dataTransfer.effectAllowed = 'copyMove';
-                  e.dataTransfer.setData(AGY_DRAG_MIME, JSON.stringify({ source: 'tab', fromPane: pane, tab }));
+                  const internal = { mime: AGY_DRAG_MIME, data: JSON.stringify({ source: 'tab', fromPane: pane, tab }) };
+                  if (tab.absPath && tab.kind !== 'search-result' && tab.kind !== 'multibuffer') {
+                    setCrossWindowFileDrag(e.dataTransfer, [{ absPath: tab.absPath, label: tab.fileName }], internal);
+                  } else {
+                    e.dataTransfer.setData(internal.mime, internal.data);
+                  }
                 }
               }}
               onDragEnd={() => {

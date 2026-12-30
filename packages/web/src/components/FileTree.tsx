@@ -4,8 +4,10 @@ import type { JSX } from 'preact';
 import type { AgentActivityItem, FileTreeNode, GitFileStatusCode, Locale, ProjectScriptItem, ProjectSnapshot, SymbolItem } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t } from '../i18n';
+import { setCrossWindowFileDrag } from '../utils/crossDrag';
 import { fmtShortcut } from '../utils/platform';
 import { computeVirtualWindow, findOwningRepo } from '../utils/universalFilePreview';
+import { CompactActionMenu, type CompactActionItem } from './CompactActionMenu';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import {
   ChevronIcon,
@@ -886,14 +888,18 @@ export function FileTree({
             setInternalDragActive(true);
             if (e.dataTransfer) {
               e.dataTransfer.effectAllowed = 'copyMove';
-              e.dataTransfer.setData(
-                AGY_DRAG_MIME,
-                JSON.stringify(
+              const dragEntries =
+                selectedPaths.length > 1 && selectedPaths.includes(node.absPath)
+                  ? selectedPaths.map((p) => ({ absPath: p }))
+                  : [{ absPath: node.absPath, label: node.name }];
+              setCrossWindowFileDrag(e.dataTransfer, dragEntries, {
+                mime: AGY_DRAG_MIME,
+                data: JSON.stringify(
                   node.isDir
                     ? { source: 'tree-dir', absPath: node.absPath }
                     : { source: 'tree', absPath: node.absPath, repoPath: effRepoPath, repoColor: effRepoColor },
                 ),
-              );
+              });
             }
           }}
           onDragEnd={() => {
@@ -1043,30 +1049,100 @@ export function FileTree({
           {node.gitStatus && node.isDir && <span class={`git-dir-dot ${node.gitStatus}`} />}
 
           <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-            {node.isDir ? (
-              <>
-                <button class="tab-icon-btn" data-tip={t(locale, 'newFile')} onClick={() => startCreateIn(node.absPath, false, effRepoPath, effRepoColor)}>
-                  <FilePlusIcon size={12} />
+            <span class="row-actions-inline">
+              {node.isDir ? (
+                <>
+                  <button class="tab-icon-btn" data-tip={t(locale, 'newFile')} onClick={() => startCreateIn(node.absPath, false, effRepoPath, effRepoColor)}>
+                    <FilePlusIcon size={12} />
+                  </button>
+                  <button class="tab-icon-btn" data-tip={t(locale, 'newFolder')} onClick={() => startCreateIn(node.absPath, true, effRepoPath, effRepoColor)}>
+                    <FolderPlusIcon size={12} />
+                  </button>
+                  <button class="tab-icon-btn" data-tip={t(locale, 'findInFolder')} onClick={() => onFindInFolder(relFromProject)}>
+                    <SearchNavIcon size={12} />
+                  </button>
+                </>
+              ) : (
+                <button
+                  class="tab-icon-btn"
+                  data-tip={`${t(locale, 'openToSide')}（可拖拽到编辑区自定义横/竖分屏）`}
+                  onClick={() => onOpenFileSplit(node.absPath, 'horizontal', effRepoPath, effRepoColor)}
+                >
+                  <SplitHIcon size={12} />
                 </button>
-                <button class="tab-icon-btn" data-tip={t(locale, 'newFolder')} onClick={() => startCreateIn(node.absPath, true, effRepoPath, effRepoColor)}>
-                  <FolderPlusIcon size={12} />
-                </button>
-                <button class="tab-icon-btn" data-tip={t(locale, 'findInFolder')} onClick={() => onFindInFolder(relFromProject)}>
-                  <SearchNavIcon size={12} />
-                </button>
-              </>
-            ) : (
-              <button
-                class="tab-icon-btn"
-                data-tip={`${t(locale, 'openToSide')}（可拖拽到编辑区自定义横/竖分屏）`}
-                onClick={() => onOpenFileSplit(node.absPath, 'horizontal', effRepoPath, effRepoColor)}
-              >
-                <SplitHIcon size={12} />
+              )}
+              <button class="tab-icon-btn at-btn" data-tip={t(locale, 'attachFileContext')} onClick={() => onAttachPath(node.absPath, node.isDir, node.name)}>
+                @
               </button>
-            )}
-            <button class="tab-icon-btn at-btn" data-tip={t(locale, 'attachFileContext')} onClick={() => onAttachPath(node.absPath, node.isDir, node.name)}>
-              @
-            </button>
+            </span>
+            <span class="row-actions-compact">
+              <CompactActionMenu
+                items={[
+                  {
+                    id: 'attach',
+                    label: locale === 'zh-CN' ? '添加到 Antigravity 对话 (@)' : 'Add to Antigravity Chat (@)',
+                    icon: <span style={{ fontWeight: 700, fontSize: '11px' }}>@</span>,
+                    onClick: () => onAttachPath(node.absPath, node.isDir, node.name),
+                  },
+                  ...(node.isDir
+                    ? [
+                        {
+                          id: 'new-file',
+                          label: t(locale, 'newFile'),
+                          icon: <FilePlusIcon size={12} />,
+                          separatorBefore: true,
+                          onClick: () => startCreateIn(node.absPath, false, effRepoPath, effRepoColor),
+                        },
+                        {
+                          id: 'new-folder',
+                          label: t(locale, 'newFolder'),
+                          icon: <FolderPlusIcon size={12} />,
+                          onClick: () => startCreateIn(node.absPath, true, effRepoPath, effRepoColor),
+                        },
+                        {
+                          id: 'find-in-folder',
+                          label: t(locale, 'findInFolder'),
+                          icon: <SearchNavIcon size={12} />,
+                          onClick: () => onFindInFolder(relFromProject),
+                        },
+                      ]
+                    : [
+                        {
+                          id: 'split',
+                          label: t(locale, 'openToSide'),
+                          icon: <SplitHIcon size={12} />,
+                          separatorBefore: true,
+                          onClick: () => onOpenFileSplit(node.absPath, 'horizontal', effRepoPath, effRepoColor),
+                        },
+                      ]),
+                  {
+                    id: 'copy-path',
+                    label: t(locale, 'copyPath'),
+                    icon: <CopyIcon size={12} />,
+                    separatorBefore: true,
+                    onClick: () => {
+                      void copyToClipboard(node.absPath).then(() => onToast(t(locale, 'copiedPath'), 'success'));
+                    },
+                  },
+                  {
+                    id: 'rename',
+                    label: t(locale, 'rename'),
+                    icon: <PencilIcon size={12} />,
+                    onClick: () => {
+                      setRenamingPath(node.absPath);
+                      setRenameValue(node.name);
+                    },
+                  },
+                  {
+                    id: 'delete',
+                    label: t(locale, 'delete'),
+                    icon: <TrashIcon size={12} />,
+                    danger: true,
+                    onClick: () => requestDelete(node.absPath, effectiveParent, node.name, node.isDir, effRepoPath, effRepoColor),
+                  },
+                ] as CompactActionItem[]}
+              />
+            </span>
           </span>
         </div>,
       );
@@ -1101,6 +1177,18 @@ export function FileTree({
           key={`root:${root.path}`}
           class={`tree-row ${dropTargetDir === root.path ? 'drop-target' : ''}`}
           style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)', marginBottom: '2px' }}
+          draggable
+          onDragStart={(e) => {
+            setInternalDragActive(true);
+            if (e.dataTransfer) {
+              e.dataTransfer.effectAllowed = 'copyMove';
+              setCrossWindowFileDrag(e.dataTransfer, [{ absPath: root.path, label: root.name }], {
+                mime: AGY_DRAG_MIME,
+                data: JSON.stringify({ source: 'tree-dir', absPath: root.path }),
+              });
+            }
+          }}
+          onDragEnd={() => setInternalDragActive(false)}
           onDragOver={(e) => {
             if (!e.dataTransfer?.types.includes(AGY_DRAG_MIME)) return;
             e.preventDefault();
@@ -1148,18 +1236,51 @@ export function FileTree({
             </span>
           )}
           <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-            <button class="tab-icon-btn" data-tip={t(locale, 'newFile')} onClick={() => startCreateIn(root.path, false, root.repoPath, root.color)}>
-              <FilePlusIcon size={12} />
-            </button>
-            <button class="tab-icon-btn" data-tip={t(locale, 'newFolder')} onClick={() => startCreateIn(root.path, true, root.repoPath, root.color)}>
-              <FolderPlusIcon size={12} />
-            </button>
-            <button class="tab-icon-btn" data-tip={t(locale, 'findInFolder')} onClick={() => onFindInFolder(rootInclude)}>
-              <SearchNavIcon size={12} />
-            </button>
-            <button class="tab-icon-btn at-btn" data-tip={t(locale, 'attachFileContext')} onClick={() => onAttachPath(root.path, true, root.name)}>
-              @
-            </button>
+            <span class="row-actions-inline">
+              <button class="tab-icon-btn" data-tip={t(locale, 'newFile')} onClick={() => startCreateIn(root.path, false, root.repoPath, root.color)}>
+                <FilePlusIcon size={12} />
+              </button>
+              <button class="tab-icon-btn" data-tip={t(locale, 'newFolder')} onClick={() => startCreateIn(root.path, true, root.repoPath, root.color)}>
+                <FolderPlusIcon size={12} />
+              </button>
+              <button class="tab-icon-btn" data-tip={t(locale, 'findInFolder')} onClick={() => onFindInFolder(rootInclude)}>
+                <SearchNavIcon size={12} />
+              </button>
+              <button class="tab-icon-btn at-btn" data-tip={t(locale, 'attachFileContext')} onClick={() => onAttachPath(root.path, true, root.name)}>
+                @
+              </button>
+            </span>
+            <span class="row-actions-compact">
+              <CompactActionMenu
+                items={[
+                  {
+                    id: 'attach-root',
+                    label: locale === 'zh-CN' ? '添加到 Antigravity 对话 (@)' : 'Add to Antigravity Chat (@)',
+                    icon: <span style={{ fontWeight: 700, fontSize: '11px' }}>@</span>,
+                    onClick: () => onAttachPath(root.path, true, root.name),
+                  },
+                  {
+                    id: 'new-file-root',
+                    label: t(locale, 'newFile'),
+                    icon: <FilePlusIcon size={12} />,
+                    separatorBefore: true,
+                    onClick: () => startCreateIn(root.path, false, root.repoPath, root.color),
+                  },
+                  {
+                    id: 'new-folder-root',
+                    label: t(locale, 'newFolder'),
+                    icon: <FolderPlusIcon size={12} />,
+                    onClick: () => startCreateIn(root.path, true, root.repoPath, root.color),
+                  },
+                  {
+                    id: 'find-root',
+                    label: t(locale, 'findInFolder'),
+                    icon: <SearchNavIcon size={12} />,
+                    onClick: () => onFindInFolder(rootInclude),
+                  },
+                ]}
+              />
+            </span>
           </span>
         </div>,
       );
@@ -1245,16 +1366,18 @@ export function FileTree({
         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {snapshot?.project.name || t(locale, 'files')}
         </span>
-        <div style={{ display: 'flex', gap: '2px', flexShrink: 0 }}>
-          <button
-            class="icon-btn"
-            data-tip={`排序方式: ${sortMode === 'name' ? '名称' : sortMode === 'mtime' ? '修改时间' : '扩展名'} (点击切换)`}
-            onClick={() => setSortMode((m) => (m === 'name' ? 'mtime' : m === 'mtime' ? 'ext' : 'name'))}
-          >
-            <span style={{ fontSize: '10px', fontWeight: 700, lineHeight: 1 }}>
-              {sortMode === 'name' ? 'A-Z' : sortMode === 'mtime' ? '时' : '类'}
-            </span>
-          </button>
+        <div class="sidebar-header-actions" style={{ display: 'flex', gap: '2px', flexShrink: 0, alignItems: 'center' }}>
+          <span class="header-actions-inline">
+            <button
+              class="icon-btn"
+              data-tip={`排序方式: ${sortMode === 'name' ? '名称' : sortMode === 'mtime' ? '修改时间' : '扩展名'} (点击切换)`}
+              onClick={() => setSortMode((m) => (m === 'name' ? 'mtime' : m === 'mtime' ? 'ext' : 'name'))}
+            >
+              <span style={{ fontSize: '10px', fontWeight: 700, lineHeight: 1 }}>
+                {sortMode === 'name' ? 'A-Z' : sortMode === 'mtime' ? '时' : '类'}
+              </span>
+            </button>
+          </span>
           <button
             class={`icon-btn ${showFilter ? 'active' : ''}`}
             data-tip="过滤文件 (/)"
@@ -1266,31 +1389,76 @@ export function FileTree({
           >
             <SearchNavIcon size={12} />
           </button>
-          <button
-            class="icon-btn"
-            disabled={!activeFilePath}
-            data-tip="在文件树中定位当前文件"
-            onClick={() => {
-              if (activeFilePath) {
-                setFocusedPath(activeFilePath);
-                void expandAncestorsFor(activeFilePath);
-              }
-            }}
-          >
-            <span style={{ fontSize: '12px', lineHeight: 1 }}>◎</span>
-          </button>
-          <button class={`icon-btn ${showIgnored ? 'active' : ''}`} data-tip={t(locale, 'showIgnoredDirs')} onClick={() => setShowIgnored((v) => !v)}>
-            <EyeIcon off={!showIgnored} size={13} />
-          </button>
-          <button class="icon-btn" data-tip={t(locale, 'addFolderToProject')} onClick={onAddFolderToProject}>
-            <FolderPlusIcon size={13} />
-          </button>
-          <button class="icon-btn" data-tip={t(locale, 'collapseAllFolders')} onClick={collapseAllFolders}>
-            <CollapseFoldersIcon size={13} />
-          </button>
+          <span class="header-actions-inline">
+            <button
+              class="icon-btn"
+              disabled={!activeFilePath}
+              data-tip="在文件树中定位当前文件"
+              onClick={() => {
+                if (activeFilePath) {
+                  setFocusedPath(activeFilePath);
+                  void expandAncestorsFor(activeFilePath);
+                }
+              }}
+            >
+              <span style={{ fontSize: '12px', lineHeight: 1 }}>◎</span>
+            </button>
+            <button class={`icon-btn ${showIgnored ? 'active' : ''}`} data-tip={t(locale, 'showIgnoredDirs')} onClick={() => setShowIgnored((v) => !v)}>
+              <EyeIcon off={!showIgnored} size={13} />
+            </button>
+            <button class="icon-btn" data-tip={t(locale, 'addFolderToProject')} onClick={onAddFolderToProject}>
+              <FolderPlusIcon size={13} />
+            </button>
+            <button class="icon-btn" data-tip={t(locale, 'collapseAllFolders')} onClick={collapseAllFolders}>
+              <CollapseFoldersIcon size={13} />
+            </button>
+          </span>
           <button class="icon-btn" data-tip={t(locale, 'refresh')} onClick={onRefresh}>
             <RefreshIcon size={13} />
           </button>
+          <span class="header-actions-compact">
+            <CompactActionMenu
+              title={locale === 'zh-CN' ? '更多文件树操作' : 'More Explorer Actions'}
+              items={[
+                {
+                  id: 'sort',
+                  label: `${locale === 'zh-CN' ? '切换排序' : 'Sort'}: ${sortMode === 'name' ? '名称' : sortMode === 'mtime' ? '修改时间' : '扩展名'}`,
+                  onClick: () => setSortMode((m) => (m === 'name' ? 'mtime' : m === 'mtime' ? 'ext' : 'name')),
+                },
+                {
+                  id: 'reveal-active',
+                  label: locale === 'zh-CN' ? '定位当前文件' : 'Reveal Active File',
+                  disabled: !activeFilePath,
+                  onClick: () => {
+                    if (activeFilePath) {
+                      setFocusedPath(activeFilePath);
+                      void expandAncestorsFor(activeFilePath);
+                    }
+                  },
+                },
+                {
+                  id: 'toggle-ignored',
+                  label: t(locale, 'showIgnoredDirs'),
+                  icon: <EyeIcon off={!showIgnored} size={12} />,
+                  active: showIgnored,
+                  onClick: () => setShowIgnored((v) => !v),
+                },
+                {
+                  id: 'add-folder',
+                  label: t(locale, 'addFolderToProject'),
+                  icon: <FolderPlusIcon size={12} />,
+                  separatorBefore: true,
+                  onClick: onAddFolderToProject,
+                },
+                {
+                  id: 'collapse-all',
+                  label: t(locale, 'collapseAllFolders'),
+                  icon: <CollapseFoldersIcon size={12} />,
+                  onClick: collapseAllFolders,
+                },
+              ]}
+            />
+          </span>
         </div>
       </div>
 

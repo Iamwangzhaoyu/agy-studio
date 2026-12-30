@@ -17,10 +17,19 @@ import type { DiffResult, EditorFeatureSettings, FileWriteResult, GitActionResul
 import { bridge } from '../api';
 import {
   buildCursorExtras,
+  buildInlineCommentsExtension,
   buildInternalDragGuard,
   getLanguageExtension,
   getSearchPhrases,
+  setInlineCommentLinesEffect,
 } from '../extensions/cursorExtras';
+import { inlineCommentsStore, type InlineReviewComment } from '../utils/inlineComments';
+import {
+  CommentBubbleIcon,
+  InlineCommentComposerPopover,
+  InlineCommentListPopover,
+  type InlineCommentDraftState,
+} from './InlineCommentPopovers';
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
@@ -323,6 +332,94 @@ export function DiffEditor({
   const [saving, setSaving] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ diskContent: string } | null>(null);
   const [moreMenuPos, setMoreMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [fileComments, setFileComments] = useState<InlineReviewComment[]>(() =>
+    inlineCommentsStore.listForFile(absPath),
+  );
+  const [commentDraft, setCommentDraft] = useState<InlineCommentDraftState | null>(null);
+  const [commentText, setCommentText] = useState('');
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+  const [commentListPos, setCommentListPos] = useState<{ x: number; y: number } | null>(null);
+
+  const openInlineCommentAtSelection = (anchor?: { x: number; y: number }) => {
+    const view = getRightView();
+    if (!view) {
+      onToast('当前 Diff 视图无法定位代码行', 'info');
+      return;
+    }
+    const sel = view.state.selection.main;
+    const startLine = view.state.doc.lineAt(sel.from).number;
+    const endPos = sel.to > sel.from ? sel.to - 1 : sel.to;
+    const endLine = view.state.doc.lineAt(endPos).number;
+    const selectionText = sel.empty
+      ? view.state.doc.line(startLine).text.trim()
+      : view.state.sliceDoc(sel.from, sel.to);
+    const coords = anchor ?? view.coordsAtPos(sel.to);
+    const x = coords ? ('x' in coords ? coords.x : coords.left) : 260;
+    const y = coords ? ('y' in coords ? coords.y : coords.bottom + 6) : 140;
+    setCommentListPos(null);
+    setCommentText('');
+    setCommentDraft({
+      editingId: null,
+      absPath,
+      relPath,
+      startLine,
+      endLine: Math.max(startLine, endLine),
+      selectionText,
+      initialText: '',
+      x,
+      y,
+    });
+  };
+  const openInlineCommentAtSelectionRef = useRef(openInlineCommentAtSelection);
+  openInlineCommentAtSelectionRef.current = openInlineCommentAtSelection;
+
+  const submitInlineComment = async () => {
+    if (!commentDraft || !commentText.trim() || commentSubmitting) return;
+    setCommentSubmitting(true);
+    try {
+      const trimmed = commentText.trim();
+      if (commentDraft.editingId) {
+        await bridge.replaceInlineReviewComment(commentDraft.editingId, trimmed);
+        onToast('已更新行内评审批注', 'success');
+      } else {
+        await bridge.addInlineReviewComment({
+          absPath: commentDraft.absPath,
+          relPath: commentDraft.relPath,
+          startLine: commentDraft.startLine,
+          endLine: commentDraft.endLine,
+          selectionText: commentDraft.selectionText,
+          comment: trimmed,
+        });
+        onToast(
+          `已添加批注 ${commentDraft.relPath}:${commentDraft.startLine}${commentDraft.endLine > commentDraft.startLine ? `-${commentDraft.endLine}` : ''} 并挂入 Antigravity 对话`,
+          'success',
+        );
+      }
+      setCommentDraft(null);
+      setCommentText('');
+    } catch (e) {
+      onToast(`保存批注失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      setCommentSubmitting(false);
+    }
+  };
+
+  useEffect(() => {
+    const syncComments = () => {
+      const list = inlineCommentsStore.listForFile(absPath);
+      setFileComments(list);
+      const view = getRightView();
+      if (view) {
+        view.dispatch({
+          effects: setInlineCommentLinesEffect.of(
+            list.map((c) => ({ id: c.id, startLine: c.startLine, endLine: c.endLine })),
+          ),
+        });
+      }
+    };
+    syncComments();
+    return inlineCommentsStore.subscribe(syncComments);
+  }, [absPath, loading, diff, effectiveDiffLayout]);
   const [largeBannerDismissed, setLargeBannerDismissed] = useState(false);
   const [rulerMarks, setRulerMarks] = useState<RulerMark[]>([]);
   const rulerMarksRef = useRef<RulerMark[]>([]);
@@ -863,6 +960,7 @@ export function DiffEditor({
       ...sharedExtensions,
       history(),
       indentOnInput(),
+      buildInlineCommentsExtension(),
       ...buildCursorExtras({
         settings,
         language: diff.language,
@@ -891,6 +989,13 @@ export function DiffEditor({
             key: 'Mod-l',
             run: () => {
               void handleQuoteRightRef.current();
+              return true;
+            },
+          },
+          {
+            key: 'Mod-Shift-m',
+            run: () => {
+              openInlineCommentAtSelectionRef.current();
               return true;
             },
           },
@@ -1299,6 +1404,25 @@ export function DiffEditor({
               onClick={onToggleViewed}
             >
               {isViewed ? '✓ ' : ''}已审阅{typeof viewedCount === 'number' && diffFileCounter && diffFileCounter.total > 0 ? ` ${viewedCount}/${diffFileCounter.total}` : ''}
+            </button>
+          )}
+          {fileComments.length > 0 && (
+            <button
+              type="button"
+              class={`ed-comment-pill${commentListPos ? ' is-open' : ''}`}
+              data-tip={`查看此文件的 ${fileComments.length} 条行内评审批注`}
+              onClick={(e) => {
+                if (commentListPos) {
+                  setCommentListPos(null);
+                  return;
+                }
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                setCommentDraft(null);
+                setCommentListPos({ x: rect.left, y: rect.bottom + 6 });
+              }}
+            >
+              <CommentBubbleIcon size={11} />
+              <span>{fileComments.length}</span>
             </button>
           )}
           {!compactToolbar && (
@@ -1789,6 +1913,18 @@ export function DiffEditor({
               <SparklesIcon size={12} />
               <span>问 AI 审查此块 (#{diffCtxMenu.hunkIndex + 1})</span>
             </button>
+            <button
+              type="button"
+              class="context-menu-item"
+              onClick={() => {
+                const pos = { x: diffCtxMenu.x, y: diffCtxMenu.y };
+                setDiffCtxMenu(null);
+                openInlineCommentAtSelection(pos);
+              }}
+            >
+              <CommentBubbleIcon size={12} />
+              <span>添加行内评审批注 (⌘⇧M)</span>
+            </button>
             <div class="context-menu-sep" />
             {mode === 'working' ? (
               <>
@@ -1919,6 +2055,18 @@ export function DiffEditor({
             >
               <span>@ 引用右侧选区 (⌘L)</span>
             </button>
+            <button
+              type="button"
+              class="context-menu-item"
+              onClick={() => {
+                const pos = { x: moreMenuPos.x, y: moreMenuPos.y };
+                setMoreMenuPos(null);
+                openInlineCommentAtSelection(pos);
+              }}
+            >
+              <CommentBubbleIcon size={12} />
+              <span>添加行内评审批注 (⌘⇧M)</span>
+            </button>
             <div class="context-menu-sep" />
             <button
               class="context-menu-item"
@@ -1932,6 +2080,59 @@ export function DiffEditor({
           </div>,
           document.body,
         )}
+      {commentDraft && (
+        <InlineCommentComposerPopover
+          draft={commentDraft}
+          value={commentText}
+          submitting={commentSubmitting}
+          onChange={setCommentText}
+          onSubmit={() => void submitInlineComment()}
+          onCancel={() => {
+            setCommentDraft(null);
+            setCommentText('');
+          }}
+        />
+      )}
+      {commentListPos && fileComments.length > 0 && (
+        <InlineCommentListPopover
+          comments={fileComments}
+          anchorRect={commentListPos}
+          onJump={(c) => {
+            setCommentListPos(null);
+            const v = getRightView();
+            if (!v) return;
+            const ln = Math.max(1, Math.min(c.startLine, v.state.doc.lines));
+            const pos = v.state.doc.line(ln).from;
+            v.dispatch({
+              selection: { anchor: pos },
+              effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+            });
+            v.focus();
+          }}
+          onEdit={(c) => {
+            const pos = commentListPos;
+            setCommentListPos(null);
+            setCommentText(c.text);
+            setCommentDraft({
+              editingId: c.id,
+              absPath: c.absPath,
+              relPath: c.relPath || relPath,
+              startLine: c.startLine,
+              endLine: c.endLine,
+              selectionText: c.codeSnippet,
+              initialText: c.text,
+              x: pos.x,
+              y: pos.y,
+            });
+          }}
+          onRemove={(c) => {
+            void bridge.removeInlineReviewComment(c.id).then(() => {
+              onToast('已删除行内评审批注', 'info');
+            });
+          }}
+          onClose={() => setCommentListPos(null)}
+        />
+      )}
     </div>
   );
 }

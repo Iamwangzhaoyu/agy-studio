@@ -2365,3 +2365,52 @@ export function buildAiInlineDiffExtension(callbacks: {
   });
   return field;
 }
+
+// =========================================================================
+// v3.2: Inline Code Review Comment Line Highlighting (⌘⇧M)
+// =========================================================================
+
+export interface InlineCommentLineRange {
+  startLine: number;
+  endLine: number;
+}
+
+export const setInlineCommentLinesEffect = StateEffect.define<InlineCommentLineRange[]>();
+
+const inlineCommentLineDeco = Decoration.line({ class: 'cm-inline-comment-line' });
+
+export function buildInlineCommentsExtension(): Extension {
+  return StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(decos, tr) {
+      let next = tr.docChanged ? decos.map(tr.changes) : decos;
+      for (const ef of tr.effects) {
+        if (ef.is(setInlineCommentLinesEffect)) {
+          const ranges = ef.value;
+          if (!ranges || ranges.length === 0) {
+            next = Decoration.none;
+          } else {
+            const totalLines = tr.newDoc.lines;
+            const lineSet = new Set<number>();
+            for (const r of ranges) {
+              const s = Math.max(1, Math.min(totalLines, Math.floor(r.startLine)));
+              const e = Math.max(s, Math.min(totalLines, Math.floor(r.endLine)));
+              for (let ln = s; ln <= e; ln++) {
+                lineSet.add(ln);
+              }
+            }
+            const sortedLines = Array.from(lineSet).sort((a, b) => a - b);
+            const builder = new RangeSetBuilder<Decoration>();
+            for (const ln of sortedLines) {
+              const lineObj = tr.newDoc.line(ln);
+              builder.add(lineObj.from, lineObj.from, inlineCommentLineDeco);
+            }
+            next = builder.finish();
+          }
+        }
+      }
+      return next;
+    },
+    provide: (f) => EditorView.decorations.from(f),
+  });
+}

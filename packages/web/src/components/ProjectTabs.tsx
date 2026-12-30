@@ -3,6 +3,7 @@ import type { JSX } from 'preact';
 import type { ActivityTab, AgentActivityItem, Locale, ProjectTabConfig } from '@shared/types';
 import { t } from '../i18n';
 import { fmtShortcut } from '../utils/platform';
+import { setCrossWindowFileDrag } from '../utils/crossDrag';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import {
   ChevronIcon,
@@ -219,10 +220,13 @@ export function ProjectTabs({
                         onDragStart={(e) => {
                           setInternalDragActive(true);
                           setDragProjectId(p.id);
-                          e.dataTransfer?.setData('text/plain', p.roots.join('\n'));
-                          e.dataTransfer?.setData(
-                            AGY_DRAG_MIME,
-                            JSON.stringify({ source: 'project', projectId: p.id, roots: p.roots }),
+                          setCrossWindowFileDrag(
+                            e.dataTransfer,
+                            p.roots.map((root) => ({ absPath: root, label: p.name })),
+                            {
+                              mime: AGY_DRAG_MIME,
+                              data: JSON.stringify({ source: 'project', projectId: p.id, roots: p.roots }),
+                            },
                           );
                         }}
                         onDragOver={(e) => {

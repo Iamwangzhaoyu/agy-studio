@@ -20,6 +20,8 @@ import type {
 } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { t } from '../i18n';
+import { setCrossWindowFileDrag } from '../utils/crossDrag';
+import { CompactActionMenu, type CompactActionItem } from './CompactActionMenu';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import {
@@ -29,6 +31,8 @@ import {
   CheckIcon,
   ChevronIcon,
   ClockIcon,
+  DiffIcon,
+  ExternalIcon,
   FileIcon,
   FolderIcon,
   GitBranchIcon,
@@ -808,21 +812,38 @@ export function SourceControl({
               <FolderIcon open name={dir.split('/').pop() || ''} size={13} />
               <span class="tree-row-label">{dir}</span>
               <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-                {section === 'changes' && (
-                  <>
-                    <button class="tab-icon-btn" data-tip="暂存此目录" onClick={() => void handleStage(dirRepo, relPaths)}>
-                      <PlusIcon size={11} />
+                <span class="row-actions-inline">
+                  {section === 'changes' && (
+                    <>
+                      <button class="tab-icon-btn" data-tip="暂存此目录" onClick={() => void handleStage(dirRepo, relPaths)}>
+                        <PlusIcon size={11} />
+                      </button>
+                      <button class="tab-icon-btn danger" data-tip="放弃此目录修改" onClick={() => requestDiscard(dirRepo, dirRepoName, relPaths)}>
+                        <UndoIcon size={11} />
+                      </button>
+                    </>
+                  )}
+                  {section === 'staged' && (
+                    <button class="tab-icon-btn" data-tip="取消暂存此目录" onClick={() => void handleUnstage(dirRepo, relPaths)}>
+                      <MinusIcon size={11} />
                     </button>
-                    <button class="tab-icon-btn danger" data-tip="放弃此目录修改" onClick={() => requestDiscard(dirRepo, dirRepoName, relPaths)}>
-                      <UndoIcon size={11} />
-                    </button>
-                  </>
-                )}
-                {section === 'staged' && (
-                  <button class="tab-icon-btn" data-tip="取消暂存此目录" onClick={() => void handleUnstage(dirRepo, relPaths)}>
-                    <MinusIcon size={11} />
-                  </button>
-                )}
+                  )}
+                </span>
+                <span class="row-actions-compact">
+                  <CompactActionMenu
+                    items={[
+                      ...(section === 'changes'
+                        ? [
+                            { id: 'stage-dir', label: '暂存此目录', icon: <PlusIcon size={12} />, onClick: () => void handleStage(dirRepo, relPaths) },
+                            { id: 'discard-dir', label: '放弃此目录修改', icon: <UndoIcon size={12} />, danger: true, onClick: () => requestDiscard(dirRepo, dirRepoName, relPaths) },
+                          ]
+                        : []),
+                      ...(section === 'staged'
+                        ? [{ id: 'unstage-dir', label: '取消暂存此目录', icon: <MinusIcon size={12} />, onClick: () => void handleUnstage(dirRepo, relPaths) }]
+                        : []),
+                    ]}
+                  />
+                </span>
               </span>
             </div>,
           );
@@ -862,14 +883,18 @@ export function SourceControl({
           setInternalDragActive(true);
           if (e.dataTransfer) {
             e.dataTransfer.effectAllowed = 'copyMove';
-            e.dataTransfer.setData(
-              AGY_DRAG_MIME,
-              JSON.stringify({
-                source: 'tree',
-                absPath: f.absPath,
-                repoPath: f.repoPath,
-                repoColor: f.repoColor,
-              }),
+            setCrossWindowFileDrag(
+              e.dataTransfer,
+              [{ absPath: f.absPath, label: base }],
+              {
+                mime: AGY_DRAG_MIME,
+                data: JSON.stringify({
+                  source: 'tree',
+                  absPath: f.absPath,
+                  repoPath: f.repoPath,
+                  repoColor: f.repoColor,
+                }),
+              },
             );
           }
         }}
@@ -898,45 +923,115 @@ export function SourceControl({
         </span>
 
         <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-          {onOpenSource && (
+          <span class="row-actions-inline">
+            {onOpenSource && (
+              <button
+                class="tab-icon-btn"
+                data-tip="打开源文件"
+                onClick={() => onOpenSource(f.absPath, f.repoPath, f.repoColor)}
+              >
+                <ExternalIcon size={11} />
+              </button>
+            )}
             <button
-              class="tab-icon-btn"
-              data-tip="打开源文件"
-              onClick={() => onOpenSource(f.absPath, f.repoPath, f.repoColor)}
+              class="tab-icon-btn at-btn"
+              data-tip={t(locale, 'attachFileContext')}
+              onClick={() => onAttachPath(f.absPath, false, base)}
             >
-              ↗
+              @
             </button>
-          )}
-          <button
-            class="tab-icon-btn at-btn"
-            data-tip={t(locale, 'attachFileContext')}
-            onClick={() => onAttachPath(f.absPath, false, base)}
-          >
-            @
-          </button>
-          {section === 'changes' && (
-            <>
-              <button class="tab-icon-btn" data-tip={t(locale, 'stage')} onClick={() => void handleStage(f.repoPath, [f.relPath])}>
-                <PlusIcon size={12} />
+            {section === 'changes' && (
+              <>
+                <button class="tab-icon-btn" data-tip={t(locale, 'stage')} onClick={() => void handleStage(f.repoPath, [f.relPath])}>
+                  <PlusIcon size={12} />
+                </button>
+                <button class="tab-icon-btn danger" data-tip={t(locale, 'discard')} onClick={() => requestDiscard(f.repoPath, f.repoName, [f.relPath])}>
+                  <UndoIcon size={12} />
+                </button>
+                <button class="tab-icon-btn" data-tip={t(locale, 'addToGitignore')} onClick={() => void handleGitignore(f.repoPath, f.relPath)}>
+                  <BanIcon size={11} />
+                </button>
+              </>
+            )}
+            {section === 'staged' && (
+              <button class="tab-icon-btn" data-tip={t(locale, 'unstage')} onClick={() => void handleUnstage(f.repoPath, [f.relPath])}>
+                <MinusIcon size={12} />
               </button>
-              <button class="tab-icon-btn danger" data-tip={t(locale, 'discard')} onClick={() => requestDiscard(f.repoPath, f.repoName, [f.relPath])}>
-                <UndoIcon size={12} />
+            )}
+            {section === 'conflicts' && (
+              <button class="tab-icon-btn" data-tip={t(locale, 'markResolved')} onClick={() => void handleStage(f.repoPath, [f.relPath])}>
+                <CheckIcon size={12} />
               </button>
-              <button class="tab-icon-btn" data-tip={t(locale, 'addToGitignore')} onClick={() => void handleGitignore(f.repoPath, f.relPath)}>
-                <BanIcon size={11} />
-              </button>
-            </>
-          )}
-          {section === 'staged' && (
-            <button class="tab-icon-btn" data-tip={t(locale, 'unstage')} onClick={() => void handleUnstage(f.repoPath, [f.relPath])}>
-              <MinusIcon size={12} />
-            </button>
-          )}
-          {section === 'conflicts' && (
-            <button class="tab-icon-btn" data-tip={t(locale, 'markResolved')} onClick={() => void handleStage(f.repoPath, [f.relPath])}>
-              <CheckIcon size={12} />
-            </button>
-          )}
+            )}
+          </span>
+          <span class="row-actions-compact">
+            <CompactActionMenu
+              items={[
+                {
+                  id: 'attach',
+                  label: locale === 'zh-CN' ? '添加到 Antigravity 对话 (@)' : 'Add to Antigravity Chat (@)',
+                  icon: <span style={{ fontWeight: 700, fontSize: '11px' }}>@</span>,
+                  onClick: () => onAttachPath(f.absPath, false, base),
+                },
+                ...(onOpenSource
+                  ? [
+                      {
+                        id: 'open-source',
+                        label: locale === 'zh-CN' ? '打开源文件' : 'Open Source',
+                        icon: <ExternalIcon size={12} />,
+                        onClick: () => onOpenSource(f.absPath, f.repoPath, f.repoColor),
+                      },
+                    ]
+                  : []),
+                ...(section === 'changes'
+                  ? [
+                      {
+                        id: 'stage',
+                        label: t(locale, 'stage'),
+                        icon: <PlusIcon size={12} />,
+                        separatorBefore: true,
+                        onClick: () => void handleStage(f.repoPath, [f.relPath]),
+                      },
+                      {
+                        id: 'discard',
+                        label: t(locale, 'discard'),
+                        icon: <UndoIcon size={12} />,
+                        danger: true,
+                        onClick: () => requestDiscard(f.repoPath, f.repoName, [f.relPath]),
+                      },
+                      {
+                        id: 'gitignore',
+                        label: t(locale, 'addToGitignore'),
+                        icon: <BanIcon size={11} />,
+                        onClick: () => void handleGitignore(f.repoPath, f.relPath),
+                      },
+                    ]
+                  : []),
+                ...(section === 'staged'
+                  ? [
+                      {
+                        id: 'unstage',
+                        label: t(locale, 'unstage'),
+                        icon: <MinusIcon size={12} />,
+                        separatorBefore: true,
+                        onClick: () => void handleUnstage(f.repoPath, [f.relPath]),
+                      },
+                    ]
+                  : []),
+                ...(section === 'conflicts'
+                  ? [
+                      {
+                        id: 'resolve',
+                        label: t(locale, 'markResolved'),
+                        icon: <CheckIcon size={12} />,
+                        separatorBefore: true,
+                        onClick: () => void handleStage(f.repoPath, [f.relPath]),
+                      },
+                    ]
+                  : []),
+              ] as CompactActionItem[]}
+            />
+          </span>
         </span>
 
         {viewedPaths?.has(f.absPath) && (
@@ -951,24 +1046,54 @@ export function SourceControl({
     <>
       <div class="sidebar-header">
         <span>{t(locale, 'changes')}</span>
-        <div style={{ display: 'flex', gap: '2px' }}>
+        <div class="sidebar-header-actions" style={{ display: 'flex', gap: '2px', alignItems: 'center' }}>
           {onOpenMultiBuffer && (
             <button class="icon-btn" data-tip="打开瀑布流聚合 Diff (MultiBuffer)" onClick={() => onOpenMultiBuffer('working')}>
-              🌊
+              <DiffIcon size={13} />
             </button>
           )}
-          <button class={`icon-btn ${viewMode === 'list' ? 'active' : ''}`} data-tip={t(locale, 'viewList')} onClick={() => onChangeViewMode('list')}>
-            <ListIcon size={13} />
-          </button>
-          <button class={`icon-btn ${viewMode === 'tree' ? 'active' : ''}`} data-tip={t(locale, 'viewTree')} onClick={() => onChangeViewMode('tree')}>
-            <TreeViewIcon size={13} />
-          </button>
-          <button class={`icon-btn ${viewMode === 'recent' ? 'active' : ''}`} data-tip={t(locale, 'viewRecent')} onClick={() => onChangeViewMode('recent')}>
-            <ClockIcon size={13} />
-          </button>
+          <span class="header-actions-inline">
+            <button class={`icon-btn ${viewMode === 'list' ? 'active' : ''}`} data-tip={t(locale, 'viewList')} onClick={() => onChangeViewMode('list')}>
+              <ListIcon size={13} />
+            </button>
+            <button class={`icon-btn ${viewMode === 'tree' ? 'active' : ''}`} data-tip={t(locale, 'viewTree')} onClick={() => onChangeViewMode('tree')}>
+              <TreeViewIcon size={13} />
+            </button>
+            <button class={`icon-btn ${viewMode === 'recent' ? 'active' : ''}`} data-tip={t(locale, 'viewRecent')} onClick={() => onChangeViewMode('recent')}>
+              <ClockIcon size={13} />
+            </button>
+          </span>
           <button class="icon-btn" data-tip={t(locale, 'refresh')} onClick={() => void onRefresh()}>
             <RefreshIcon size={13} />
           </button>
+          <span class="header-actions-compact">
+            <CompactActionMenu
+              title={locale === 'zh-CN' ? '视图切换与更多操作' : 'View Mode & More'}
+              items={[
+                {
+                  id: 'view-list',
+                  label: t(locale, 'viewList'),
+                  icon: <ListIcon size={12} />,
+                  active: viewMode === 'list',
+                  onClick: () => onChangeViewMode('list'),
+                },
+                {
+                  id: 'view-tree',
+                  label: t(locale, 'viewTree'),
+                  icon: <TreeViewIcon size={12} />,
+                  active: viewMode === 'tree',
+                  onClick: () => onChangeViewMode('tree'),
+                },
+                {
+                  id: 'view-recent',
+                  label: t(locale, 'viewRecent'),
+                  icon: <ClockIcon size={12} />,
+                  active: viewMode === 'recent',
+                  onClick: () => onChangeViewMode('recent'),
+                },
+              ]}
+            />
+          </span>
         </div>
       </div>
 
@@ -1089,15 +1214,28 @@ export function SourceControl({
                       </span>
                     )}
                     <div class="repo-card-sync-btns">
-                      <button class="tab-icon-btn" data-tip={t(locale, 'fetch')} disabled={isBusy} onClick={() => void handleFetch(r.repo.path)}>
-                        <RefreshIcon size={12} />
-                      </button>
-                      <button class="tab-icon-btn" data-tip={t(locale, 'pull')} disabled={isBusy} onClick={() => void handlePull(r.repo.path)}>
-                        <ArrowDownIcon size={12} />
-                      </button>
-                      <button class="tab-icon-btn" data-tip={t(locale, 'push')} disabled={isBusy} onClick={() => void handlePush(r.repo.path)}>
-                        <ArrowUpIcon size={12} />
-                      </button>
+                      <span class="row-actions-inline">
+                        <button class="tab-icon-btn" data-tip={t(locale, 'fetch')} disabled={isBusy} onClick={() => void handleFetch(r.repo.path)}>
+                          <RefreshIcon size={12} />
+                        </button>
+                        <button class="tab-icon-btn" data-tip={t(locale, 'pull')} disabled={isBusy} onClick={() => void handlePull(r.repo.path)}>
+                          <ArrowDownIcon size={12} />
+                        </button>
+                        <button class="tab-icon-btn" data-tip={t(locale, 'push')} disabled={isBusy} onClick={() => void handlePush(r.repo.path)}>
+                          <ArrowUpIcon size={12} />
+                        </button>
+                      </span>
+                      <span class="row-actions-compact">
+                        <CompactActionMenu
+                          title={locale === 'zh-CN' ? '仓库同步操作' : 'Repo Sync Actions'}
+                          items={[
+                            { id: 'fetch', label: t(locale, 'fetch'), icon: <RefreshIcon size={12} />, disabled: isBusy, onClick: () => void handleFetch(r.repo.path) },
+                            { id: 'pull', label: t(locale, 'pull'), icon: <ArrowDownIcon size={12} />, disabled: isBusy, onClick: () => void handlePull(r.repo.path) },
+                            { id: 'push', label: t(locale, 'push'), icon: <ArrowUpIcon size={12} />, disabled: isBusy, onClick: () => void handlePush(r.repo.path) },
+                            { id: 'branch', label: t(locale, 'branchSwitch'), icon: <GitBranchIcon size={12} />, separatorBefore: true, onClick: () => void openBranchModal(r.repo.path) },
+                          ]}
+                        />
+                      </span>
                     </div>
                   </div>
                 </div>

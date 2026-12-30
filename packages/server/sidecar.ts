@@ -151,6 +151,209 @@ function resolveAppHtmlPath(): string {
   return candidates[0] || path.resolve(process.cwd(), 'dist/app.html');
 }
 
+export interface SidecarEventPollOptions {
+  projectId?: string;
+  sinceRev?: string;
+  sinceAiTs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  activityDir?: string;
+}
+
+export interface SidecarEventPollResult {
+  changed: boolean;
+  rev: string;
+  recentChanges: string[];
+  agentActivityLatestTs: number;
+  reason?: 'fs' | 'git' | 'ai' | 'initial';
+}
+
+function readLatestActivityMtime(activityDir?: string): number {
+  const dir =
+    activityDir ||
+    process.env.AGY_STUDIO_DATA_DIR ||
+    process.env.AGY_GIT_DATA_DIR ||
+    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-studio');
+  try {
+    const file = path.join(dir, 'agent-activity.jsonl');
+    const st = fs.statSync(file);
+    return Math.floor(st.mtimeMs);
+  } catch {
+    return 0;
+  }
+}
+
+function readGitStatSignature(roots: string[]): string {
+  const parts: string[] = [];
+  for (const root of roots) {
+    for (const rel of ['.git/HEAD', '.git/index']) {
+      try {
+        const st = fs.statSync(path.join(root, rel));
+        parts.push(`${st.mtimeMs}:${st.size}`);
+      } catch {
+        parts.push('0');
+      }
+    }
+  }
+  return parts.join('|');
+}
+
+/**
+ * Long-poll real-time change detector for Sidecar mode (/api/events/poll).
+ * Subscribes to FsWatcher + lightweight stat checks for agent-activity.jsonl and .git/{HEAD,index}.
+ */
+export async function pollSidecarEvents(
+  services: {
+    watcher: {
+      addChangeListener?: (cb: (projectId: string, rev: number, paths: string[]) => void) => () => void;
+    };
+    state?: {
+      getProject?: (id: string) => { roots?: string[] } | null | undefined;
+    };
+    projects?: {
+      getProject?: (id: string) => { roots?: string[] } | null | undefined;
+    };
+  },
+  toolHandlers: Map<string, RegisteredToolHandler>,
+  opts: SidecarEventPollOptions = {},
+): Promise<SidecarEventPollResult> {
+  const projectId = String(opts.projectId || '').trim();
+  const sinceRev = typeof opts.sinceRev === 'string' ? opts.sinceRev : '';
+  const sinceAiTs = typeof opts.sinceAiTs === 'number' && Number.isFinite(opts.sinceAiTs) ? opts.sinceAiTs : 0;
+  const timeoutMs = Math.max(100, Math.min(25_000, Number(opts.timeoutMs) || 25_000));
+
+  const fetchSnapshot = async (): Promise<{
+    rev: string;
+    recentChanges: string[];
+    agentActivityLatestTs: number;
+  }> => {
+    const res = await invokeSidecarTool(
+      toolHandlers,
+      'agy_poll_rev',
+      projectId ? { projectId } : {},
+    );
+    const data = (res.ok && res.result && typeof res.result === 'object'
+      ? (res.result as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+    const rev = typeof data.rev === 'string' ? data.rev : '';
+    const recentChanges = Array.isArray(data.recentChanges)
+      ? data.recentChanges.filter((x): x is string => typeof x === 'string')
+      : [];
+    const toolAiTs = typeof data.agentActivityLatestTs === 'number' ? data.agentActivityLatestTs : 0;
+    const fileAiTs = opts.activityDir ? readLatestActivityMtime(opts.activityDir) : 0;
+    return {
+      rev,
+      recentChanges,
+      agentActivityLatestTs: Math.max(toolAiTs, fileAiTs),
+    };
+  };
+
+  const initial = await fetchSnapshot();
+  if ((sinceRev && initial.rev && initial.rev !== sinceRev) || (sinceAiTs > 0 && initial.agentActivityLatestTs > sinceAiTs)) {
+    return {
+      changed: true,
+      ...initial,
+      reason: sinceAiTs > 0 && initial.agentActivityLatestTs > sinceAiTs ? 'ai' : 'initial',
+    };
+  }
+
+  if (opts.signal?.aborted) {
+    return { changed: false, ...initial };
+  }
+
+  const projectRoots = projectId
+    ? ((services.state?.getProject?.(projectId) ?? services.projects?.getProject?.(projectId))?.roots ?? [])
+    : [];
+  let lastGitSig = readGitStatSignature(projectRoots);
+  let lastActivityMtime = readLatestActivityMtime(opts.activityDir);
+
+  return new Promise<SidecarEventPollResult>((resolve) => {
+    let settled = false;
+    let unsubWatcher: (() => void) | null = null;
+    let timer: NodeJS.Timeout | null = null;
+    let interval: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+      if (unsubWatcher) {
+        try {
+          unsubWatcher();
+        } catch {
+          // ignore
+        }
+        unsubWatcher = null;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const finish = (payload: SidecarEventPollResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(payload);
+    };
+
+    const triggerChange = (reason: 'fs' | 'git' | 'ai') => {
+      if (settled) return;
+      void fetchSnapshot()
+        .then((snap) => {
+          finish({ changed: true, ...snap, reason });
+        })
+        .catch(() => {
+          finish({ changed: true, ...initial, reason });
+        });
+    };
+
+    const onAbort = () => {
+      finish({ changed: false, ...initial });
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (typeof services.watcher?.addChangeListener === 'function') {
+      unsubWatcher = services.watcher.addChangeListener((changedProjectId) => {
+        if (!projectId || changedProjectId === projectId) {
+          triggerChange('fs');
+        }
+      });
+    }
+
+    interval = setInterval(() => {
+      if (settled) return;
+      const nextActivityMtime = readLatestActivityMtime(opts.activityDir);
+      if (nextActivityMtime !== lastActivityMtime) {
+        lastActivityMtime = nextActivityMtime;
+        triggerChange('ai');
+        return;
+      }
+      if (projectRoots.length > 0) {
+        const nextGitSig = readGitStatSignature(projectRoots);
+        if (nextGitSig !== lastGitSig) {
+          lastGitSig = nextGitSig;
+          triggerChange('git');
+        }
+      }
+    }, 250);
+    if (typeof interval.unref === 'function') interval.unref();
+
+    timer = setTimeout(() => {
+      finish({ changed: false, ...initial });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+}
+
 async function startSidecarEntry(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const htmlPath = resolveAppHtmlPath();
@@ -218,6 +421,18 @@ async function startSidecarEntry(): Promise<void> {
           ),
         'POST',
       );
+      app.api(
+        '/api/events/poll',
+        async (data) =>
+          pollSidecarEvents(services, toolHandlers, {
+            projectId: typeof data?.projectId === 'string' ? data.projectId : undefined,
+            sinceRev: typeof data?.sinceRev === 'string' ? data.sinceRev : undefined,
+            sinceAiTs: data?.sinceAiTs !== undefined ? Number(data.sinceAiTs) : undefined,
+            timeoutMs: data?.timeoutMs !== undefined ? Number(data.timeoutMs) : undefined,
+            activityDir: dataDir,
+          }),
+        'GET',
+      );
       app.api('/api/health', () => ({ ok: true, mode: 'sidecar', version: '1.2.0' }), 'GET');
       await app.run();
       return;
@@ -227,7 +442,8 @@ async function startSidecarEntry(): Promise<void> {
   // Standalone local HTTP server fallback (for local debugging & testing without Antigravity LS)
   const port = Number(process.env.PORT || 8769);
   const server = http.createServer((req, res) => {
-    const urlPath = (req.url || '/').split('?')[0];
+    const parsedUrl = new URL(req.url || '/', 'http://localhost');
+    const urlPath = parsedUrl.pathname;
     if (req.method === 'GET' && urlPath === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(getSidecarHtml());
@@ -236,6 +452,31 @@ async function startSidecarEntry(): Promise<void> {
     if (req.method === 'GET' && urlPath === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: true, mode: 'standalone', version: '1.2.0' }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/events/poll') {
+      const ac = new AbortController();
+      req.on('close', () => ac.abort());
+      const sinceAiRaw = parsedUrl.searchParams.get('sinceAiTs');
+      const timeoutRaw = parsedUrl.searchParams.get('timeoutMs');
+      void pollSidecarEvents(services, toolHandlers, {
+        projectId: parsedUrl.searchParams.get('projectId') || undefined,
+        sinceRev: parsedUrl.searchParams.get('sinceRev') || undefined,
+        sinceAiTs: sinceAiRaw ? Number(sinceAiRaw) : undefined,
+        timeoutMs: timeoutRaw ? Number(timeoutRaw) : undefined,
+        signal: ac.signal,
+        activityDir: dataDir,
+      })
+        .then((out) => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(out));
+        })
+        .catch((err) => {
+          if (res.writableEnded) return;
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+        });
       return;
     }
     if (req.method === 'POST' && urlPath === '/api/tool') {

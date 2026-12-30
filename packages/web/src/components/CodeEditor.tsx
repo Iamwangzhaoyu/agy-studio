@@ -43,6 +43,7 @@ import {
   buildErrorLensExtension,
   buildGitBlameExtension,
   buildGitGutter,
+  buildInlineCommentsExtension,
   buildGlobalSearchHighlight,
   buildInternalDragGuard,
   buildLocalFindHighlight,
@@ -66,6 +67,7 @@ import {
   setDiagnosticsEffect,
   setGitGutterEffect,
   setGlobalSearchEffect,
+  setInlineCommentLinesEffect,
   sortSelectedLines,
   sortSelectedLinesDesc,
   toggleBookmarkAtLine,
@@ -84,6 +86,13 @@ import { parseCsvRfc4180, type CsvParseResult } from '../utils/universalFilePrev
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { AlertTriangleIcon, BookmarkIcon, CopyIcon, DiffIcon, ExternalIcon, EyeIcon, FileIcon, FolderIcon, FormatIcon, LockIcon, SparklesIcon, TreeViewIcon, XIcon } from './Icons';
 import { JsonTreeView } from './JsonTreeView';
+import { inlineCommentsStore, type InlineReviewComment } from '../utils/inlineComments';
+import {
+  CommentBubbleIcon,
+  InlineCommentComposerPopover,
+  InlineCommentListPopover,
+  type InlineCommentDraftState,
+} from './InlineCommentPopovers';
 
 const editorViewStateMap = new Map<string, { scrollTop: number; scrollLeft: number; anchor: number; head: number }>();
 const LSP_SUPPORTED_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python']);
@@ -420,6 +429,95 @@ export function CodeEditor({
   const [findBarInitQuery, setFindBarInitQuery] = useState<string | undefined>(undefined);
   const [findDocVersion, setFindDocVersion] = useState(0);
   const [bookmarkedLines, setBookmarkedLines] = useState<number[]>([]);
+  const [fileComments, setFileComments] = useState<InlineReviewComment[]>(() =>
+    inlineCommentsStore.listForFile(absPath),
+  );
+  const [commentDraft, setCommentDraft] = useState<InlineCommentDraftState | null>(null);
+  const [commentText, setCommentText] = useState('');
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+  const [commentListPos, setCommentListPos] = useState<{ x: number; y: number } | null>(null);
+
+  const openInlineCommentAtSelection = (
+    v?: EditorView | null,
+    anchor?: { x: number; y: number },
+  ) => {
+    const view = v ?? viewRef.current;
+    if (!view) return;
+    const sel = view.state.selection.main;
+    const startLine = view.state.doc.lineAt(sel.from).number;
+    const endPos = sel.to > sel.from ? sel.to - 1 : sel.to;
+    const endLine = view.state.doc.lineAt(endPos).number;
+    const selectionText = sel.empty
+      ? view.state.doc.line(startLine).text.trim()
+      : view.state.sliceDoc(sel.from, sel.to);
+    const coords = anchor ?? view.coordsAtPos(sel.to);
+    const x = coords ? ('x' in coords ? coords.x : coords.left) : 260;
+    const y = coords ? ('y' in coords ? coords.y : coords.bottom + 6) : 140;
+    setSelectionBubble(null);
+    setCommentListPos(null);
+    setCommentText('');
+    setCommentDraft({
+      editingId: null,
+      absPath,
+      relPath,
+      startLine,
+      endLine: Math.max(startLine, endLine),
+      selectionText,
+      initialText: '',
+      x,
+      y,
+    });
+  };
+  const openInlineCommentAtSelectionRef = useRef(openInlineCommentAtSelection);
+  openInlineCommentAtSelectionRef.current = openInlineCommentAtSelection;
+
+  const submitInlineComment = async () => {
+    if (!commentDraft || !commentText.trim() || commentSubmitting) return;
+    setCommentSubmitting(true);
+    try {
+      const trimmed = commentText.trim();
+      if (commentDraft.editingId) {
+        await bridge.replaceInlineReviewComment(commentDraft.editingId, trimmed);
+        onToast('已更新行内评审批注', 'success');
+      } else {
+        await bridge.addInlineReviewComment({
+          absPath: commentDraft.absPath,
+          relPath: commentDraft.relPath,
+          startLine: commentDraft.startLine,
+          endLine: commentDraft.endLine,
+          selectionText: commentDraft.selectionText,
+          comment: trimmed,
+        });
+        onToast(
+          `已添加批注 ${commentDraft.relPath}:${commentDraft.startLine}${commentDraft.endLine > commentDraft.startLine ? `-${commentDraft.endLine}` : ''} 并挂入 Antigravity 对话`,
+          'success',
+        );
+      }
+      setCommentDraft(null);
+      setCommentText('');
+    } catch (e) {
+      onToast(`保存批注失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+    } finally {
+      setCommentSubmitting(false);
+    }
+  };
+
+  useEffect(() => {
+    const syncComments = () => {
+      const list = inlineCommentsStore.listForFile(absPath);
+      setFileComments(list);
+      const view = viewRef.current;
+      if (view) {
+        view.dispatch({
+          effects: setInlineCommentLinesEffect.of(
+            list.map((c) => ({ id: c.id, startLine: c.startLine, endLine: c.endLine })),
+          ),
+        });
+      }
+    };
+    syncComments();
+    return inlineCommentsStore.subscribe(syncComments);
+  }, [absPath, loading, fileInfo?.sha256]);
   const [bookmarkMenuPos, setBookmarkMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [colorPicker, setColorPicker] = useState<{ from: number; to: number; raw: string; hex: string; x: number; y: number } | null>(null);
   const [quickFixState, setQuickFixState] = useState<{ x: number; y: number; loading: boolean; actions: LspCodeActionItem[] } | null>(null);
@@ -1229,6 +1327,8 @@ export function CodeEditor({
     setColorPicker(null);
     setBookmarkMenuPos(null);
     setBookmarkedLines([]);
+    setCommentDraft(null);
+    setCommentListPos(null);
     setJsonTreeMode(false);
     setJsonTreeContent('');
     setMdTocOpen(false);
@@ -1306,6 +1406,13 @@ export function CodeEditor({
           key: 'Mod-l',
           run: () => {
             void quoteSelectionRef.current();
+            return true;
+          },
+        },
+        {
+          key: 'Mod-Shift-m',
+          run: (v) => {
+            openInlineCommentAtSelectionRef.current(v);
             return true;
           },
         },
@@ -1786,6 +1893,7 @@ export function CodeEditor({
             onOpenDiff: () => aiHunkActionRef.current.onOpenDiff(),
           }),
           buildErrorLensExtension(),
+          buildInlineCommentsExtension(),
           tabSizeComp.current.of(
             EditorState.tabSize.of(fileInfo.editorConfig?.indentSize || curSettings.tabSize),
           ),
@@ -2829,6 +2937,25 @@ export function CodeEditor({
               <BookmarkIcon size={11} /> {bookmarkedLines.length}
             </button>
           )}
+          {fileComments.length > 0 && (
+            <button
+              type="button"
+              class={`ed-comment-pill${commentListPos ? ' is-open' : ''}`}
+              data-tip={`查看此文件的 ${fileComments.length} 条行内评审批注`}
+              onClick={(e) => {
+                if (commentListPos) {
+                  setCommentListPos(null);
+                  return;
+                }
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                setCommentDraft(null);
+                setCommentListPos({ x: rect.left, y: rect.bottom + 6 });
+              }}
+            >
+              <CommentBubbleIcon size={11} />
+              <span>{fileComments.length}</span>
+            </button>
+          )}
           {!fileInfo?.isBinary && !fileInfo?.tooLarge && dirty && (
             <button
               class="btn-primary editor-save-pill"
@@ -3406,6 +3533,21 @@ export function CodeEditor({
             <button
               type="button"
               class="ed-sel-btn"
+              data-tip={`为选中代码添加行内评审批注并挂入 Antigravity 对话 (${fmtShortcut('⌘⇧M')})`}
+              onClick={() =>
+                openInlineCommentAtSelection(viewRef.current, {
+                  x: selectionBubble.x,
+                  y: selectionBubble.y + 36,
+                })
+              }
+            >
+              <CommentBubbleIcon size={11} />
+              <span>批注</span>
+              <span class="kbd">{fmtShortcut('⌘⇧M')}</span>
+            </button>
+            <button
+              type="button"
+              class="ed-sel-btn"
               data-tip="将选中代码直接发送到 Antigravity 对话提问"
               onClick={() => void handleSendSelectionToAI('analyze')}
             >
@@ -3612,6 +3754,18 @@ export function CodeEditor({
             >
               <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span>
               <span>引用选中代码到对话 ({fmtShortcut('⌘L')})</span>
+            </button>
+            <button
+              type="button"
+              class="context-menu-item"
+              onClick={() => {
+                const pos = { x: editorCtxMenu.x, y: editorCtxMenu.y };
+                setEditorCtxMenu(null);
+                openInlineCommentAtSelection(viewRef.current, pos);
+              }}
+            >
+              <CommentBubbleIcon size={12} />
+              <span>添加行内评审批注 ({fmtShortcut('⌘⇧M')})</span>
             </button>
             <button
               class="context-menu-item"
@@ -4352,6 +4506,59 @@ export function CodeEditor({
           </div>,
           document.body,
         )}
+      {commentDraft && (
+        <InlineCommentComposerPopover
+          draft={commentDraft}
+          value={commentText}
+          submitting={commentSubmitting}
+          onChange={setCommentText}
+          onSubmit={() => void submitInlineComment()}
+          onCancel={() => {
+            setCommentDraft(null);
+            setCommentText('');
+          }}
+        />
+      )}
+      {commentListPos && fileComments.length > 0 && (
+        <InlineCommentListPopover
+          comments={fileComments}
+          anchorRect={commentListPos}
+          onJump={(c) => {
+            setCommentListPos(null);
+            const v = viewRef.current;
+            if (!v) return;
+            const ln = Math.max(1, Math.min(c.startLine, v.state.doc.lines));
+            const pos = v.state.doc.line(ln).from;
+            v.dispatch({
+              selection: { anchor: pos },
+              effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+            });
+            v.focus();
+          }}
+          onEdit={(c) => {
+            const pos = commentListPos;
+            setCommentListPos(null);
+            setCommentText(c.text);
+            setCommentDraft({
+              editingId: c.id,
+              absPath: c.absPath,
+              relPath: c.relPath || relPath,
+              startLine: c.startLine,
+              endLine: c.endLine,
+              selectionText: c.codeSnippet,
+              initialText: c.text,
+              x: pos.x,
+              y: pos.y,
+            });
+          }}
+          onRemove={(c) => {
+            void bridge.removeInlineReviewComment(c.id).then(() => {
+              onToast('已删除行内评审批注', 'info');
+            });
+          }}
+          onClose={() => setCommentListPos(null)}
+        />
+      )}
     </div>
   );
 }

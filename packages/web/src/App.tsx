@@ -317,6 +317,11 @@ export function App(): JSX.Element {
   const activeProject =
     persisted.projects.find((p) => p.id === persisted.activeProjectId) ?? null;
 
+  useEffect(() => {
+    if (!connected) return;
+    bridge.setHostTabTitle(activeProject ? `AGY Studio · ${activeProject.name}` : null);
+  }, [activeProject?.name, connected]);
+
   const currentRuntime: ProjectRuntimeCache = activeProject
     ? (runtimeByProject[activeProject.id] ?? emptyRuntime())
     : emptyRuntime();
@@ -863,18 +868,55 @@ export function App(): JSX.Element {
     return () => window.removeEventListener('click', onOutside);
   }, [Boolean(defPicker)]);
 
-  // Adaptive low-CPU polling + ALWAYS live-check current branch on every focus/wake-up
+  // Adaptive low-CPU polling + Sidecar real-time long-poll push + live-check on focus/wake-up
   useEffect(() => {
     if (!activeProject || !connected) return;
     const projectId = activeProject.id;
+    const isSidecar = bridge.getMode() === 'sidecar';
     let cancelled = false;
     let unchangedStreak = 0;
     let wasBlurred = false;
     let timer: number | null = null;
 
+    const pullAiActivity = (latestTs?: number) => {
+      if (!latestTs || latestTs <= lastAiTsRef.current) return;
+      const prevTs = lastAiTsRef.current;
+      const firstRun = prevTs === 0;
+      lastAiTsRef.current = latestTs;
+      void bridge
+        .callTool<{ items: import('@shared/types').AgentActivityItem[]; latestTs: number }>('agy_agent_activity', {
+          sinceTs: prevTs || undefined,
+        })
+        .then((aiRes) => {
+          if (aiRes.latestTs && aiRes.latestTs > lastAiTsRef.current) {
+            lastAiTsRef.current = aiRes.latestTs;
+          }
+          if (aiRes.items?.length) {
+            setAiItems((prev) => {
+              const seen = new Set<string>();
+              const merged: import('@shared/types').AgentActivityItem[] = [];
+              for (const it of [...aiRes.items, ...prev]) {
+                if (!it?.absPath || seen.has(it.absPath)) continue;
+                seen.add(it.absPath);
+                merged.push(it);
+                if (merged.length >= 25) break;
+              }
+              return merged;
+            });
+            if (!firstRun && uiStateRef.current.followAi) {
+              const latestEdit = aiRes.items.find((x) => x.action !== 'read');
+              if (latestEdit) {
+                void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true);
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    };
+
     const scheduleNext = () => {
       if (cancelled) return;
-      const delay = unchangedStreak >= 4 ? 4000 : 1500;
+      const delay = isSidecar ? 15000 : (unchangedStreak >= 4 ? 4000 : 1500);
       timer = window.setTimeout(() => void poll(), delay);
     };
 
@@ -895,40 +937,7 @@ export function App(): JSX.Element {
         } else {
           unchangedStreak = Math.min(unchangedStreak + 1, 10);
         }
-        if (res.agentActivityLatestTs && res.agentActivityLatestTs > lastAiTsRef.current) {
-          const prevTs = lastAiTsRef.current;
-          const firstRun = prevTs === 0;
-          lastAiTsRef.current = res.agentActivityLatestTs;
-          void bridge
-            .callTool<{ items: import('@shared/types').AgentActivityItem[]; latestTs: number }>('agy_agent_activity', {
-              sinceTs: prevTs || undefined,
-            })
-            .then((aiRes) => {
-              if (aiRes.latestTs && aiRes.latestTs > lastAiTsRef.current) {
-                lastAiTsRef.current = aiRes.latestTs;
-              }
-              if (aiRes.items?.length) {
-                setAiItems((prev) => {
-                  const seen = new Set<string>();
-                  const merged: import('@shared/types').AgentActivityItem[] = [];
-                  for (const it of [...aiRes.items, ...prev]) {
-                    if (!it?.absPath || seen.has(it.absPath)) continue;
-                    seen.add(it.absPath);
-                    merged.push(it);
-                    if (merged.length >= 25) break;
-                  }
-                  return merged;
-                });
-                if (!firstRun && uiStateRef.current.followAi) {
-                  const latestEdit = aiRes.items.find((x) => x.action !== 'read');
-                  if (latestEdit) {
-                    void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true);
-                  }
-                }
-              }
-            })
-            .catch(() => {});
-        }
+        pullAiActivity(res.agentActivityLatestTs);
         setContextPills(bridge.getContextPills());
       } catch {
         unchangedStreak = Math.min(unchangedStreak + 1, 10);
@@ -936,6 +945,23 @@ export function App(): JSX.Element {
         scheduleNext();
       }
     };
+
+    const unsubscribeRealtime = isSidecar
+      ? bridge.subscribeRealtimeEvents({
+          projectId,
+          getSinceRev: () => revByProjectRef.current[projectId] || '',
+          getSinceAiTs: () => lastAiTsRef.current,
+          onEvent: (ev) => {
+            if (cancelled) return;
+            if (ev.rev && ev.rev !== revByProjectRef.current[projectId]) {
+              revByProjectRef.current[projectId] = ev.rev;
+              void refreshProjectSnapshot(projectId, false, { notifyBranchChange: true });
+            }
+            pullAiActivity(ev.agentActivityLatestTs);
+            setContextPills(bridge.getContextPills());
+          },
+        })
+      : () => {};
 
     const triggerFocusBranchCheck = () => {
       if (cancelled || document.visibilityState !== 'visible') return;
@@ -977,6 +1003,7 @@ export function App(): JSX.Element {
     window.addEventListener('pointerdown', onPanelInteraction, true);
     return () => {
       cancelled = true;
+      unsubscribeRealtime();
       if (timer) window.clearTimeout(timer);
       window.removeEventListener('focus', triggerFocusBranchCheck);
       window.removeEventListener('pageshow', triggerFocusBranchCheck);
@@ -1212,6 +1239,9 @@ export function App(): JSX.Element {
       }
 
       if (mod && e.shiftKey && (keyLower === 'm' || e.code === 'KeyM')) {
+        if ((e.target as HTMLElement | null)?.closest?.('.cm-editor')) {
+          return;
+        }
         e.preventDefault();
         openBottomTab('problems');
         return;

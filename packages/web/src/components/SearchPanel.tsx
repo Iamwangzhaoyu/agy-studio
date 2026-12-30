@@ -3,11 +3,15 @@ import type { JSX } from 'preact';
 import type { GlobalSearchMatchContext, Locale, SearchMatch, SearchResult } from '@shared/types';
 import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
+import { setCrossWindowFileDrag } from '../utils/crossDrag';
 import { computeVirtualWindow } from '../utils/universalFilePreview';
+import { CompactActionMenu, type CompactActionItem } from './CompactActionMenu';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
+import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import {
   BookOpenIcon,
   ChevronIcon,
+  ExternalIcon,
   FileIcon,
   RefreshIcon,
   ReplaceIcon,
@@ -550,7 +554,7 @@ export function SearchPanel({
     <>
       <div class="sidebar-header">
         <span>{t(locale, 'search')}</span>
-        <div style={{ display: 'flex', gap: '2px' }}>
+        <div class="sidebar-header-actions" style={{ display: 'flex', gap: '2px', alignItems: 'center' }}>
           <button
             class="icon-btn"
             data-tip={t(locale, 'refresh')}
@@ -559,38 +563,79 @@ export function SearchPanel({
           >
             <RefreshIcon size={13} />
           </button>
-          {onExportResults && allActiveMatches.length > 0 && (
+          <span class="header-actions-inline">
+            {onExportResults && allActiveMatches.length > 0 && (
+              <button
+                class="icon-btn"
+                data-tip="导出搜索结果到只读标签页"
+                onClick={() => onExportResults(query, allActiveMatches)}
+              >
+                <ExternalIcon size={12} />
+              </button>
+            )}
             <button
               class="icon-btn"
-              data-tip="导出搜索结果到只读标签页"
-              onClick={() => onExportResults(query, allActiveMatches)}
+              data-tip={t(locale, 'clearSearch')}
+              disabled={!result && !query}
+              onClick={() => {
+                setQuery('');
+                setResult(null);
+                setDismissedFiles({});
+                setDismissedMatches({});
+                setSelectedKey('');
+                onClearHighlight?.();
+              }}
             >
-              <span style={{ fontSize: '11px' }}>↗</span>
+              <XIcon size={12} />
             </button>
-          )}
-          <button
-            class="icon-btn"
-            data-tip={t(locale, 'clearSearch')}
-            disabled={!result && !query}
-            onClick={() => {
-              setQuery('');
-              setResult(null);
-              setDismissedFiles({});
-              setDismissedMatches({});
-              setSelectedKey('');
-              onClearHighlight?.();
-            }}
-          >
-            <XIcon size={12} />
-          </button>
-          <button
-            class="icon-btn"
-            data-tip={allCollapsed ? t(locale, 'expandAll') : t(locale, 'collapseAll')}
-            disabled={allFileKeys.length === 0}
-            onClick={toggleCollapseAll}
-          >
-            <ChevronIcon open={!allCollapsed} size={11} />
-          </button>
+            <button
+              class="icon-btn"
+              data-tip={allCollapsed ? t(locale, 'expandAll') : t(locale, 'collapseAll')}
+              disabled={allFileKeys.length === 0}
+              onClick={toggleCollapseAll}
+            >
+              <ChevronIcon open={!allCollapsed} size={11} />
+            </button>
+          </span>
+          <span class="header-actions-compact">
+            <CompactActionMenu
+              title={locale === 'zh-CN' ? '更多搜索操作' : 'More Search Actions'}
+              items={[
+                ...(onExportResults && allActiveMatches.length > 0
+                  ? [
+                      {
+                        id: 'export',
+                        label: locale === 'zh-CN' ? '导出搜索结果到标签页' : 'Export Results to Tab',
+                        icon: <ExternalIcon size={12} />,
+                        onClick: () => onExportResults(query, allActiveMatches),
+                      },
+                    ]
+                  : []),
+                {
+                  id: 'toggle-collapse',
+                  label: allCollapsed ? t(locale, 'expandAll') : t(locale, 'collapseAll'),
+                  icon: <ChevronIcon open={!allCollapsed} size={11} />,
+                  disabled: allFileKeys.length === 0,
+                  onClick: toggleCollapseAll,
+                },
+                {
+                  id: 'clear',
+                  label: t(locale, 'clearSearch'),
+                  icon: <XIcon size={12} />,
+                  disabled: !result && !query,
+                  separatorBefore: true,
+                  onClick: () => {
+                    setQuery('');
+                    setResult(null);
+                    setDismissedFiles({});
+                    setDismissedMatches({});
+                    setSelectedKey('');
+                    onClearHighlight?.();
+                  },
+                },
+              ]}
+            />
+          </span>
         </div>
       </div>
 
@@ -905,11 +950,45 @@ export function SearchPanel({
               const first = row.matches[0];
               const base = first.relPath.split('/').pop() || first.relPath;
               const isCollapsed = !!collapsedFiles[row.absPath];
+              const fileCompactItems: CompactActionItem[] = [
+                ...(showReplace
+                  ? [
+                      {
+                        id: 'replace-file',
+                        label: t(locale, 'replaceFileBtn'),
+                        icon: <ReplaceIcon size={12} />,
+                        onClick: () => requestReplaceFiles([row.absPath]),
+                      },
+                    ]
+                  : []),
+                {
+                  id: 'dismiss-file',
+                  label: locale === 'zh-CN' ? '从结果中隐藏此文件' : 'Dismiss File',
+                  icon: <XIcon size={11} />,
+                  onClick: () => setDismissedFiles((prev) => ({ ...prev, [row.absPath]: true })),
+                },
+              ];
               return (
                 <div
                   key={`f:${row.absPath}`}
                   class="tree-row"
                   style={{ paddingLeft: '6px', fontWeight: 600, background: 'var(--bg-tertiary)', height: '24px' }}
+                  draggable
+                  onDragStart={(e) => {
+                    setInternalDragActive(true);
+                    if (e.dataTransfer) {
+                      e.dataTransfer.effectAllowed = 'copyMove';
+                      setCrossWindowFileDrag(
+                        e.dataTransfer,
+                        [{ absPath: row.absPath, label: base }],
+                        {
+                          mime: AGY_DRAG_MIME,
+                          data: JSON.stringify({ source: 'tree', absPath: row.absPath, repoPath: first.repoPath, repoColor: first.repoColor }),
+                        },
+                      );
+                    }
+                  }}
+                  onDragEnd={() => setInternalDragActive(false)}
                   onClick={() =>
                     setCollapsedFiles((prev) => ({ ...prev, [row.absPath]: !prev[row.absPath] }))
                   }
@@ -921,22 +1000,27 @@ export function SearchPanel({
                     {base} <span class="tree-row-sub">{first.repoName}/{first.relPath}</span>
                   </span>
                   <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-                    {showReplace && (
+                    <span class="row-actions-inline">
+                      {showReplace && (
+                        <button
+                          class="tab-icon-btn"
+                          data-tip={t(locale, 'replaceFileBtn')}
+                          onClick={() => requestReplaceFiles([row.absPath])}
+                        >
+                          <ReplaceIcon size={12} />
+                        </button>
+                      )}
                       <button
                         class="tab-icon-btn"
-                        data-tip={t(locale, 'replaceFileBtn')}
-                        onClick={() => requestReplaceFiles([row.absPath])}
+                        data-tip="从结果列表中隐藏此文件"
+                        onClick={() => setDismissedFiles((prev) => ({ ...prev, [row.absPath]: true }))}
                       >
-                        <ReplaceIcon size={12} />
+                        <XIcon size={11} />
                       </button>
-                    )}
-                    <button
-                      class="tab-icon-btn"
-                      data-tip="从结果列表中隐藏此文件"
-                      onClick={() => setDismissedFiles((prev) => ({ ...prev, [row.absPath]: true }))}
-                    >
-                      <XIcon size={11} />
-                    </button>
+                    </span>
+                    <span class="row-actions-compact">
+                      <CompactActionMenu items={fileCompactItems} />
+                    </span>
                   </span>
                   <span class="project-tab-badge">{row.matches.length}</span>
                 </div>
@@ -945,11 +1029,45 @@ export function SearchPanel({
             const m = row.match;
             const mk = matchKey(m);
             const isSel = selectedKey === mk;
+            const matchCompactItems: CompactActionItem[] = [
+              ...(showReplace
+                ? [
+                    {
+                      id: 'replace-one',
+                      label: locale === 'zh-CN' ? '替换此匹配项' : 'Replace Match',
+                      icon: <ReplaceIcon size={11} />,
+                      onClick: () => void handleReplaceSingle(m),
+                    },
+                  ]
+                : []),
+              {
+                id: 'dismiss-one',
+                label: locale === 'zh-CN' ? '排除此匹配项' : 'Dismiss Match',
+                icon: <XIcon size={10} />,
+                onClick: () => setDismissedMatches((prev) => ({ ...prev, [mk]: true })),
+              },
+            ];
             return (
               <div
                 key={`m:${row.absPath}:${m.line}:${m.column}:${row.idx}`}
                 class={`tree-row search-match-row ${isSel ? 'selected' : ''}`}
                 style={{ paddingLeft: '24px', fontFamily: 'var(--font-mono)', fontSize: '11.5px', height: '24px' }}
+                draggable
+                onDragStart={(e) => {
+                  setInternalDragActive(true);
+                  if (e.dataTransfer) {
+                    e.dataTransfer.effectAllowed = 'copyMove';
+                    setCrossWindowFileDrag(
+                      e.dataTransfer,
+                      [{ absPath: m.absPath, line: m.line }],
+                      {
+                        mime: AGY_DRAG_MIME,
+                        data: JSON.stringify({ source: 'tree', absPath: m.absPath, repoPath: m.repoPath, repoColor: m.repoColor }),
+                      },
+                    );
+                  }
+                }}
+                onDragEnd={() => setInternalDragActive(false)}
                 onClick={() => emitOpenMatch(m)}
               >
                 <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
@@ -957,22 +1075,27 @@ export function SearchPanel({
                 </span>
                 {renderHighlightedLine(m)}
                 <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
-                  {showReplace && (
+                  <span class="row-actions-inline">
+                    {showReplace && (
+                      <button
+                        class="tab-icon-btn"
+                        data-tip="替换此匹配项"
+                        onClick={() => void handleReplaceSingle(m)}
+                      >
+                        <ReplaceIcon size={11} />
+                      </button>
+                    )}
                     <button
                       class="tab-icon-btn"
-                      data-tip="替换此匹配项"
-                      onClick={() => void handleReplaceSingle(m)}
+                      data-tip="排除此匹配项"
+                      onClick={() => setDismissedMatches((prev) => ({ ...prev, [mk]: true }))}
                     >
-                      <ReplaceIcon size={11} />
+                      <XIcon size={10} />
                     </button>
-                  )}
-                  <button
-                    class="tab-icon-btn"
-                    data-tip="排除此匹配项"
-                    onClick={() => setDismissedMatches((prev) => ({ ...prev, [mk]: true }))}
-                  >
-                    <XIcon size={10} />
-                  </button>
+                  </span>
+                  <span class="row-actions-compact">
+                    <CompactActionMenu items={matchCompactItems} />
+                  </span>
                 </span>
               </div>
             );

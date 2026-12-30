@@ -3,6 +3,20 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import type { OpenToolResult } from '@shared/types';
+import { toFileUri } from './utils/crossDrag';
+import {
+  createInlineCommentId,
+  inlineCommentsStore,
+  type InlineReviewComment,
+} from './utils/inlineComments';
+
+export interface SidecarRealtimeEvent {
+  changed: boolean;
+  rev: string;
+  recentChanges: string[];
+  agentActivityLatestTs: number;
+  reason?: 'fs' | 'git' | 'ai' | 'initial';
+}
 
 export interface SidecarHostApi {
   fetch?: (input: string, init?: RequestInit) => Promise<Response>;
@@ -15,6 +29,13 @@ export interface SidecarHostApi {
   ui?: {
     toggleAuxPane?: (opts: { tabType: string; uri: string }) => Promise<unknown>;
     addArtifactComment?: (opts: {
+      id: string;
+      uri?: string;
+      comment: string;
+      selection?: string;
+      pageTitle?: string;
+    }) => Promise<unknown>;
+    replaceArtifactComment?: (opts: {
       id: string;
       uri?: string;
       comment: string;
@@ -326,6 +347,7 @@ class AgyBridge {
       try {
         sc?.ui?.onArtifactCommentRemoved?.((removedId) => {
           this.contextPills = this.contextPills.filter((p) => p.id !== removedId);
+          inlineCommentsStore.removeById(removedId);
         });
       } catch {
         // ignore
@@ -757,6 +779,196 @@ class AgyBridge {
         // ignore
       }
     }
+  }
+
+  async addInlineReviewComment(input: {
+    absPath: string;
+    relPath: string;
+    startLine: number;
+    endLine: number;
+    selectionText: string;
+    comment: string;
+    id?: string;
+  }): Promise<{ comment: InlineReviewComment; status: 'attached' | 'copied' }> {
+    const id = input.id || createInlineCommentId();
+    const uri = toFileUri(input.absPath);
+    const lineRange =
+      input.endLine > input.startLine ? `L${input.startLine}-${input.endLine}` : `L${input.startLine}`;
+    const selectionLabel = `${input.relPath}#${lineRange}`;
+    const trimmedComment = input.comment.trim();
+    const record: InlineReviewComment = {
+      id,
+      absPath: input.absPath,
+      relPath: input.relPath,
+      startLine: input.startLine,
+      endLine: input.endLine,
+      codeSnippet: input.selectionText,
+      text: trimmedComment,
+      createdAt: Date.now(),
+    };
+    inlineCommentsStore.add(record);
+
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.addArtifactComment) {
+      try {
+        await window.sidecar.ui.addArtifactComment({
+          id,
+          uri,
+          comment: trimmedComment,
+          selection: selectionLabel,
+          pageTitle: `AGY Studio · ${input.relPath}`,
+        });
+        return { comment: record, status: 'attached' };
+      } catch {
+        // Fallback below
+      }
+    }
+
+    const fence = '```';
+    const snippetBlock = input.selectionText
+      ? `\n${fence}\n${input.selectionText.slice(0, 1200)}\n${fence}`
+      : '';
+    const status = await this.attachContextPill(
+      `[批注] ${selectionLabel}`,
+      `Code Review Comment on ${selectionLabel} (${input.absPath}):\n${trimmedComment}${snippetBlock}`,
+    );
+    return { comment: record, status };
+  }
+
+  async replaceInlineReviewComment(id: string, newComment: string): Promise<'attached' | 'copied'> {
+    const trimmed = newComment.trim();
+    const updated = inlineCommentsStore.update(id, { text: trimmed });
+    if (!updated) return 'copied';
+    const uri = toFileUri(updated.absPath);
+    const lineRange =
+      updated.endLine > updated.startLine
+        ? `L${updated.startLine}-${updated.endLine}`
+        : `L${updated.startLine}`;
+    const selectionLabel = `${updated.relPath}#${lineRange}`;
+
+    if (this.mode === 'sidecar' && window.sidecar?.ui) {
+      try {
+        if (window.sidecar.ui.replaceArtifactComment) {
+          await window.sidecar.ui.replaceArtifactComment({
+            id: updated.id,
+            uri,
+            comment: trimmed,
+            selection: selectionLabel,
+            pageTitle: `AGY Studio · ${updated.relPath}`,
+          });
+          return 'attached';
+        }
+        if (window.sidecar.ui.removeArtifactComment && window.sidecar.ui.addArtifactComment) {
+          await window.sidecar.ui.removeArtifactComment(updated.id);
+          await window.sidecar.ui.addArtifactComment({
+            id: updated.id,
+            uri,
+            comment: trimmed,
+            selection: selectionLabel,
+            pageTitle: `AGY Studio · ${updated.relPath}`,
+          });
+          return 'attached';
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    const fence = '```';
+    const snippetBlock = updated.codeSnippet
+      ? `\n${fence}\n${updated.codeSnippet.slice(0, 1200)}\n${fence}`
+      : '';
+    return this.attachContextPill(
+      `[批注] ${selectionLabel}`,
+      `Code Review Comment on ${selectionLabel} (${updated.absPath}):\n${trimmed}${snippetBlock}`,
+    );
+  }
+
+  async removeInlineReviewComment(id: string): Promise<void> {
+    const existing = inlineCommentsStore.getById(id);
+    inlineCommentsStore.removeById(id);
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.removeArtifactComment) {
+      try {
+        await window.sidecar.ui.removeArtifactComment(id);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (existing) {
+      const lineRange =
+        existing.endLine > existing.startLine
+          ? `L${existing.startLine}-${existing.endLine}`
+          : `L${existing.startLine}`;
+      await this.removeContextPill(`[批注] ${existing.relPath}#${lineRange}`);
+    }
+  }
+
+  subscribeRealtimeEvents(opts: {
+    projectId: string;
+    getSinceRev: () => string;
+    getSinceAiTs: () => number;
+    onEvent: (ev: SidecarRealtimeEvent) => void;
+    onFallbackError?: () => void;
+  }): () => void {
+    if (this.mode !== 'sidecar' || typeof window === 'undefined') {
+      return () => {};
+    }
+    let stopped = false;
+    let ac: AbortController | null = null;
+    let backoffMs = 500;
+
+    const loop = async () => {
+      while (!stopped) {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        ac = new AbortController();
+        try {
+          const qs = new URLSearchParams();
+          if (opts.projectId) qs.set('projectId', opts.projectId);
+          const sinceRev = opts.getSinceRev();
+          if (sinceRev) qs.set('sinceRev', sinceRev);
+          const sinceAiTs = opts.getSinceAiTs();
+          if (sinceAiTs > 0) qs.set('sinceAiTs', String(sinceAiTs));
+          qs.set('timeoutMs', '25000');
+
+          const fetchFn = window.sidecar?.fetch
+            ? window.sidecar.fetch.bind(window.sidecar)
+            : window.fetch.bind(window);
+          const resp = await fetchFn(`/api/events/poll?${qs.toString()}`, {
+            method: 'GET',
+            signal: ac.signal,
+          });
+          if (stopped) break;
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const data = (await resp.json()) as SidecarRealtimeEvent;
+          backoffMs = 500;
+          if (data && data.changed) {
+            opts.onEvent(data);
+          }
+        } catch {
+          if (stopped) break;
+          opts.onFallbackError?.();
+          await new Promise((r) => setTimeout(r, backoffMs));
+          backoffMs = Math.min(5000, backoffMs * 2);
+        } finally {
+          ac = null;
+        }
+      }
+    };
+
+    void loop();
+    return () => {
+      stopped = true;
+      try {
+        ac?.abort();
+      } catch {
+        // ignore
+      }
+    };
   }
 }
 

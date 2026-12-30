@@ -55,6 +55,7 @@ interface ProjectWatchState {
 export class FsWatcher {
   private readonly projects = new Map<string, ProjectWatchState>();
   private readonly onProjectChanged?: (projectId: string, rev: number, paths: string[]) => void;
+  private readonly listeners = new Set<(projectId: string, rev: number, paths: string[]) => void>();
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
   private disposed = false;
@@ -67,6 +68,13 @@ export class FsWatcher {
     this.onProjectChanged = options?.onProjectChanged;
     this.debounceMs = options?.debounceMs ?? DEBOUNCE_MS;
     this.maxWaitMs = options?.maxWaitMs ?? MAX_WAIT_MS;
+  }
+
+  addChangeListener(cb: (projectId: string, rev: number, paths: string[]) => void): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
   }
 
   private flushProject(projectId: string, state: ProjectWatchState): void {
@@ -92,6 +100,13 @@ export class FsWatcher {
       state.recentChanges.length = MAX_RECENT_CHANGES;
     }
     this.onProjectChanged?.(projectId, state.rev, batch);
+    for (const listener of this.listeners) {
+      try {
+        listener(projectId, state.rev, batch);
+      } catch {
+        // ignore listener errors
+      }
+    }
   }
 
   /**
@@ -270,6 +285,7 @@ export class FsWatcher {
 
   disposeAll(): void {
     this.disposed = true;
+    this.listeners.clear();
     for (const projectId of [...this.projects.keys()]) {
       this.unwatchProject(projectId);
     }

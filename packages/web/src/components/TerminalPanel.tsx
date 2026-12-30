@@ -8,7 +8,7 @@ import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { loadXtermRuntime } from '../utils/lazyXterm';
 import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME } from './FileTree';
-import { ExternalIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
+import { AlertTriangleIcon, ExternalIcon, PaperclipIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SparklesIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
 
 const TERM_ERROR_RE = /(?:\b(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|Exception):|Traceback \(most recent call last\)|\bTS\d{4}:|\bFAIL\s+|\bERR!|\bENOENT\b|\bEACCES\b|\bpanic:)/;
 
@@ -941,7 +941,8 @@ function XtermPane({
                   onSelectionChange?.(pane.sessionId, '');
                 }}
               >
-                🤖 问 AI 排查选中日志
+                <SparklesIcon size={12} />
+                <span>问 AI 排查选中日志</span>
               </button>
             )}
             <div class="context-menu-sep" />
@@ -1207,7 +1208,7 @@ export function TerminalPanel({
         <div class="terminal-actions">
           {focusedPane && onAskAi && selectionBySession[focusedPane.sessionId] && (
             <button
-              class="ai-pill-btn"
+              class="term-err-mono-btn"
               data-tip="将当前选中的终端日志（最多 3000 字符）发送给 AI 排查"
               onClick={() => {
                 const raw = selectionBySession[focusedPane.sessionId] || '';
@@ -1216,12 +1217,13 @@ export function TerminalPanel({
                 onAskAi(`请帮我排查以下终端输出（目录：${focusedPane.cwd}）：\n${fence}bash\n${snippet}\n${fence}`);
               }}
             >
-              🤖 问 AI 排查选中日志
+              <SparklesIcon size={11} />
+              <span>问 AI 排查</span>
             </button>
           )}
           {focusedPane && ((focusedPane.exitCode !== null && focusedPane.exitCode !== 0) || errorSessions[focusedPane.sessionId]) && (
             <button
-              class="ai-pill-btn"
+              class="term-err-mono-btn"
               data-tip="自动截取最近 40 行纯文本报错输出引用给 AI 排错"
               onClick={() => {
                 const tail = tailReadersRef.current.get(focusedPane.sessionId)?.(40) || '';
@@ -1234,7 +1236,8 @@ export function TerminalPanel({
                 handleErrorDetected(focusedPane.sessionId, false);
               }}
             >
-              ⚡ 发最近报错给 AI
+              <PaperclipIcon size={11} />
+              <span>报错挂入对话</span>
             </button>
           )}
           <button
@@ -1302,46 +1305,85 @@ export function TerminalPanel({
         if (!detected) return null;
         return (
           <div class="term-error-sniffer">
-            <span class="term-err-badge">⚠ 检测到报错</span>
+            <span class="term-err-badge">
+              <AlertTriangleIcon size={12} />
+              <span>检测到报错</span>
+            </span>
             <span class="term-err-summary" title={detected.summary}>{detected.summary}</span>
             <div class="term-err-actions">
               {detected.absPath && detected.line && onOpenFile && (
                 <button
                   type="button"
-                  class="btn-secondary"
-                  style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+                  class="term-err-jump-btn"
                   onClick={() => onOpenFile(detected.absPath!, detected.line, detected.col)}
                 >
-                  ↗ 跳首错 ({detected.displayPath})
-                </button>
-              )}
-              {onAskAi && (
-                <button
-                  type="button"
-                  class="btn-primary"
-                  style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
-                  onClick={() => {
-                    const fence = '```';
-                    const payload = `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 捕获到报错，请帮我定位根因并修复：\n${fence}bash\n${detected.tail}\n${fence}`;
-                    onLatestErrorChange?.({ label: `Terminal Error: ${focusedPane.title}`, text: payload });
-                    onAskAi(payload);
-                    handleErrorDetected(focusedPane.sessionId, false);
-                  }}
-                >
-                  ✨ 发 AI 修复
+                  <span>定位 {detected.displayPath}</span>
                 </button>
               )}
               <button
                 type="button"
-                class="btn-secondary"
-                style={{ height: '20px', fontSize: '10.5px', padding: '0 7px' }}
+                class="term-err-mono-btn"
+                onClick={() => {
+                  const fence = '```';
+                  const locLine = detected.absPath && detected.line ? `报错位置：${detected.absPath}:${detected.line}${detected.col ? `:${detected.col}` : ''}\n` : '';
+                  const payload = `${locLine}终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 报错日志：\n${fence}bash\n${detected.tail}\n${fence}`;
+                  onAttachText(`Terminal Error: ${detected.displayPath || focusedPane.title}`, payload);
+                  handleErrorDetected(focusedPane.sessionId, false);
+                }}
+              >
+                <PaperclipIcon size={11} />
+                <span>挂入对话</span>
+              </button>
+              {onAskAi && (
+                <button
+                  type="button"
+                  class="term-err-mono-btn primary"
+                  onClick={() => {
+                    void (async () => {
+                      const fence = '```';
+                      let sourceBlock = '';
+                      if (detected.absPath && detected.line) {
+                        try {
+                          const fileRes = await bridge.callTool<{ file?: { content?: string } }>('agy_fs_read_file', {
+                            absPath: detected.absPath,
+                          });
+                          const content = fileRes.file?.content;
+                          if (typeof content === 'string' && content.length > 0) {
+                            const allLines = content.split(/\r?\n/);
+                            const start = Math.max(1, detected.line - 25);
+                            const end = Math.min(allLines.length, detected.line + 25);
+                            const numbered = allLines
+                              .slice(start - 1, end)
+                              .map((l, idx) => `${start + idx === detected.line ? '>' : ' '} ${start + idx} | ${l}`)
+                              .join('\n');
+                            sourceBlock = `\n\n报错源码上下文 (${detected.absPath} L${start}-${end})：\n${fence}\n${numbered}\n${fence}`;
+                          }
+                        } catch {
+                          // fallback without source context
+                        }
+                      }
+                      const payload = `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 捕获到报错，请帮我定位根因并修复：\n${fence}bash\n${detected.tail}\n${fence}${sourceBlock}`;
+                      onLatestErrorChange?.({ label: `Terminal Error: ${focusedPane.title}`, text: payload });
+                      onAskAi(payload);
+                      handleErrorDetected(focusedPane.sessionId, false);
+                    })();
+                  }}
+                >
+                  <SparklesIcon size={11} />
+                  <span>让 AI 修复</span>
+                </button>
+              )}
+              <button
+                type="button"
+                class="term-err-mono-btn"
                 data-tip="发送 ↑ + 回车 重跑上一条命令"
                 onClick={() => {
                   handleErrorDetected(focusedPane.sessionId, false);
                   void bridge.callTool('agy_term_write', { sessionId: focusedPane.sessionId, data: '\x1b[A\r' });
                 }}
               >
-                ↻ 重跑
+                <RefreshIcon size={11} />
+                <span>重跑</span>
               </button>
               <button
                 type="button"

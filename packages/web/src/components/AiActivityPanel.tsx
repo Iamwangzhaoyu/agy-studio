@@ -1,6 +1,9 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { AgentActivityItem, Locale } from '@shared/types';
+import { setCrossWindowFileDrag } from '../utils/crossDrag';
+import { CompactActionMenu, type CompactActionItem } from './CompactActionMenu';
+import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { filterLastTurnAiItems } from './MultiBufferDiff';
 import {
   CheckIcon,
@@ -242,54 +245,103 @@ export function AiActivityPanel({
             </div>
           </div>
         ) : (
-          visibleList.map((entry) => (
-            <div
-              key={entry.item.absPath}
-              class={`tree-row ai-file-row ${entry.reviewed ? 'reviewed' : ''}`}
-              data-tip={entry.item.absPath}
-              onClick={() => onOpenAiItem(entry.item, entry.badgeType === 'read')}
-            >
-              <span class={`ai-action-badge ${entry.badgeType}`}>{entry.badgeLabel}</span>
-              <span class="ai-file-meta">
-                <span class="ai-file-name">{entry.fileName}</span>
-                {entry.relDir && <span class="ai-file-dir">{entry.relDir}</span>}
-              </span>
-              <span class="ai-file-right">
-                {entry.reviewed && (
-                  <span class="ai-reviewed-check" data-tip={zh ? '已审阅' : 'Reviewed'}>
-                    <CheckIcon size={11} />
+          visibleList.map((entry) => {
+            const compactItems: CompactActionItem[] = [
+              {
+                id: 'open-diff',
+                label: entry.badgeType === 'read' ? (zh ? '打开文件' : 'Open File') : (zh ? '查看 Diff' : 'View Diff'),
+                icon: <DiffIcon size={12} />,
+                onClick: () => onOpenAiItem(entry.item, entry.badgeType === 'read'),
+              },
+              {
+                id: 'open-source',
+                label: zh ? '打开源码' : 'Open Source',
+                icon: <ExternalIcon size={12} />,
+                onClick: () => onOpenAiItem(entry.item, true),
+              },
+              ...(entry.badgeType !== 'read'
+                ? [
+                    {
+                      id: 'rollback',
+                      label: zh ? '回退此文件' : 'Revert This File',
+                      icon: <UndoIcon size={12} />,
+                      danger: true,
+                      separatorBefore: true,
+                      onClick: () => onRollbackSingleFile(entry.item),
+                    },
+                  ]
+                : []),
+            ];
+            return (
+              <div
+                key={entry.item.absPath}
+                class={`tree-row ai-file-row ${entry.reviewed ? 'reviewed' : ''}`}
+                data-tip={entry.item.absPath}
+                draggable
+                onDragStart={(e) => {
+                  setInternalDragActive(true);
+                  if (e.dataTransfer) {
+                    e.dataTransfer.effectAllowed = 'copyMove';
+                    setCrossWindowFileDrag(
+                      e.dataTransfer,
+                      [{ absPath: entry.item.absPath, label: entry.fileName }],
+                      {
+                        mime: AGY_DRAG_MIME,
+                        data: JSON.stringify({ source: 'tree', absPath: entry.item.absPath }),
+                      },
+                    );
+                  }
+                }}
+                onDragEnd={() => setInternalDragActive(false)}
+                onClick={() => onOpenAiItem(entry.item, entry.badgeType === 'read')}
+              >
+                <span class={`ai-action-badge ${entry.badgeType}`}>{entry.badgeLabel}</span>
+                <span class="ai-file-meta">
+                  <span class="ai-file-name">{entry.fileName}</span>
+                  {entry.relDir && <span class="ai-file-dir">{entry.relDir}</span>}
+                </span>
+                <span class="ai-file-right">
+                  {entry.reviewed && (
+                    <span class="ai-reviewed-check" data-tip={zh ? '已审阅' : 'Reviewed'}>
+                      <CheckIcon size={11} />
+                    </span>
+                  )}
+                  <span class="ai-file-time">{formatShortRelativeTime(entry.item.ts, zh)}</span>
+                </span>
+                <span class="tree-row-actions ai-file-hover-actions" onClick={(e) => e.stopPropagation()}>
+                  <span class="row-actions-inline">
+                    <button
+                      type="button"
+                      class="tab-icon-btn"
+                      data-tip={zh ? '打开源码' : 'Open Source'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenAiItem(entry.item, true);
+                      }}
+                    >
+                      <ExternalIcon size={11} />
+                    </button>
+                    {entry.badgeType !== 'read' && (
+                      <button
+                        type="button"
+                        class="tab-icon-btn"
+                        data-tip={zh ? '回退此文件' : 'Revert This File'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRollbackSingleFile(entry.item);
+                        }}
+                      >
+                        <UndoIcon size={11} />
+                      </button>
+                    )}
                   </span>
-                )}
-                <span class="ai-file-time">{formatShortRelativeTime(entry.item.ts, zh)}</span>
-              </span>
-              <span class="tree-row-actions ai-file-hover-actions">
-                <button
-                  type="button"
-                  class="tab-icon-btn"
-                  data-tip={zh ? '打开源码' : 'Open Source'}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenAiItem(entry.item, true);
-                  }}
-                >
-                  <ExternalIcon size={11} />
-                </button>
-                {entry.badgeType !== 'read' && (
-                  <button
-                    type="button"
-                    class="tab-icon-btn"
-                    data-tip={zh ? '回退此文件' : 'Revert This File'}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRollbackSingleFile(entry.item);
-                    }}
-                  >
-                    <UndoIcon size={11} />
-                  </button>
-                )}
-              </span>
-            </div>
-          ))
+                  <span class="row-actions-compact">
+                    <CompactActionMenu items={compactItems} title={zh ? '更多操作' : 'More Actions'} />
+                  </span>
+                </span>
+              </div>
+            );
+          })
         )}
       </div>
     </div>
