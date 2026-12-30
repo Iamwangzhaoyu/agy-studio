@@ -410,6 +410,8 @@ export function CodeEditor({
     loc?: import('@shared/types').DefinitionLocation;
     lspContents?: string;
     isLsp?: boolean;
+    xrayLines?: string[];
+    xrayStartLine?: number;
   } | null>(null);
   const [renameBox, setRenameBox] = useState<{
     x: number;
@@ -1865,6 +1867,23 @@ export function CodeEditor({
                     symbol: res.symbol,
                     loc: first,
                   });
+                  // X-Ray Peek: fetch real 12 lines of implementation source around definition
+                  void bridge
+                    .callTool<{ content?: string }>('agy_fs_read_file', { absPath: first.absPath })
+                    .then((fRes) => {
+                      if (hoverSeq !== hoverSeqRef.current || !fRes?.content) return;
+                      const allLines = fRes.content.split(/\r?\n/);
+                      const startIdx = Math.max(0, first.line - 1);
+                      const slice = allLines.slice(startIdx, startIdx + 12);
+                      if (slice.length > 0) {
+                        setHoverDef((prev) =>
+                          prev && prev.loc?.absPath === first.absPath
+                            ? { ...prev, xrayLines: slice, xrayStartLine: first.line }
+                            : prev,
+                        );
+                      }
+                    })
+                    .catch(() => {});
                 } else {
                   setHoverDef(null);
                 }
@@ -1890,6 +1909,26 @@ export function CodeEditor({
                     lspContents: hRes.contents,
                     isLsp: true,
                   });
+                  // Also attach X-Ray source preview for Cmd-hover
+                  void bridge
+                    .callTool<import('@shared/types').DefinitionResult>('agy_fs_goto_definition', {
+                      absPath,
+                      line: ln.number,
+                      col,
+                      repoPath,
+                    })
+                    .then((defRes) => {
+                      const first = defRes.locations?.[0];
+                      if (!first || hoverSeq !== hoverSeqRef.current) return;
+                      return bridge.callTool<{ content?: string }>('agy_fs_read_file', { absPath: first.absPath }).then((fRes) => {
+                        if (hoverSeq !== hoverSeqRef.current || !fRes?.content) return;
+                        const slice = fRes.content.split(/\r?\n/).slice(Math.max(0, first.line - 1), Math.max(0, first.line - 1) + 12);
+                        if (slice.length > 0) {
+                          setHoverDef((prev) => (prev ? { ...prev, loc: first, xrayLines: slice, xrayStartLine: first.line } : prev));
+                        }
+                      });
+                    })
+                    .catch(() => {});
                 } else {
                   fallbackDefHover();
                 }
@@ -4077,11 +4116,23 @@ export function CodeEditor({
                   class="def-hover-md"
                   dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(hoverDef.lspContents.slice(0, 1200)) }}
                 />
+                {hoverDef.xrayLines && hoverDef.xrayLines.length > 0 && (
+                  <div class="def-hover-xray-wrap">
+                    <div class="def-hover-xray-head">
+                      X-Ray 源码 · {hoverDef.loc?.relPath}:{hoverDef.xrayStartLine}
+                    </div>
+                    <pre class="def-hover-xray">{hoverDef.xrayLines.join('\n')}</pre>
+                  </div>
+                )}
               </>
             ) : hoverDef.loc ? (
               <>
                 <div class="def-hover-path">{hoverDef.loc.relPath}:{hoverDef.loc.line}</div>
-                <div class="def-hover-code">{hoverDef.loc.preview}</div>
+                {hoverDef.xrayLines && hoverDef.xrayLines.length > 0 ? (
+                  <pre class="def-hover-xray">{hoverDef.xrayLines.join('\n')}</pre>
+                ) : (
+                  <div class="def-hover-code">{hoverDef.loc.preview}</div>
+                )}
                 {hoverDef.loc.docComment && <div class="def-hover-doc">{hoverDef.loc.docComment}</div>}
               </>
             ) : null}

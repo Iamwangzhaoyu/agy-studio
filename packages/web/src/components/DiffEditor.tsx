@@ -1330,6 +1330,22 @@ export function DiffEditor({
               <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => jumpToChunk(1)} data-tip="下一处修改 (Alt+F5)">↓</button>
             </span>
           )}
+          {compareLeftPath && diff && (
+            <button
+              type="button"
+              class="btn-secondary diff-hunk-quick-btn"
+              data-tip="让 Antigravity 参照左侧文件的代码风格与结构重构对齐右侧文件"
+              onClick={async () => {
+                const leftName = compareLeftPath.split(/[\\/]/).pop() || compareLeftPath;
+                const prompt = `请参照左侧基准文件 \`${compareLeftPath}\`（${leftName}）的编码风格、架构模式与规范，重构并对齐右侧文件 \`${absPath}\`（${fileName}），同时保留右侧文件自身的业务语义。`;
+                const status = await bridge.sendMessageToAI(prompt, false);
+                onToast(status === 'sent' ? '已发送「按左风格对齐右」指令给 Antigravity' : t(locale, 'copiedFallback'), 'success');
+              }}
+            >
+              <SparklesIcon size={11} />
+              <span>按左风格对齐右</span>
+            </button>
+          )}
           {!diff.conflicted && diff.hunks.length > 0 && !commitHash && !compareLeftPath && !swapped && (() => {
             const focusedHunk = diff.hunks[Math.min(activeChunkIdx, diff.hunks.length - 1)] || diff.hunks[0];
             if (!focusedHunk) return null;

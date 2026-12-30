@@ -50,9 +50,11 @@ import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
 import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
 import { UniversalPreview, type ExternalFileData } from './components/UniversalPreview';
+import { WebPreviewTab } from './components/WebPreviewTab';
 import { WelcomeView } from './components/WelcomeView';
 import type { GlobalSearchHighlightSpec } from './extensions/cursorExtras';
 import { t } from './i18n';
+import { extractClipboardErrorMatch, type ClipboardErrorMatch } from './utils/errorStackParser';
 import { fmtShortcut, isMac } from './utils/platform';
 import { detectFilePreviewCategory, findOwningRepo, isUniversalBinaryExt } from './utils/universalFilePreview';
 
@@ -203,6 +205,8 @@ export function App(): JSX.Element {
   const [aiLspErrors, setAiLspErrors] = useState<AiLspCheckError[]>([]);
   const [lastTurnRedoToken, setLastTurnRedoToken] = useState<string | null>(null);
   const [protectedAlert, setProtectedAlert] = useState<{ absPath: string; fileName: string; ts: number } | null>(null);
+  const [clipboardErrorHint, setClipboardErrorHint] = useState<ClipboardErrorMatch | null>(null);
+  const lastClipboardHintTextRef = useRef<string>('');
   const lastProtectedAlertTsRef = useRef<number>(Date.now());
   const lastSilentCheckKeyRef = useRef<string>('');
   const [pinnedScriptsByProject, setPinnedScriptsByProject] = useState<Record<string, import('@shared/types').ProjectScriptItem[]>>(() => {
@@ -2218,6 +2222,47 @@ export function App(): JSX.Element {
     }
   };
 
+  const handleOpenWebPreview = (url: string) => {
+    if (!activeProject) return;
+    const clean = url.trim();
+    const portLabel = clean.replace(/^https?:\/\//i, '').slice(0, 26);
+    openEditorTab(activeProject.id, {
+      key: `web-preview:${clean}`,
+      kind: 'web-preview',
+      absPath: clean,
+      relPath: clean,
+      fileName: `预览 ${portLabel}`,
+      previewUrl: clean,
+    });
+  };
+
+  // v4.1 Clipboard Error Stack Auto-Detector on window focus
+  useEffect(() => {
+    if (!activeProject || typeof window === 'undefined' || !navigator.clipboard?.readText) return;
+    let dismissTimer: number | null = null;
+    const checkClipboard = () => {
+      void navigator.clipboard
+        .readText()
+        .then((txt) => {
+          if (!txt || txt === lastClipboardHintTextRef.current) return;
+          const hit = extractClipboardErrorMatch(txt, activeProject.roots);
+          if (!hit) return;
+          lastClipboardHintTextRef.current = txt;
+          setClipboardErrorHint(hit);
+          if (dismissTimer) window.clearTimeout(dismissTimer);
+          dismissTimer = window.setTimeout(() => setClipboardErrorHint(null), 7000);
+        })
+        .catch(() => {
+          // Clipboard read permission denied or unsupported — silently ignore
+        });
+    };
+    window.addEventListener('focus', checkClipboard);
+    return () => {
+      window.removeEventListener('focus', checkClipboard);
+      if (dismissTimer) window.clearTimeout(dismissTimer);
+    };
+  }, [activeProject?.id]);
+
   const handleAskAiPrompt = async (prompt: string) => {
     const status = await bridge.sendMessageToAI(prompt, false);
     showToast(status === 'sent' ? '已发送给 AI 协助分析' : '已复制上下文到剪贴板', 'success');
@@ -2871,6 +2916,7 @@ export function App(): JSX.Element {
             onClose={(key) => closeEditorTab(activeProject.id, pane, key)}
             onPromoteTab={(key) => promoteEditorTab(activeProject.id, pane, key)}
             onReorderTabs={(fromKey, toKey) => reorderEditorTabs(activeProject.id, pane, fromKey, toKey)}
+            onCompareTabs={(leftAbs, rightAbs) => handleCompareTwoFiles(leftAbs, rightAbs)}
             onBatchClose={(mode, key) => batchCloseEditorTabs(activeProject.id, pane, mode, key)}
             onTogglePin={(key) => togglePinEditorTab(activeProject.id, pane, key)}
             activeCursorLine={activeCursorLine}
@@ -2917,6 +2963,30 @@ export function App(): JSX.Element {
             onOpenMultiBuffer={() => openMultiBufferTab('working')}
             onToggleTerminal={() => void handleToggleTerminalPanel()}
           />
+        ) : activeTab.kind === 'web-preview' && activeTab.previewUrl ? (
+          <ErrorBoundary name="本地实时网页预览">
+            <WebPreviewTab
+              locale={locale}
+              url={activeTab.previewUrl}
+              projectId={activeProject.id}
+              onChangeUrl={(nextUrl) => {
+                updateProjectRuntime(activeProject.id, (cur) => ({
+                  ...cur,
+                  tabs: cur.tabs.map((tb) =>
+                    tb.key === activeTab.key
+                      ? { ...tb, previewUrl: nextUrl, absPath: nextUrl, relPath: nextUrl, fileName: `预览 ${nextUrl.replace(/^https?:\/\//i, '').slice(0, 26)}` }
+                      : tb,
+                  ),
+                }));
+              }}
+              onOpenFileAtLine={(abs, line) => {
+                const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
+                handleOpenFile(abs, matchedRepo?.path, matchedRepo?.color, line, 'primary');
+              }}
+              onSendPrompt={handleAskAiPrompt}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         ) : activeTab.kind === 'external-file' && activeTab.externalFile ? (
           <ErrorBoundary name="文件预览器">
             <UniversalPreview
@@ -3841,6 +3911,49 @@ export function App(): JSX.Element {
                   {renderEditorPane('secondary', currentRuntime.splitTabs, secondaryActiveTab)}
                 </>
               )}
+              {clipboardErrorHint && (
+                <div class="clipboard-error-toast">
+                  <span class="clipboard-err-text" title={clipboardErrorHint.summary}>
+                    检测到剪贴板报错指向 <strong>{clipboardErrorHint.rawPath.split(/[\\/]/).pop()}:{clipboardErrorHint.line}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    class="ai-capsule-btn primary"
+                    onClick={() => {
+                      const hit = clipboardErrorHint;
+                      setClipboardErrorHint(null);
+                      const resolved = hit.rawPath.startsWith('/')
+                        ? hit.rawPath
+                        : activeProject?.roots[0]
+                          ? `${activeProject.roots[0].replace(/[\\/]+$/, '')}/${hit.rawPath}`
+                          : hit.rawPath;
+                      const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(resolved, r.repo.path))?.repo;
+                      handleOpenFile(resolved, matchedRepo?.path, matchedRepo?.color, hit.line, 'primary', undefined, false, hit.col);
+                    }}
+                  >
+                    直跳该行
+                  </button>
+                  <button
+                    type="button"
+                    class="ai-capsule-btn"
+                    onClick={() => {
+                      const hit = clipboardErrorHint;
+                      setClipboardErrorHint(null);
+                      void handleAskAiPrompt(`请帮我排查以下剪贴板报错堆栈（定位到 \`${hit.rawPath}:${hit.line}\`）：\n\`\`\`\n${hit.fullText}\n\`\`\``);
+                    }}
+                  >
+                    让 AI 排查
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    style={{ width: '18px', height: '18px' }}
+                    onClick={() => setClipboardErrorHint(null)}
+                  >
+                    <XIcon size={10} />
+                  </button>
+                </div>
+              )}
               {renderDropPreview()}
               {(() => {
                 const lastTurnEdited = [...new Map(
@@ -3997,6 +4110,7 @@ export function App(): JSX.Element {
                   }}
                   onAskAi={(prompt) => void handleAskAiPrompt(prompt)}
                   onLatestErrorChange={setTerminalLatestError}
+                  onOpenPreviewUrl={handleOpenWebPreview}
                   onOpenFile={(absPath, line, col) => {
                     const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
                     handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);

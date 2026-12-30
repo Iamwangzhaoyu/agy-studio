@@ -11,7 +11,8 @@ import { DiffIcon, ExternalIcon, FileIcon, SearchNavIcon, SplitHIcon, SplitVIcon
 
 export interface OpenEditorTab {
   key: string;
-  kind: 'edit' | 'diff' | 'search-result' | 'external-file' | 'multibuffer';
+  kind: 'edit' | 'diff' | 'search-result' | 'external-file' | 'multibuffer' | 'web-preview';
+  previewUrl?: string;
   absPath: string;
   relPath: string;
   fileName: string;
@@ -42,6 +43,7 @@ interface Props {
   onClose: (key: string) => void;
   onPromoteTab?: (key: string) => void;
   onReorderTabs?: (fromKey: string, toKey: string) => void;
+  onCompareTabs?: (leftAbsPath: string, rightAbsPath: string) => void;
   onBatchClose?: (mode: 'others' | 'right' | 'saved' | 'all', key: string) => void;
   onTogglePin?: (key: string) => void;
   onReveal?: (absPath: string) => void;
@@ -86,6 +88,7 @@ export function EditorTabs({
   onClose,
   onPromoteTab,
   onReorderTabs,
+  onCompareTabs,
   onBatchClose,
   onTogglePin,
   onReveal,
@@ -95,6 +98,15 @@ export function EditorTabs({
   const barRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; tab: OpenEditorTab } | null>(null);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
+  const [compareHoverKey, setCompareHoverKey] = useState<string | null>(null);
+  const compareTimerRef = useRef<number | null>(null);
+  const clearCompareHover = () => {
+    if (compareTimerRef.current !== null) {
+      window.clearTimeout(compareTimerRef.current);
+      compareTimerRef.current = null;
+    }
+    setCompareHoverKey(null);
+  };
   const disambigMap = buildDisambigMap(tabs);
 
   useEffect(() => {
@@ -136,18 +148,19 @@ export function EditorTabs({
           const active = tab.key === activeKey;
           const parentHint = disambigMap.get(tab.key) || '';
           const isDragOver = dragOverKey === tab.key;
+          const isCompareHover = compareHoverKey === tab.key;
 
           return (
             <div
               key={tab.key}
-              class={`editor-tab ${active ? 'active' : ''} ${tab.preview ? 'preview' : ''} ${tab.pinned ? 'pinned' : ''} ${isDragOver ? 'drag-over' : ''}`}
+              class={`editor-tab ${active ? 'active' : ''} ${tab.preview ? 'preview' : ''} ${tab.pinned ? 'pinned' : ''} ${isDragOver ? 'drag-over' : ''} ${isCompareHover ? 'compare-hover' : ''}`}
               draggable
               onDragStart={(e) => {
                 setInternalDragActive(true);
                 if (e.dataTransfer) {
                   e.dataTransfer.effectAllowed = 'copyMove';
                   const internal = { mime: AGY_DRAG_MIME, data: JSON.stringify({ source: 'tab', fromPane: pane, tab }) };
-                  if (tab.absPath && tab.kind !== 'search-result' && tab.kind !== 'multibuffer') {
+                  if (tab.absPath && tab.kind !== 'search-result' && tab.kind !== 'multibuffer' && tab.kind !== 'web-preview') {
                     setCrossWindowFileDrag(e.dataTransfer, [{ absPath: tab.absPath, label: tab.fileName }], internal);
                   } else {
                     e.dataTransfer.setData(internal.mime, internal.data);
@@ -157,26 +170,47 @@ export function EditorTabs({
               onDragEnd={() => {
                 setInternalDragActive(false);
                 setDragOverKey(null);
+                clearCompareHover();
               }}
               onDragOver={(e) => {
                 if (!onReorderTabs || !e.dataTransfer?.types.includes(AGY_DRAG_MIME)) return;
                 e.preventDefault();
-                setDragOverKey(tab.key);
+                if (dragOverKey !== tab.key) {
+                  setDragOverKey(tab.key);
+                  clearCompareHover();
+                  if (onCompareTabs && tab.kind === 'edit' && tab.absPath) {
+                    const targetKey = tab.key;
+                    compareTimerRef.current = window.setTimeout(() => {
+                      setCompareHoverKey(targetKey);
+                    }, 400);
+                  }
+                }
               }}
               onDragLeave={() => {
-                if (dragOverKey === tab.key) setDragOverKey(null);
+                if (dragOverKey === tab.key) {
+                  setDragOverKey(null);
+                  clearCompareHover();
+                }
               }}
               onDrop={(e) => {
+                const shouldCompare = compareHoverKey === tab.key;
                 setDragOverKey(null);
+                clearCompareHover();
                 if (!onReorderTabs) return;
                 const raw = e.dataTransfer?.getData(AGY_DRAG_MIME);
                 if (!raw) return;
                 try {
                   const data = JSON.parse(raw) as { source?: string; fromPane?: string; tab?: OpenEditorTab };
-                  if (data.source === 'tab' && data.fromPane === pane && data.tab && data.tab.key !== tab.key) {
+                  if (data.source === 'tab' && data.tab && data.tab.key !== tab.key) {
                     e.preventDefault();
                     e.stopPropagation();
-                    onReorderTabs(data.tab.key, tab.key);
+                    if (shouldCompare && onCompareTabs && data.tab.kind === 'edit' && tab.kind === 'edit' && data.tab.absPath && tab.absPath) {
+                      onCompareTabs(data.tab.absPath, tab.absPath);
+                      return;
+                    }
+                    if (data.fromPane === pane) {
+                      onReorderTabs(data.tab.key, tab.key);
+                    }
                   }
                 } catch {
                   // ignore

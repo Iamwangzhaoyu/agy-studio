@@ -16,6 +16,90 @@ export interface SidecarToolInvocationResponse {
 }
 
 /**
+ * Validate that a preview proxy target URL strictly points to local loopback (SSRF-safe).
+ */
+export function validateLoopbackPreviewUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inject <base href="..."> and a lightweight Click-to-Code element picker bridge into proxied local HTML.
+ */
+export function injectPreviewInspectorScript(html: string, baseOrigin: string): string {
+  const baseTag = `<base href="${baseOrigin.replace(/"/g, '')}/">`;
+  const script =
+    `<script>(function(){` +
+    `var on=false,ov=null;` +
+    `function mk(){if(ov)return ov;ov=document.createElement('div');` +
+    `ov.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #0a84ff;background:rgba(10,132,255,0.12);border-radius:4px;display:none;box-sizing:border-box;';` +
+    `document.documentElement.appendChild(ov);return ov;}` +
+    `function sel(el){if(!el||!el.tagName)return'';var s=el.tagName.toLowerCase();` +
+    `if(el.id)s+='#'+el.id;else if(el.className&&typeof el.className==='string'){` +
+    `var cs=el.className.trim().split(/\\s+/).slice(0,2).filter(Boolean);if(cs.length)s+='.'+cs.join('.');}return s;}` +
+    `window.addEventListener('message',function(e){if(e.data&&e.data.type==='agy-inspect-toggle'){on=!!e.data.enabled;if(!on&&ov)ov.style.display='none';}});` +
+    `document.addEventListener('mousemove',function(e){if(!on)return;var t=document.elementFromPoint(e.clientX,e.clientY);if(!t||t===ov)return;` +
+    `var r=t.getBoundingClientRect(),b=mk();b.style.display='block';b.style.left=r.left+'px';b.style.top=r.top+'px';b.style.width=r.width+'px';b.style.height=r.height+'px';},true);` +
+    `document.addEventListener('click',function(e){if(!on)return;e.preventDefault();e.stopPropagation();var t=e.target;` +
+    `if(!t||!t.getBoundingClientRect)return;var r=t.getBoundingClientRect(),cs=getComputedStyle(t);` +
+    `window.parent.postMessage({type:'agy-element-picked',payload:{tag:t.tagName.toLowerCase(),id:t.id||'',className:typeof t.className==='string'?t.className:'',` +
+    `text:(t.innerText||t.textContent||'').trim().slice(0,120),selector:sel(t),rect:{x:r.x,y:r.y,width:r.width,height:r.height},` +
+    `styles:{display:cs.display,color:cs.color,backgroundColor:cs.backgroundColor,fontSize:cs.fontSize,padding:cs.padding,margin:cs.margin,borderRadius:cs.borderRadius}}},'*');` +
+    `on=false;if(ov)ov.style.display='none';},true);` +
+    `})();</script>`;
+
+  const injection = `${baseTag}${script}`;
+  const headMatch = html.match(/<head[^>]*>/i);
+  if (headMatch && typeof headMatch.index === 'number') {
+    const idx = headMatch.index + headMatch[0].length;
+    return `${html.slice(0, idx)}${injection}${html.slice(idx)}`;
+  }
+  return `${injection}${html}`;
+}
+
+async function fetchLoopbackPreviewHtml(rawTarget: string): Promise<{ status: number; contentType: string; body: string }> {
+  const parsed = validateLoopbackPreviewUrl(rawTarget);
+  if (!parsed) {
+    return {
+      status: 400,
+      contentType: 'text/html; charset=utf-8',
+      body: '<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>仅支持本机 localhost / 127.0.0.1 实时预览</h3></body></html>',
+    };
+  }
+  try {
+    const resp = await fetch(parsed.toString(), {
+      headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+    });
+    const ct = resp.headers.get('content-type') || 'text/html; charset=utf-8';
+    const text = await resp.text();
+    if (ct.toLowerCase().includes('text/html')) {
+      return {
+        status: resp.status,
+        contentType: 'text/html; charset=utf-8',
+        body: injectPreviewInspectorScript(text, parsed.origin),
+      };
+    }
+    return { status: resp.status, contentType: ct, body: text };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      status: 502,
+      contentType: 'text/html; charset=utf-8',
+      body: `<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>无法连接本地开发服务器 (${parsed.origin})</h3><p style="color:#888">${msg}</p></body></html>`,
+    };
+  }
+}
+
+/**
  * Inject Antigravity Sidecar preload script and mode flag right after <head>.
  */
 export function renderSidecarHtml(rawHtml: string): string {
@@ -433,6 +517,16 @@ async function startSidecarEntry(): Promise<void> {
           }),
         'GET',
       );
+      app.api(
+        '/api/preview-proxy',
+        async (data) => {
+          const out = await fetchLoopbackPreviewHtml(String(data?.target || ''));
+          return sdk.Response
+            ? new sdk.Response(out.body, { contentType: out.contentType, status: out.status })
+            : out.body;
+        },
+        'GET',
+      );
       app.api('/api/health', () => ({ ok: true, mode: 'sidecar', version: '1.2.0' }), 'GET');
       await app.run();
       return;
@@ -452,6 +546,13 @@ async function startSidecarEntry(): Promise<void> {
     if (req.method === 'GET' && urlPath === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: true, mode: 'standalone', version: '1.2.0' }));
+      return;
+    }
+    if (req.method === 'GET' && urlPath === '/api/preview-proxy') {
+      void fetchLoopbackPreviewHtml(parsedUrl.searchParams.get('target') || '').then((out) => {
+        res.writeHead(out.status, { 'Content-Type': out.contentType });
+        res.end(out.body);
+      });
       return;
     }
     if (req.method === 'GET' && urlPath === '/api/events/poll') {

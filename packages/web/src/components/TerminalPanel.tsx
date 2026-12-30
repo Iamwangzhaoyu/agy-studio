@@ -136,6 +136,7 @@ interface Props {
   onAskAi?: (prompt: string) => void;
   onOpenFile?: (absPath: string, line?: number, col?: number) => void;
   onLatestErrorChange?: (err: { label: string; text: string } | null) => void;
+  onOpenPreviewUrl?: (url: string) => void;
   onCommandFinished: () => void;
   onHidePanel: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
@@ -201,6 +202,7 @@ function XtermPane({
   registerClear,
   registerTailReader,
   onErrorDetected,
+  onLocalUrlDetected,
   onFocus,
   onSplitSelf,
   onRestartSelf,
@@ -220,6 +222,7 @@ function XtermPane({
   registerClear: (sessionId: string, fn: (() => void) | null) => void;
   registerTailReader: (sessionId: string, fn: ((maxLines?: number) => string) | null) => void;
   onErrorDetected: (sessionId: string, hasError: boolean) => void;
+  onLocalUrlDetected?: (url: string) => void;
   onFocus: () => void;
   onSplitSelf?: () => void;
   onRestartSelf?: () => void;
@@ -712,8 +715,13 @@ function XtermPane({
             } else {
               pendingOutputRef.current.push(out);
             }
-            if (TERM_ERROR_RE.test(stripAnsiCodes(p.chunk))) {
+            const plainChunk = stripAnsiCodes(p.chunk);
+            if (TERM_ERROR_RE.test(plainChunk)) {
               onErrorDetected(pane.sessionId, true);
+            }
+            const urlMatch = plainChunk.match(/https?:\/\/(?:localhost|127\.0\.0\.1):(\d{2,5})(?:\/[^\s"'<>]*)?/i);
+            if (urlMatch && onLocalUrlDetected) {
+              onLocalUrlDetected(urlMatch[0].replace(/[.,;)]+$/, ''));
             }
           } else {
             idleTicks = Math.min(10, idleTicks + 1);
@@ -1013,6 +1021,7 @@ export function TerminalPanel({
   onAskAi,
   onOpenFile,
   onLatestErrorChange,
+  onOpenPreviewUrl,
   onCommandFinished,
   onHidePanel,
   onToast,
@@ -1025,6 +1034,7 @@ export function TerminalPanel({
   const [paneWeights, setPaneWeights] = useState<Record<string, Record<string, number>>>({});
   const [draggingPaneKey, setDraggingPaneKey] = useState<string | null>(null);
   const [errorSessions, setErrorSessions] = useState<Record<string, boolean>>({});
+  const [detectedLocalUrl, setDetectedLocalUrl] = useState<string | null>(null);
   const [selectionBySession, setSelectionBySession] = useState<Record<string, string>>({});
   const clearHandlersRef = useRef<Map<string, () => void>>(new Map());
   const tailReadersRef = useRef<Map<string, (maxLines?: number) => string>>(new Map());
@@ -1281,6 +1291,16 @@ export function TerminalPanel({
               <span style={{ fontSize: '11px', lineHeight: 1 }}>{maximized ? '⤡' : '⤢'}</span>
             </button>
           )}
+          {detectedLocalUrl && onOpenPreviewUrl && (
+            <button
+              type="button"
+              class="btn-secondary term-preview-pill"
+              data-tip={`在 AGY Studio 编辑区直接打开本地实时网页预览 (${detectedLocalUrl})`}
+              onClick={() => onOpenPreviewUrl(detectedLocalUrl)}
+            >
+              <span>预览 {detectedLocalUrl.replace(/^https?:\/\/(?:localhost|127\.0\.0\.1)/i, '')}</span>
+            </button>
+          )}
           <button
             class={`icon-btn ${showSideList ? 'active' : ''}`}
             data-tip="显示 / 隐藏右侧终端会话树"
@@ -1447,6 +1467,7 @@ export function TerminalPanel({
                         registerClear={registerClear}
                         registerTailReader={registerTailReader}
                         onErrorDetected={handleErrorDetected}
+                        onLocalUrlDetected={(u) => setDetectedLocalUrl(u)}
                         onFocus={() => onFocusPane(group.id, pane.sessionId)}
                         onSplitSelf={() => onSplitTerminal(group.id, pane.cwd)}
                         onRestartSelf={onRestartPane ? () => onRestartPane(group.id, pane.sessionId) : undefined}
