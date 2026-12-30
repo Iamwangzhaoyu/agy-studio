@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { EditorDiagnostic } from '@shared/types';
 import { bridge, copyToClipboard, type OutputLogEntry } from '../api';
+import { AlertTriangleIcon, SparklesIcon } from './Icons';
 
 export type BottomTab = 'terminal' | 'problems' | 'output';
 
@@ -155,7 +156,7 @@ export function ProblemsPanel({
       <div class="bottom-subpanel-toolbar">
         <span class="bottom-subpanel-stats">
           <span style={{ color: 'var(--danger)' }}>✖ {errorCount}</span>
-          <span style={{ color: 'var(--warning)', marginLeft: '8px' }}>⚠ {warnCount}</span>
+          <span style={{ color: 'var(--warning)', marginLeft: '8px', display: 'inline-flex', alignItems: 'center', gap: '3px' }}><AlertTriangleIcon size={11} /> {warnCount}</span>
           <span style={{ opacity: 0.6, marginLeft: '8px', fontSize: '10.5px' }}>
             编辑器内按 F8 / ⇧F8 跳错
           </span>
@@ -191,7 +192,7 @@ export function ProblemsPanel({
                     void sendDiagnosticsToAI(`file:${g.absPath}`, g.absPath, g.relPath, g.diagnostics);
                   }}
                 >
-                  🤖 发给 AI 修复
+                  <SparklesIcon size={11} /> 发给 AI 修复
                 </button>
               </div>
               {g.diagnostics.map((d, idx) => {
@@ -203,7 +204,7 @@ export function ProblemsPanel({
                     onClick={() => onJumpToProblem(g.absPath, d.line, d.col || 1)}
                   >
                     <span class={`problem-sev ${d.severity}`}>
-                      {d.severity === 'error' ? '✖' : '⚠'}
+                      {d.severity === 'error' ? '✖' : <AlertTriangleIcon size={11} />}
                     </span>
                     <span class="problem-msg">{d.message}</span>
                     {d.source && <span class="problem-src">{d.source}</span>}
@@ -220,7 +221,7 @@ export function ProblemsPanel({
                         void sendDiagnosticsToAI(rowKey, g.absPath, g.relPath, [d]);
                       }}
                     >
-                      🤖
+                      <SparklesIcon size={11} />
                     </button>
                   </div>
                 );

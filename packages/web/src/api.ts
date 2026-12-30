@@ -4,6 +4,36 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import type { OpenToolResult } from '@shared/types';
 
+export interface SidecarHostApi {
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  getWorkspaceUris?: () => Promise<string[]>;
+  onWorkspaceChange?: (cb: (uris: string[]) => void) => (() => void) | void;
+  agent?: {
+    sendMessage?: (text: string) => Promise<unknown>;
+    startConversation?: (text: string) => Promise<unknown>;
+  };
+  ui?: {
+    toggleAuxPane?: (opts: { tabType: string; uri: string }) => Promise<unknown>;
+    addArtifactComment?: (opts: {
+      id: string;
+      uri?: string;
+      comment: string;
+      selection?: string;
+      pageTitle?: string;
+    }) => Promise<unknown>;
+    removeArtifactComment?: (id: string) => Promise<unknown>;
+    onArtifactCommentRemoved?: (cb: (id: string) => void) => (() => void) | void;
+    setTabTitle?: (title: string | null) => Promise<unknown> | void;
+  };
+}
+
+declare global {
+  interface Window {
+    sidecar?: SidecarHostApi;
+    __AGY_SIDECAR_MODE__?: boolean;
+  }
+}
+
 export interface HostCapabilitiesSummary {
   canCallServer: boolean;
   canUpdateContext: boolean;
@@ -71,6 +101,54 @@ const DEDUPE_READ_TOOLS = new Set([
   'agy_fs_npm_deps',
 ]);
 
+export function fileUriToLocalPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('file://')) return trimmed;
+  let rest = trimmed.slice('file://'.length);
+  if (rest.startsWith('localhost/')) {
+    rest = rest.slice('localhost'.length);
+  }
+  try {
+    rest = decodeURIComponent(rest);
+  } catch {
+    // Keep raw if malformed percent-encoding
+  }
+  // Windows drive letter URI: /C:/Users/... -> C:/Users/...
+  if (/^\/[A-Za-z]:\//.test(rest)) {
+    return rest.slice(1);
+  }
+  return rest;
+}
+
+export function detectThemeFromCssColor(color: string | undefined): 'dark' | 'light' | null {
+  if (!color) return null;
+  const c = color.trim().toLowerCase();
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  const hexMatch = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hexMatch) {
+    const h = hexMatch[1];
+    if (h.length === 3) {
+      r = parseInt(h[0] + h[0], 16);
+      g = parseInt(h[1] + h[1], 16);
+      b = parseInt(h[2] + h[2], 16);
+    } else {
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    }
+  } else {
+    const rgbMatch = c.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+    if (!rgbMatch) return null;
+    r = Number(rgbMatch[1]);
+    g = Number(rgbMatch[2]);
+    b = Number(rgbMatch[3]);
+  }
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.52 ? 'light' : 'dark';
+}
+
 export function isImeComposing(
   e: { isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number } },
 ): boolean {
@@ -84,6 +162,7 @@ export function isImeComposing(
 
 class AgyBridge {
   private app: App | null = null;
+  private mode: 'sidecar' | 'mcp' | 'none' = 'none';
   private connected = false;
   private initPromise: Promise<void> | null = null;
   private toolResultListeners = new Set<ToolResultHandler>();
@@ -98,12 +177,17 @@ class AgyBridge {
   private dedupeMap = new Map<string, Promise<unknown>>();
   private workspaceListeners = new Set<(ws: string) => void>();
   private lastDetectedWorkspace: string | undefined;
+  private sidecarThemeBound = false;
   public capabilities: HostCapabilitiesSummary = {
     canCallServer: false,
     canUpdateContext: false,
     canSendMessage: false,
     theme: 'dark',
   };
+
+  getMode(): 'sidecar' | 'mcp' | 'none' {
+    return this.mode;
+  }
 
   getBootElapsedMs(): number {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -115,26 +199,26 @@ class AgyBridge {
     const ctx = raw as Record<string, unknown>;
     for (const key of ['workspacePath', 'workspaceUri', 'workspaceRoot', 'cwd', 'rootUri', 'projectPath']) {
       const v = ctx[key];
-      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'string' && v.trim()) return fileUriToLocalPath(v);
     }
     const nested = ctx.workspace;
     if (nested && typeof nested === 'object') {
       const obj = nested as Record<string, unknown>;
       for (const k of ['path', 'uri', 'rootPath']) {
         const v = obj[k];
-        if (typeof v === 'string' && v.trim()) return v.trim();
+        if (typeof v === 'string' && v.trim()) return fileUriToLocalPath(v);
       }
     }
     for (const arrKey of ['workspaceFolders', 'roots', 'workspaceUris']) {
       const arr = ctx[arrKey];
       if (!Array.isArray(arr) || arr.length === 0) continue;
       const first = arr[0];
-      if (typeof first === 'string' && first.trim()) return first.trim();
+      if (typeof first === 'string' && first.trim()) return fileUriToLocalPath(first);
       if (first && typeof first === 'object') {
         const rec = first as Record<string, unknown>;
         for (const k of ['uri', 'path', 'rootPath']) {
           const v = rec[k];
-          if (typeof v === 'string' && v.trim()) return v.trim();
+          if (typeof v === 'string' && v.trim()) return fileUriToLocalPath(v);
         }
       }
     }
@@ -142,7 +226,10 @@ class AgyBridge {
   }
 
   getDetectedHostWorkspace(): string | undefined {
-    return this.extractWorkspaceFromContext(this.app?.getHostContext());
+    if (this.mode === 'sidecar') {
+      return this.lastDetectedWorkspace;
+    }
+    return this.extractWorkspaceFromContext(this.app?.getHostContext()) || this.lastDetectedWorkspace;
   }
 
   onHostWorkspaceChange(cb: (ws: string) => void): () => void {
@@ -169,7 +256,94 @@ class AgyBridge {
     return this.initPromise;
   }
 
+  private handleSidecarWorkspaceUris(uris: unknown): void {
+    if (!Array.isArray(uris) || uris.length === 0) return;
+    const first = uris.find((u): u is string => typeof u === 'string' && u.trim().length > 0);
+    if (!first) return;
+    const localPath = fileUriToLocalPath(first);
+    if (localPath && localPath !== this.lastDetectedWorkspace) {
+      this.lastDetectedWorkspace = localPath;
+      for (const fn of this.workspaceListeners) fn(localPath);
+    }
+  }
+
   private async doInit(): Promise<void> {
+    const isSidecar =
+      typeof window !== 'undefined' &&
+      Boolean(window.sidecar || window.__AGY_SIDECAR_MODE__);
+
+    if (isSidecar) {
+      this.mode = 'sidecar';
+      this.connected = true;
+      const computedBg =
+        typeof document !== 'undefined'
+          ? getComputedStyle(document.documentElement).getPropertyValue('--background')
+          : '';
+      const initialTheme =
+        detectThemeFromCssColor(computedBg) ||
+        (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches
+          ? 'light'
+          : 'dark');
+      this.capabilities = {
+        canCallServer: true,
+        canUpdateContext: true,
+        canSendMessage: true,
+        theme: initialTheme,
+      };
+      this.emitStage('Sidecar 原生通道已就绪，正在加载工作区...', 76, 2);
+
+      if (!this.sidecarThemeBound && typeof window !== 'undefined') {
+        this.sidecarThemeBound = true;
+        window.addEventListener('message', (ev: MessageEvent) => {
+          const data = ev.data as {
+            type?: string;
+            cssVariables?: Record<string, string>;
+            payload?: { cssVariables?: Record<string, string> };
+          } | null;
+          if (!data || data.type !== 'theme-change') return;
+          const vars = data.payload?.cssVariables || data.cssVariables;
+          if (vars && typeof vars === 'object') {
+            for (const [k, v] of Object.entries(vars)) {
+              if (k.startsWith('--') && typeof v === 'string') {
+                document.documentElement.style.setProperty(k, v);
+              }
+            }
+            const nextTheme = detectThemeFromCssColor(vars['--background']);
+            if (nextTheme && nextTheme !== this.capabilities.theme) {
+              this.capabilities.theme = nextTheme;
+              for (const fn of this.themeListeners) fn(nextTheme);
+            }
+          }
+        });
+      }
+
+      const sc = window.sidecar;
+      try {
+        sc?.onWorkspaceChange?.((uris) => this.handleSidecarWorkspaceUris(uris));
+      } catch {
+        // ignore
+      }
+      try {
+        sc?.ui?.onArtifactCommentRemoved?.((removedId) => {
+          this.contextPills = this.contextPills.filter((p) => p.id !== removedId);
+        });
+      } catch {
+        // ignore
+      }
+      if (sc?.getWorkspaceUris) {
+        try {
+          const uris = await Promise.race([
+            sc.getWorkspaceUris(),
+            new Promise<string[]>((resolve) => setTimeout(() => resolve([]), 200)),
+          ]);
+          this.handleSidecarWorkspaceUris(uris);
+        } catch {
+          // Non-blocking startup
+        }
+      }
+      return;
+    }
+
     this.emitStage('引擎已就绪，正在连接 Antigravity 宿主...', 42, 1);
     // Disable autoResize & webMcpBridge to avoid layout thrashing and extra startup probing
     const app = new App(
@@ -212,6 +386,7 @@ class AgyBridge {
 
     try {
       await app.connect();
+      this.mode = 'mcp';
       this.connected = true;
       this.emitStage('已连接宿主，正在探测当前项目与文件树...', 72, 2);
       const ctx = app.getHostContext();
@@ -228,6 +403,7 @@ class AgyBridge {
       this.capabilities.canSendMessage = Boolean(caps?.message);
     } catch {
       // Standalone browser preview fallback
+      this.mode = 'none';
       this.connected = false;
     }
   }
@@ -320,8 +496,8 @@ class AgyBridge {
     name: string,
     args: Record<string, unknown> = {},
   ): Promise<T> {
-    if (!this.app || !this.connected) {
-      throw new Error(`MCP App host not connected (tried to call ${name})`);
+    if (!this.connected || (this.mode === 'mcp' && !this.app)) {
+      throw new Error(`AGY Studio host not connected (tried to call ${name})`);
     }
 
     const dedupeKey = DEDUPE_READ_TOOLS.has(name) ? `${name}:${JSON.stringify(args)}` : null;
@@ -335,6 +511,36 @@ class AgyBridge {
       await this.acquireSlot(isTermPoll);
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
+        if (this.mode === 'sidecar') {
+          const fetchFn = window.sidecar?.fetch
+            ? window.sidecar.fetch.bind(window.sidecar)
+            : window.fetch.bind(window);
+          const resp = await Promise.race([
+            fetchFn('/api/tool', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name, args }),
+            }),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(new Error(`工具 ${name} 响应超时（${Math.round(timeoutMs / 1000)}s），请重试`));
+              }, timeoutMs);
+            }),
+          ]);
+          const payload = (await resp.json()) as { ok?: boolean; result?: T; error?: string };
+          if (!resp.ok || !payload?.ok) {
+            const msg = payload?.error || `Tool ${name} failed (HTTP ${resp.status})`;
+            if (name !== 'agy_poll_rev' && name !== 'agy_term_poll') {
+              this.addOutputLog('error', name, msg);
+            }
+            throw new Error(msg);
+          }
+          if (KEY_OP_TOOLS.has(name)) {
+            this.addOutputLog('info', name, 'ok');
+          }
+          return (payload.result ?? {}) as T;
+        }
+
         const res = await Promise.race([
           this.app!.callServerTool({ name, arguments: args }),
           new Promise<never>((_, reject) => {
@@ -377,15 +583,30 @@ class AgyBridge {
     return task;
   }
 
-  private contextPills: Array<{ label: string; text: string }> = [];
+  private contextPills: Array<{ id: string; label: string; text: string }> = [];
+  private pillSeq = 0;
 
   getContextPills(): Array<{ label: string; text: string }> {
-    return this.contextPills.slice();
+    return this.contextPills.map(({ label, text }) => ({ label, text }));
   }
 
-  private async syncContextPills(): Promise<'attached' | 'copied'> {
+  private async syncContextPills(latestPill?: { id: string; label: string; text: string }): Promise<'attached' | 'copied'> {
     const combined = this.contextPills.map((p) => p.text).join('\n\n');
-    if (this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.addArtifactComment && latestPill) {
+      try {
+        await window.sidecar.ui.addArtifactComment({
+          id: latestPill.id,
+          uri: `agy-studio://context/${encodeURIComponent(latestPill.id)}`,
+          comment: latestPill.text,
+          selection: latestPill.label,
+          pageTitle: 'AGY Studio',
+        });
+        return 'attached';
+      } catch {
+        // Fallback to clipboard below
+      }
+    }
+    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({
           content: this.contextPills.map((p) => ({
@@ -405,15 +626,32 @@ class AgyBridge {
 
   async attachContextPill(label: string, text: string): Promise<'attached' | 'copied'> {
     const idx = this.contextPills.findIndex((p) => p.label === label);
-    if (idx >= 0) this.contextPills[idx] = { label, text };
-    else this.contextPills.push({ label, text });
+    let item: { id: string; label: string; text: string };
+    if (idx >= 0) {
+      item = { ...this.contextPills[idx], label, text };
+      this.contextPills[idx] = item;
+    } else {
+      item = { id: `agy_pill_${++this.pillSeq}_${Date.now()}`, label, text };
+      this.contextPills.push(item);
+    }
     if (this.contextPills.length > 12) this.contextPills.shift();
-    return this.syncContextPills();
+    return this.syncContextPills(item);
   }
 
   async removeContextPill(label: string): Promise<void> {
+    const removed = this.contextPills.filter((p) => p.label === label);
     this.contextPills = this.contextPills.filter((p) => p.label !== label);
-    if (this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.removeArtifactComment) {
+      for (const item of removed) {
+        try {
+          await window.sidecar.ui.removeArtifactComment(item.id);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({
           content: this.contextPills.map((p) => ({
@@ -429,8 +667,19 @@ class AgyBridge {
   }
 
   async clearContextPills(): Promise<void> {
+    const prev = this.contextPills.slice();
     this.contextPills = [];
-    if (this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.removeArtifactComment) {
+      for (const item of prev) {
+        try {
+          await window.sidecar.ui.removeArtifactComment(item.id);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({ content: [] });
       } catch {
@@ -440,7 +689,20 @@ class AgyBridge {
   }
 
   async sendMessageToAI(text: string, targetNew = false): Promise<'sent' | 'copied'> {
-    if (this.app && this.connected && this.capabilities.canSendMessage) {
+    if (this.mode === 'sidecar' && window.sidecar?.agent) {
+      try {
+        const fn = targetNew
+          ? window.sidecar.agent.startConversation || window.sidecar.agent.sendMessage
+          : window.sidecar.agent.sendMessage;
+        if (fn) {
+          await fn(text);
+          return 'sent';
+        }
+      } catch {
+        // Fallback to clipboard below
+      }
+    }
+    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canSendMessage) {
       try {
         const params: Record<string, unknown> = {
           role: 'user',
@@ -462,10 +724,18 @@ class AgyBridge {
   }
 
   async openInNativeFileView(absPath: string): Promise<boolean> {
+    const normalized = absPath.startsWith('/') ? absPath : `/${absPath.replace(/\\/g, '/')}`;
+    const uri = `file://${encodeURI(normalized)}`;
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.toggleAuxPane) {
+      try {
+        await window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri });
+        return true;
+      } catch {
+        return false;
+      }
+    }
     if (!this.app || !this.connected) return false;
     try {
-      const normalized = absPath.startsWith('/') ? absPath : `/${absPath.replace(/\\/g, '/')}`;
-      const uri = `file://${encodeURI(normalized)}`;
       const res = await this.app.request(
         {
           method: 'com.google.antigravity/toggle-aux-pane',
@@ -476,6 +746,16 @@ class AgyBridge {
       return !(res as { isError?: boolean })?.isError;
     } catch {
       return false;
+    }
+  }
+
+  setHostTabTitle(title: string | null): void {
+    if (this.mode === 'sidecar') {
+      try {
+        void window.sidecar?.ui?.setTabTitle?.(title);
+      } catch {
+        // ignore
+      }
     }
   }
 }

@@ -82,7 +82,7 @@ import { extractMarkdownToc, renderMarkdownSafe, type MarkdownTocItem } from '..
 import { fmtShortcut } from '../utils/platform';
 import { parseCsvRfc4180, type CsvParseResult } from '../utils/universalFilePreview';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { CopyIcon, DiffIcon, ExternalIcon, FormatIcon, SparklesIcon, XIcon } from './Icons';
+import { AlertTriangleIcon, BookmarkIcon, CopyIcon, DiffIcon, ExternalIcon, EyeIcon, FileIcon, FolderIcon, FormatIcon, LockIcon, SparklesIcon, TreeViewIcon, XIcon } from './Icons';
 import { JsonTreeView } from './JsonTreeView';
 
 const editorViewStateMap = new Map<string, { scrollTop: number; scrollLeft: number; anchor: number; head: number }>();
@@ -2800,7 +2800,7 @@ export function CodeEditor({
               }}
             >
               {diagCount.errors > 0 && <span style={{ color: 'var(--danger)' }}>✖ {diagCount.errors}</span>}
-              {diagCount.warnings > 0 && <span style={{ color: 'var(--warning)' }}>⚠ {diagCount.warnings}</span>}
+              {diagCount.warnings > 0 && <span style={{ color: 'var(--warning)', display: 'inline-flex', alignItems: 'center', gap: '2px' }}><AlertTriangleIcon size={11} /> {diagCount.warnings}</span>}
             </span>
           )}
         </div>
@@ -2812,7 +2812,7 @@ export function CodeEditor({
               data-tip={`当前行有诊断建议，点击或按 ${fmtShortcut('⌘.')} 快速修复 / 自动导入`}
               onClick={() => void openQuickFixAtCursor(viewRef.current)}
             >
-              💡 修复
+              <SparklesIcon size={11} /> 修复
             </button>
           )}
           {bookmarkedLines.length > 0 && (
@@ -2826,7 +2826,7 @@ export function CodeEditor({
                 setBookmarkMenuPos({ x: Math.max(8, rect.left), y: Math.max(36, rect.bottom + 4) });
               }}
             >
-              🔖 {bookmarkedLines.length}
+              <BookmarkIcon size={11} /> {bookmarkedLines.length}
             </button>
           )}
           {!fileInfo?.isBinary && !fileInfo?.tooLarge && dirty && (
@@ -2983,8 +2983,9 @@ export function CodeEditor({
       {/* Non-UTF-8 Encoding Protection Banner */}
       {fileInfo.encodingWarning && !encodingUnlocked && (
         <div class="inline-banner warning">
-          <span>
-            ⚠️ 检测到 {fileInfo.detectedEncoding === 'utf-16le' ? 'UTF-16 LE' : fileInfo.detectedEncoding === 'utf-16be' ? 'UTF-16 BE' : '非 UTF-8'} 编码，已锁定只读以防覆盖乱码
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+            <AlertTriangleIcon size={13} />
+            <span>检测到 {fileInfo.detectedEncoding === 'utf-16le' ? 'UTF-16 LE' : fileInfo.detectedEncoding === 'utf-16be' ? 'UTF-16 BE' : '非 UTF-8'} 编码，已锁定只读以防覆盖乱码</span>
           </span>
           <button
             class="btn-secondary"
@@ -3006,7 +3007,7 @@ export function CodeEditor({
       {/* Disk Read-Only Permission Banner */}
       {fileInfo.readOnlyDisk && !readOnlyUnlocked && (
         <div class="inline-banner warning">
-          <span>🔒 只读文件（磁盘无写权限）：已锁定防误改</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><LockIcon size={12} /> 只读文件（磁盘无写权限）：已锁定防误改</span>
           <button class="btn-secondary" onClick={() => setReadOnlyUnlocked(true)}>
             尝试解锁
           </button>
@@ -3522,7 +3523,7 @@ export function CodeEditor({
                     void openQuickFixAtCursor(viewRef.current);
                   }}
                 >
-                  <span style={{ width: '13px', textAlign: 'center' }}>💡</span>
+                  <SparklesIcon size={13} />
                   <span>快速修复 / 自动导入 ({fmtShortcut('⌘.')})</span>
                 </button>
                 <button
@@ -3532,7 +3533,7 @@ export function CodeEditor({
                     void openInlinePeekAtCursor(viewRef.current);
                   }}
                 >
-                  <span style={{ width: '13px', textAlign: 'center' }}>👁</span>
+                  <EyeIcon size={13} />
                   <span>原地预览定义 (⌥F12)</span>
                 </button>
                 {onGotoImplementation && (
@@ -3576,7 +3577,7 @@ export function CodeEditor({
                     void openCallHierarchyAtCursor('incoming');
                   }}
                 >
-                  <span style={{ width: '13px', textAlign: 'center' }}>🌳</span>
+                  <TreeViewIcon size={13} />
                   <span>查看调用层级 (Call Hierarchy)</span>
                 </button>
                 <button
@@ -3598,7 +3599,7 @@ export function CodeEditor({
                 if (viewRef.current) setBookmarkedLines(toggleBookmarkAtLine(viewRef.current));
               }}
             >
-              <span style={{ width: '13px', textAlign: 'center' }}>🔖</span>
+              <BookmarkIcon size={13} />
               <span>切换当前行书签 (⌥⌘K)</span>
             </button>
             {(onGotoDefinition || onFindReferences) && <div class="context-menu-sep" />}
@@ -4029,7 +4030,7 @@ export function CodeEditor({
                         setJsonTreeMode((v) => !v);
                       }}
                     >
-                      <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>🌲</span>
+                      <TreeViewIcon size={13} />
                       <span>{jsonTreeMode ? '返回 JSON 源码编辑' : '交互式 JSON 树状视图'}</span>
                     </button>
                     <button
@@ -4052,7 +4053,7 @@ export function CodeEditor({
                       setImgPreviewMode(!imgPreviewMode);
                     }}
                   >
-                    <span style={{ width: '13px', textAlign: 'center', fontSize: '10px' }}>🖼</span>
+                    <EyeIcon size={13} />
                     <span>{imgPreviewMode ? t(locale, 'viewSource') : t(locale, 'viewPreviewTip')}</span>
                   </button>
                 )}
@@ -4208,7 +4209,7 @@ export function CodeEditor({
                     if (!item.isDir) onOpenSiblingFile?.(item.absPath);
                   }}
                 >
-                  <span>{item.isDir ? '📁' : '📄'}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center' }}>{item.isDir ? <FolderIcon size={13} /> : <FileIcon name={item.name} size={13} />}</span>
                   <span>{item.name}</span>
                 </button>
               ))

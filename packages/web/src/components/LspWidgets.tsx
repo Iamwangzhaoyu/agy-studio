@@ -8,10 +8,10 @@ import type {
   LspCodeActionItem,
 } from '@shared/types';
 import { bridge, isImeComposing } from '../api';
-import { XIcon } from './Icons';
+import { EyeIcon, SparklesIcon, TreeViewIcon, XIcon } from './Icons';
 
 // =========================================================================
-// 1. Quick Fix / Code Actions Popover (⌘. / 💡)
+// 1. Quick Fix / Code Actions Popover (⌘.)
 // =========================================================================
 
 interface QuickFixMenuProps {
@@ -89,7 +89,7 @@ export function QuickFixMenu({
       onClick={(e) => e.stopPropagation()}
     >
       <div class="lsp-qf-header">
-        <span>💡 {zh ? '快速修复与代码操作 (⌘.)' : 'Quick Fix & Code Actions'}</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><SparklesIcon size={12} /> {zh ? '快速修复与代码操作 (⌘.)' : 'Quick Fix & Code Actions'}</span>
         <button type="button" class="tab-icon-btn" onClick={onClose}>
           <XIcon size={11} />
         </button>
@@ -210,8 +210,8 @@ export function InlinePeekDrawer({
   return (
     <div class="inline-peek-drawer" onClick={(e) => e.stopPropagation()}>
       <div class="inline-peek-header">
-        <span class="inline-peek-title">
-          👁 {title} · {locations.length} {zh ? '处位置' : 'locations'}
+        <span class="inline-peek-title" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+          <EyeIcon size={12} /> {title} · {locations.length} {zh ? '处位置' : 'locations'}
         </span>
         {active && (
           <span class="inline-peek-path" title={active.absPath}>
@@ -324,7 +324,7 @@ export function CallHierarchyModal({
       <div class="modal-box call-hierarchy-modal" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>🌳 {zh ? '调用层级 (Call Hierarchy)' : 'Call Hierarchy'}</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><TreeViewIcon size={13} /> {zh ? '调用层级 (Call Hierarchy)' : 'Call Hierarchy'}</span>
             {data?.root?.name && <span class="kbd">{data.root.name}</span>}
           </div>
           <button type="button" class="icon-btn" onClick={onClose}>

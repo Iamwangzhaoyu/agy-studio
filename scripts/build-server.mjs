@@ -5,6 +5,14 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
+const sharedBanner = {
+  js: [
+    '#!/usr/bin/env node',
+    'import { createRequire as __createRequire } from "node:module";',
+    'const require = __createRequire(import.meta.url);',
+  ].join('\n'),
+};
+
 await build({
   entryPoints: [path.join(rootDir, 'packages/server/index.ts')],
   bundle: true,
@@ -17,13 +25,25 @@ await build({
   alias: {
     '@shared': path.join(rootDir, 'packages/shared'),
   },
-  banner: {
-    js: [
-      '#!/usr/bin/env node',
-      'import { createRequire as __createRequire } from "node:module";',
-      'const require = __createRequire(import.meta.url);',
-    ].join('\n'),
-  },
+  banner: sharedBanner,
 });
 
 console.log('[agy-studio] Built dist/server.mjs');
+
+await build({
+  entryPoints: [path.join(rootDir, 'packages/server/sidecar.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  outfile: path.join(rootDir, 'dist/sidecar.mjs'),
+  sourcemap: false,
+  minify: false,
+  external: ['sidecar_sdk'],
+  alias: {
+    '@shared': path.join(rootDir, 'packages/shared'),
+  },
+  banner: sharedBanner,
+});
+
+console.log('[agy-studio] Built dist/sidecar.mjs');

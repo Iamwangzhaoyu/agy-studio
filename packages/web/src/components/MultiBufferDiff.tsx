@@ -14,6 +14,21 @@ import { ChevronIcon, RefreshIcon, SparklesIcon } from './Icons';
 
 export type MultiBufferMode = 'last-turn' | 'all-ai' | 'working';
 
+/** Format a raw unified diff hunk header into a concise human-readable title */
+export function formatReadableHunkTitle(hunk: Pick<DiffHunk, 'header' | 'newStart' | 'lines'>): string {
+  let added = 0;
+  let deleted = 0;
+  for (const ln of hunk.lines || []) {
+    if (ln.startsWith('+') && !ln.startsWith('+++')) added++;
+    else if (ln.startsWith('-') && !ln.startsWith('---')) deleted++;
+  }
+  const lineNo = Math.max(1, hunk.newStart || 1);
+  const ctxMatch = (hunk.header || '').match(/@@[^@]+@@\s*(.+)$/);
+  const ctx = ctxMatch?.[1]?.trim();
+  const base = `第 ${lineNo} 行 · +${added} / -${deleted}`;
+  return ctx ? `${base} · ${ctx.slice(0, 48)}` : base;
+}
+
 export function filterLastTurnAiItems(aiItems: AgentActivityItem[]): AgentActivityItem[] {
   const edits = aiItems.filter((it) => it.action !== 'read');
   if (edits.length === 0) return [];
@@ -531,7 +546,7 @@ export function MultiBufferDiff({
     const nextId = hunkReviewSummary.allIds.find((id) => !setToUse.has(id));
     if (!nextId) {
       if (hunkReviewSummary.total > 0) {
-        onToast(`🎉 全部 ${hunkReviewSummary.total} 个变更块已审阅完成！`, 'success');
+        onToast(`全部 ${hunkReviewSummary.total} 个变更块已审阅完成`, 'success');
       }
       return;
     }
@@ -743,16 +758,16 @@ export function MultiBufferDiff({
                         return (
                         <div key={h.index} data-mb-hunk-id={hunkId} class={`mb-hunk ${isAccepted ? 'accepted' : ''}`}>
                           <div class="mb-hunk-header">
-                            <span class="mb-hunk-range">
+                            <span class="mb-hunk-range" title={h.header}>
                               {isAccepted && <span style={{ color: 'var(--success)', marginRight: '5px' }}>✓</span>}
-                              {h.header}
+                              {formatReadableHunkTitle(h)}
                             </span>
                             <div class="mb-hunk-actions">
                               <button
                                 class={`mb-accept-btn ${isAccepted ? 'done' : ''}`}
                                 onClick={() => handleAcceptHunk(f, h.index)}
                               >
-                                {isAccepted ? '✓ 已保留' : '✓ 保留'}
+                                {isAccepted ? '已保留 ✓' : '保留 ✓'}
                               </button>
                               {f.repoPath && (
                                 f.stagedOnly ? (
@@ -777,11 +792,18 @@ export function MultiBufferDiff({
                                       style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
                                       onClick={() => void handleHunkAction(f, h.index, 'revert')}
                                     >
-                                      ✕ 撤回
+                                      还原此块
                                     </button>
                                   </>
                                 )
                               )}
+                              <button
+                                class="btn-secondary"
+                                style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
+                                onClick={() => onOpenFile(f.absPath, f.repoPath)}
+                              >
+                                打开源码
+                              </button>
                               <button
                                 class="btn-secondary"
                                 style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}

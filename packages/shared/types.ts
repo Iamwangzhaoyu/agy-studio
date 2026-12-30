@@ -1,4 +1,4 @@
-export type ActivityTab = 'files' | 'changes' | 'search';
+export type ActivityTab = 'files' | 'changes' | 'search' | 'ai';
 export type Locale = 'zh-CN' | 'en-US';
 export type ThemeMode = 'auto' | 'dark' | 'light';
 export type SyntaxThemeId =

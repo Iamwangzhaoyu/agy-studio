@@ -1,7 +1,7 @@
 import type { JSX } from 'preact';
 import type { GitChangedFile, Locale, ProjectSnapshot, ProjectTabConfig } from '@shared/types';
 import { fmtShortcut } from '../utils/platform';
-import { FileIcon } from './Icons';
+import { CheckIcon, DiffIcon, FileIcon, SearchNavIcon } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -107,14 +107,14 @@ export function EmptyWorkspaceDashboard({
             </div>
           </button>
           <button type="button" class="dash-action-card" onClick={onOpenSearch}>
-            <span class="dash-action-icon">🔍</span>
+            <span class="dash-action-icon"><SearchNavIcon size={15} /></span>
             <div class="dash-action-text">
               <strong>{zh ? '跨仓全局搜索' : 'Global Search'}</strong>
               <span>{fmtShortcut('⌘⇧F')}</span>
             </div>
           </button>
           <button type="button" class="dash-action-card" onClick={onOpenMultiBuffer}>
-            <span class="dash-action-icon">🌊</span>
+            <span class="dash-action-icon"><DiffIcon size={15} /></span>
             <div class="dash-action-text">
               <strong>{zh ? '瀑布流审查变更' : 'MultiBuffer Diff'}</strong>
               <span>{changedItems.length} {zh ? '个文件' : 'files'}</span>
@@ -161,8 +161,9 @@ export function EmptyWorkspaceDashboard({
               <span class="dash-panel-count">{changedItems.length}</span>
             </div>
             {changedItems.length === 0 ? (
-              <div class="dash-panel-empty">
-                {zh ? '✨ 工作区干净，暂无未提交修改' : '✨ Working tree is clean'}
+              <div class="dash-panel-empty" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                <CheckIcon size={13} />
+                <span>{zh ? '工作区干净，暂无未提交修改' : 'Working tree is clean'}</span>
               </div>
             ) : (
               <div class="dash-list">

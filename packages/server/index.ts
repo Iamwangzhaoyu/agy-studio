@@ -8,7 +8,11 @@ import { GitEngine } from './git-engine';
 import { HistoryEngine } from './history-engine';
 import { LspEngine, type LspEngineOptions } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
-import { registerAgyStudioCapabilities, type ServerServices } from './register-tools';
+import {
+  registerAgyStudioCapabilities,
+  type RegisteredToolHandler,
+  type ServerServices,
+} from './register-tools';
 import { StateStore } from './state';
 import { TerminalEngine } from './terminal-engine';
 
@@ -21,6 +25,7 @@ export interface CreateServerOptions {
 export function createAgyStudioServer(options: CreateServerOptions = {}): {
   mcp: McpServer;
   services: ServerServices;
+  toolHandlers: Map<string, RegisteredToolHandler>;
 } {
   const effectiveDataDir =
     options.dataDir || path.join(os.homedir(), '.gemini', 'agy-studio-data');
@@ -47,8 +52,8 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
   );
 
   const services: ServerServices = { state, queue, git, fs, terminal, lsp, watcher, history };
-  registerAgyStudioCapabilities(mcp, services, options.htmlPath);
-  return { mcp, services };
+  const toolHandlers = registerAgyStudioCapabilities(mcp, services, options.htmlPath);
+  return { mcp, services, toolHandlers };
 }
 
 function parseDataDirArg(argv: string[]): string | undefined {

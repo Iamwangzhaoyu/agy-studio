@@ -656,3 +656,63 @@ export function CollapseFoldersIcon({ size = 13 }: IconProps): JSX.Element {
     </svg>
   );
 }
+
+export function AlertTriangleIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <path d="M8 2.2 14 13.2H2L8 2.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+      <path d="M8 6.2v3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+      <circle cx="8" cy="11.3" r="0.8" fill="currentColor" />
+    </svg>
+  );
+}
+
+export function BookmarkIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <path d="M4.2 2.4h7.6a.8.8 0 0 1 .8.8v10.4L8 10.8l-4.6 2.8V3.2a.8.8 0 0 1 .8-.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+export function LockIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <rect x="3.2" y="7.2" width="9.6" height="6.4" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+      <path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+    </svg>
+  );
+}
+
+export function PaperclipIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <path d="M10.8 5.2 6.1 9.9a1.8 1.8 0 0 0 2.5 2.5l5-5a3.2 3.2 0 1 0-4.5-4.5l-5.2 5.2a4.6 4.6 0 0 0 6.5 6.5l4.4-4.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+export function CodeIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <path d="M5.6 4.4 2.2 8l3.4 3.6M10.4 4.4 13.8 8l-3.4 3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+export function WrenchIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <path d="M10.6 2.4a3.2 3.2 0 0 0-3.8 4.4L2.6 11a1.5 1.5 0 0 0 2.1 2.1l4.2-4.2a3.2 3.2 0 0 0 4.4-3.8l-1.9 1.9-2.1-.6-.6-2.1 1.9-1.9Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+export function ScaleIcon({ size = 13 }: IconProps): JSX.Element {
+  return (
+    <svg {...baseSvg(size)}>
+      <path d="M8 2.4v11.2M4.8 13.6h6.4M3.2 5.2h9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      <path d="M3.2 5.2 1.8 9.2h2.8L3.2 5.2ZM12.8 5.2l-1.4 4h2.8l-1.4-4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+    </svg>
+  );
+}

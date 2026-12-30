@@ -16,6 +16,7 @@ export class StateStore {
   private readonly statePath: string;
   private readonly draftsDir: string;
   private state: PersistedState;
+  private lastLoadedMtimeMs = 0;
 
   constructor(dataDir?: string) {
     this.dataDir = dataDir || path.join(os.homedir(), '.gemini', 'agy-studio-data');
@@ -25,10 +26,23 @@ export class StateStore {
     this.state = this.loadFromDisk();
   }
 
+  private syncFromDiskIfChanged(): void {
+    try {
+      const st = fs.statSync(this.statePath);
+      if (st.mtimeMs > this.lastLoadedMtimeMs) {
+        this.state = this.loadFromDisk();
+      }
+    } catch {
+      // File may not exist yet; ignore
+    }
+  }
+
   private loadFromDisk(): PersistedState {
     try {
       if (fs.existsSync(this.statePath)) {
+        const st = fs.statSync(this.statePath);
         const raw = fs.readFileSync(this.statePath, 'utf8');
+        this.lastLoadedMtimeMs = st.mtimeMs;
         const parsed = JSON.parse(raw) as Partial<PersistedState>;
         const projects = Array.isArray(parsed.projects)
           ? parsed.projects.filter(
@@ -80,13 +94,20 @@ export class StateStore {
     const tmpPath = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), 'utf8');
     fs.renameSync(tmpPath, this.statePath);
+    try {
+      this.lastLoadedMtimeMs = fs.statSync(this.statePath).mtimeMs;
+    } catch {
+      // ignore
+    }
   }
 
   getState(): PersistedState {
+    this.syncFromDiskIfChanged();
     return structuredClone(this.state);
   }
 
   getAllAllowedRoots(): string[] {
+    this.syncFromDiskIfChanged();
     const roots = new Set<string>();
     for (const p of this.state.projects) {
       for (const r of p.roots) {
@@ -97,6 +118,7 @@ export class StateStore {
   }
 
   getProject(projectId: string): ProjectTabConfig | undefined {
+    this.syncFromDiskIfChanged();
     return this.state.projects.find((p) => p.id === projectId);
   }
 

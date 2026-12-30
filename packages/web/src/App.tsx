@@ -43,6 +43,7 @@ import { QuickOpen } from './components/QuickOpen';
 import { SearchPanel } from './components/SearchPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { ShortcutsModal, type ShortcutEntry } from './components/ShortcutsModal';
+import { AiActivityPanel } from './components/AiActivityPanel';
 import { SourceControl } from './components/SourceControl';
 import { StatusBar } from './components/StatusBar';
 import { TerminalPanel, type TerminalGroup, type TerminalPaneState } from './components/TerminalPanel';
@@ -1971,7 +1972,7 @@ export function App(): JSX.Element {
           lines.push(...changed);
         }
       }
-      const status = await bridge.attachContextPill(`📦 ${project.name}`, lines.join('\n'));
+      const status = await bridge.attachContextPill(`[项目] ${project.name}`, lines.join('\n'));
       showToast(
         status === 'attached' ? `${t(locale, 'attachedPill')}: ${project.name}` : t(locale, 'copiedFallback'),
         'success',
@@ -1985,7 +1986,7 @@ export function App(): JSX.Element {
     const text = isDir
       ? `Referenced Directory: ${absPath}\nPlease inspect files inside this directory as needed.`
       : `Referenced File: ${absPath}`;
-    const status = await bridge.attachContextPill(`${isDir ? '📁' : '📄'} ${label}`, text);
+    const status = await bridge.attachContextPill(`${isDir ? '[目录] ' : ''}${label}`, text);
     showToast(status === 'attached' ? `${t(locale, 'attachedPill')}: ${label}` : t(locale, 'copiedFallback'), 'success');
   };
 
@@ -3388,6 +3389,97 @@ export function App(): JSX.Element {
                     onFilesMutated={triggerReloadOpenEditors}
                     onRequestConfirm={setConfirmRequest}
                     onToast={showToast}
+                  />
+                )}
+                {currentRuntime.activity === 'ai' && (
+                  <AiActivityPanel
+                    locale={locale}
+                    aiItems={aiItems}
+                    followAi={followAi}
+                    reviewedPaths={[...viewedPaths]}
+                    projectRoots={activeProject.roots}
+                    onToggleFollowAi={() => setFollowAi((v) => !v)}
+                    onOpenMultiBuffer={openMultiBufferTab}
+                    onRollbackTurn={(items) => {
+                      const paths = [...new Set(items.map((x) => x.absPath))];
+                      if (paths.length === 0) return;
+                      setConfirmRequest({
+                        title: locale === 'zh-CN' ? '回滚本轮 AI 改动' : 'Rollback Last AI Turn',
+                        message:
+                          locale === 'zh-CN'
+                            ? `确认回滚本轮 AI 修改的 ${paths.length} 个文件？此操作将恢复到修改前状态。`
+                            : `Rollback ${paths.length} files modified by the last AI turn?`,
+                        confirmLabel: locale === 'zh-CN' ? '确认回滚' : 'Rollback',
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            const res = await bridge.callTool<{ restored?: string[]; skipped?: Array<{ absPath: string; reason: string }> }>(
+                              'agy_agent_rollback_turn',
+                              { absPaths: paths },
+                            );
+                            const restoredCount = res.restored?.length ?? 0;
+                            showToast(
+                              locale === 'zh-CN'
+                                ? `已回滚 ${restoredCount} 个 AI 改动文件`
+                                : `Rolled back ${restoredCount} files`,
+                              'success',
+                            );
+                            await refreshProjectSnapshot(activeProject.id, true);
+                            triggerReloadOpenEditors();
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : String(err), 'error');
+                          }
+                        },
+                      });
+                    }}
+                    onRollbackSingleFile={(item) => {
+                      const name = item.absPath.split('/').pop() || item.absPath;
+                      setConfirmRequest({
+                        title: locale === 'zh-CN' ? '回退单个 AI 改动文件' : 'Revert AI File',
+                        message:
+                          locale === 'zh-CN'
+                            ? `确认将 "${name}" 恢复到 AI 修改前的版本？`
+                            : `Revert "${name}" to before AI modification?`,
+                        confirmLabel: locale === 'zh-CN' ? '确认回退' : 'Revert',
+                        danger: true,
+                        onConfirm: async () => {
+                          try {
+                            const res = await bridge.callTool<{ restored?: string[]; skipped?: Array<{ absPath: string; reason: string }> }>(
+                              'agy_agent_rollback_turn',
+                              { absPaths: [item.absPath] },
+                            );
+                            if ((res.restored?.length ?? 0) > 0) {
+                              showToast(
+                                locale === 'zh-CN' ? `已回退 ${name}` : `Reverted ${name}`,
+                                'success',
+                              );
+                              await refreshProjectSnapshot(activeProject.id, true);
+                              triggerReloadOpenEditors();
+                            } else {
+                              showToast(
+                                res.skipped?.[0]?.reason || (locale === 'zh-CN' ? '没有可回退的本地快照' : 'No snapshot available'),
+                                'info',
+                              );
+                            }
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : String(err), 'error');
+                          }
+                        },
+                      });
+                    }}
+                    onOpenAiItem={(item, openSourceOnly) => {
+                      void openAiFileRef.current(item.absPath, item.workspacePaths, !openSourceOnly && item.action === 'edit');
+                    }}
+                    onStartNextUnreviewed={(unreviewedItems) => {
+                      if (unreviewedItems.length === 0) return;
+                      setAiReviewQueue({
+                        items: unreviewedItems,
+                        index: 0,
+                        reviewed: new Set(viewedPaths),
+                      });
+                      const first = unreviewedItems[0];
+                      if (first) void openAiFileRef.current(first.absPath, first.workspacePaths, true);
+                    }}
                   />
                 )}
                 </ErrorBoundary>

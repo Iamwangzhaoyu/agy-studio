@@ -55,9 +55,8 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
       };
     };
     expect(openTool._meta?.ui?.resourceUri).toBe(APP_RESOURCE_URI);
-    const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
-    expect(entrypoints.some((e) => e.type === 'aux_pane' && e.hideFloatingComposer === true)).toBe(true);
-    expect(entrypoints.some((e) => e.type === 'global')).toBe(true);
+    // In v3.1+, aux_pane entrypoint is owned exclusively by sidecars/studio/sidecar.json to avoid duplicate buttons
+    expect(openTool._meta?.['com.google.antigravity/ui']?.entrypoints).toBeUndefined();
 
     // Every other tool must declare visibility: ['app'] and strictly conform to JSON Schema 2020-12
     const appOnlyTools = tools.filter((t) => t.name !== 'open_agy_studio');

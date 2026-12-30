@@ -24,7 +24,7 @@ import {
 import { t } from '../i18n';
 import { createEditorTheme } from '../theme';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
-import { CheckIcon, MinusIcon, PlusIcon, SparklesIcon, SplitHIcon, UndoIcon } from './Icons';
+import { AlertTriangleIcon, CheckIcon, MinusIcon, PlusIcon, ScaleIcon, SparklesIcon, SplitHIcon, UndoIcon } from './Icons';
 import { MergeWorkbench } from './MergeWorkbench';
 
 interface Props {
@@ -1225,6 +1225,62 @@ export function DiffEditor({
               <button class="icon-btn" style={{ width: '18px', minWidth: '18px', height: '18px', padding: 0 }} onClick={() => jumpToChunk(1)} data-tip="下一处修改 (Alt+F5)">↓</button>
             </span>
           )}
+          {!diff.conflicted && diff.hunks.length > 0 && !commitHash && !compareLeftPath && !swapped && (() => {
+            const focusedHunk = diff.hunks[Math.min(activeChunkIdx, diff.hunks.length - 1)] || diff.hunks[0];
+            if (!focusedHunk) return null;
+            return (
+              <span class="diff-focused-hunk-actions">
+                {mode === 'working' && (
+                  <>
+                    <button
+                      class="btn-secondary diff-hunk-quick-btn"
+                      data-tip={`暂存当前聚焦修改块 (#${focusedHunk.index + 1}, 第 ${focusedHunk.newStart} 行)`}
+                      onClick={() => void handleHunkAction(focusedHunk.index, 'stage')}
+                    >
+                      <PlusIcon size={11} />
+                      <span>暂存此块</span>
+                    </button>
+                    <button
+                      class="btn-secondary diff-hunk-quick-btn danger"
+                      data-tip={`还原当前聚焦修改块 (#${focusedHunk.index + 1}, 第 ${focusedHunk.newStart} 行)`}
+                      onClick={() =>
+                        onRequestConfirm({
+                          title: `确认还原修改块 #${focusedHunk.index + 1}`,
+                          message: `确定还原 ${fileName} 第 ${focusedHunk.newStart} 行附近的修改块吗？此块改动将无法恢复。`,
+                          confirmLabel: '确认还原',
+                          danger: true,
+                          onConfirm: () => handleHunkAction(focusedHunk.index, 'revert'),
+                        })
+                      }
+                    >
+                      <UndoIcon size={11} />
+                      <span>还原此块</span>
+                    </button>
+                    {!compactToolbar && (
+                      <button
+                        class="btn-secondary diff-hunk-quick-btn"
+                        data-tip={`问 AI 审查当前修改块 (#${focusedHunk.index + 1})`}
+                        onClick={() => void handleAskAiReviewHunk(focusedHunk)}
+                      >
+                        <SparklesIcon size={11} />
+                        <span>问 AI</span>
+                      </button>
+                    )}
+                  </>
+                )}
+                {mode === 'staged' && (
+                  <button
+                    class="btn-secondary diff-hunk-quick-btn"
+                    data-tip={`取消暂存当前聚焦修改块 (#${focusedHunk.index + 1})`}
+                    onClick={() => void handleHunkAction(focusedHunk.index, 'unstage')}
+                  >
+                    <MinusIcon size={11} />
+                    <span>取消暂存此块</span>
+                  </button>
+                )}
+              </span>
+            );
+          })()}
           {diff.editable && !swapped && dirty && (
             <button
               class="btn-primary editor-save-pill"
@@ -1335,14 +1391,18 @@ export function DiffEditor({
       {/* Visual Conflict Resolver Bar */}
       {diff.conflicted && (
         <div class="conflict-bar">
-          <strong>⚠️ {t(locale, 'mergeConflicts')} ({diff.conflicts.length})</strong>
+          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+            <AlertTriangleIcon size={13} />
+            <span>{t(locale, 'mergeConflicts')} ({diff.conflicts.length})</span>
+          </strong>
           <button
             type="button"
             class={mergeWorkbenchOpen ? 'btn-primary' : 'btn-secondary'}
-            style={{ height: '21px', fontSize: '11px', padding: '0 8px' }}
+            style={{ height: '21px', fontSize: '11px', padding: '0 8px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
             onClick={() => setMergeWorkbenchOpen((v) => !v)}
           >
-            {mergeWorkbenchOpen ? (locale === 'zh-CN' ? '返回普通 Diff' : 'Back to Diff') : (locale === 'zh-CN' ? '⚖ 三栏合并工作台' : '⚖ 3-Way Merge')}
+            {!mergeWorkbenchOpen && <ScaleIcon size={12} />}
+            <span>{mergeWorkbenchOpen ? (locale === 'zh-CN' ? '返回普通 Diff' : 'Back to Diff') : (locale === 'zh-CN' ? '三栏合并工作台' : '3-Way Merge')}</span>
           </button>
           {diff.conflicts.length > 0 && (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
@@ -1493,125 +1553,49 @@ export function DiffEditor({
         </div>
       )}
 
-      {/* Hunk-Level Stage / Unstage / Revert / AI Quote Bar */}
-      {!diff.conflicted && diff.hunks.length > 0 && (
-        <div class="hunk-bar">
-          <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>
-            Hunks ({diff.hunks.length}):
-          </span>
-          {diff.hunks.map((h) => (
-            <span
-              key={h.index}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '3px',
-                background: 'var(--bg-primary)',
-                border: '1px solid var(--border-primary)',
-                borderRadius: '5px',
-                padding: '1px 5px',
-              }}
-            >
-              <span
-                style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)', cursor: 'pointer' }}
-                data-tip={`跳转到修改块 #${h.index + 1} (L${h.newStart})`}
-                onClick={() => scrollToLineBuffered(Math.max(1, h.newStart || h.oldStart || 1), 0.25)}
-              >
-                #{h.index + 1} L{h.newStart}
-              </span>
-              <button
-                class="tab-icon-btn"
-                data-tip="引用此修改块 (@@ patch) 到 AI 对话"
-                onClick={() => void handleQuoteHunk(h)}
-              >
-                <span style={{ fontSize: '10.5px' }}>📎</span>
-              </button>
-              <button
-                class="tab-icon-btn"
-                data-tip="问 AI 审查此块"
-                onClick={() => void handleAskAiReviewHunk(h)}
-              >
-                <span style={{ fontSize: '10.5px' }}>🤖</span>
-              </button>
-              {!commitHash && mode === 'working' && (
-                <>
-                  <button
-                    class="tab-icon-btn"
-                    data-tip={t(locale, 'hunkStage')}
-                    onClick={() => void handleHunkAction(h.index, 'stage')}
-                  >
-                    <PlusIcon size={11} />
-                  </button>
-                  <button
-                    class="tab-icon-btn danger"
-                    data-tip={t(locale, 'hunkRevert')}
-                    onClick={() =>
-                      onRequestConfirm({
-                        title: `确认还原修改块 #${h.index + 1}`,
-                        message: `确定还原 ${fileName} 第 ${h.newStart} 行附近的修改块吗？此块改动将无法恢复。`,
-                        confirmLabel: '确认还原',
-                        danger: true,
-                        onConfirm: () => handleHunkAction(h.index, 'revert'),
-                      })
-                    }
-                  >
-                    <UndoIcon size={11} />
-                  </button>
-                </>
-              )}
-              {!commitHash && mode === 'staged' && (
-                <button
-                  class="tab-icon-btn"
-                  data-tip={t(locale, 'hunkUnstage')}
-                  onClick={() => void handleHunkAction(h.index, 'unstage')}
-                >
-                  <MinusIcon size={11} />
-                </button>
-              )}
-            </span>
-          ))}
-          {lineSelection && !commitHash && !compareLeftPath && !swapped && (mode === 'working' || mode === 'staged') && (
-            <span class="diff-line-action-bar">
-              <span class="diff-line-range-label">选中 {formatLineRangeLabel(lineSelection)}</span>
-              {mode === 'working' ? (
-                <>
-                  <button
-                    class="btn-secondary diff-line-action-btn"
-                    data-tip={`暂存选中行 (${formatLineRangeLabel(lineSelection)})`}
-                    onClick={() => void handleLineAction('stage', lineSelection)}
-                  >
-                    <PlusIcon size={11} />
-                    <span>暂存选中行</span>
-                  </button>
-                  <button
-                    class="btn-secondary diff-line-action-btn danger"
-                    data-tip={`还原选中行 (${formatLineRangeLabel(lineSelection)})`}
-                    onClick={() =>
-                      onRequestConfirm({
-                        title: `确认还原选中行 (${formatLineRangeLabel(lineSelection)})`,
-                        message: `确定还原 ${fileName} 中选中的改动行（${formatLineRangeLabel(lineSelection)}）吗？此部分未提交改动将无法恢复。`,
-                        confirmLabel: '确认还原',
-                        danger: true,
-                        onConfirm: () => handleLineAction('revert', lineSelection),
-                      })
-                    }
-                  >
-                    <UndoIcon size={11} />
-                    <span>还原选中行</span>
-                  </button>
-                </>
-              ) : (
+      {/* Dynamic Line-Selection Action Bar (zero height when no lines selected) */}
+      {!diff.conflicted && lineSelection && !commitHash && !compareLeftPath && !swapped && (mode === 'working' || mode === 'staged') && (
+        <div class="hunk-bar diff-line-only-bar">
+          <span class="diff-line-action-bar">
+            <span class="diff-line-range-label">已选 {formatLineRangeLabel(lineSelection)}</span>
+            {mode === 'working' ? (
+              <>
                 <button
                   class="btn-secondary diff-line-action-btn"
-                  data-tip={`取消暂存选中行 (${formatLineRangeLabel(lineSelection)})`}
-                  onClick={() => void handleLineAction('unstage', lineSelection)}
+                  data-tip={`暂存选中行 (${formatLineRangeLabel(lineSelection)})`}
+                  onClick={() => void handleLineAction('stage', lineSelection)}
                 >
-                  <MinusIcon size={11} />
-                  <span>取消暂存选中行</span>
+                  <PlusIcon size={11} />
+                  <span>暂存选中行</span>
                 </button>
-              )}
-            </span>
-          )}
+                <button
+                  class="btn-secondary diff-line-action-btn danger"
+                  data-tip={`还原选中行 (${formatLineRangeLabel(lineSelection)})`}
+                  onClick={() =>
+                    onRequestConfirm({
+                      title: `确认还原选中行 (${formatLineRangeLabel(lineSelection)})`,
+                      message: `确定还原 ${fileName} 中选中的改动行（${formatLineRangeLabel(lineSelection)}）吗？此部分未提交改动将无法恢复。`,
+                      confirmLabel: '确认还原',
+                      danger: true,
+                      onConfirm: () => handleLineAction('revert', lineSelection),
+                    })
+                  }
+                >
+                  <UndoIcon size={11} />
+                  <span>还原选中行</span>
+                </button>
+              </>
+            ) : (
+              <button
+                class="btn-secondary diff-line-action-btn"
+                data-tip={`取消暂存选中行 (${formatLineRangeLabel(lineSelection)})`}
+                onClick={() => void handleLineAction('unstage', lineSelection)}
+              >
+                <MinusIcon size={11} />
+                <span>取消暂存选中行</span>
+              </button>
+            )}
+          </span>
         </div>
       )}
 
@@ -1802,7 +1786,7 @@ export function DiffEditor({
                 if (h) void handleAskAiReviewHunk(h);
               }}
             >
-              <span>🤖</span>
+              <SparklesIcon size={12} />
               <span>问 AI 审查此块 (#{diffCtxMenu.hunkIndex + 1})</span>
             </button>
             <div class="context-menu-sep" />

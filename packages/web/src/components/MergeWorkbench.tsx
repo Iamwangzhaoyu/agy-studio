@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
+import { ScaleIcon } from './Icons';
 
 export type MergeSegment =
   | { kind: 'common'; text: string }
@@ -155,7 +156,7 @@ export function MergeWorkbench({
     <div class="merge-wb-root">
       <div class="merge-wb-bar">
         <div class="merge-wb-title">
-          <strong>⚖ {zh ? '三栏合并工作台' : '3-Way Merge Workbench'} · {fileName}</strong>
+          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><ScaleIcon size={13} /> {zh ? '三栏合并工作台' : '3-Way Merge Workbench'} · {fileName}</strong>
           <span class={`merge-wb-badge ${remainingMarkers === 0 ? 'clean' : 'warn'}`}>
             {remainingMarkers === 0
               ? zh ? '✓ 所有冲突已解决' : '✓ All Resolved'

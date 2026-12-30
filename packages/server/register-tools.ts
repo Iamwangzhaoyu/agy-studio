@@ -36,13 +36,12 @@ const OPEN_TOOL_META = {
   ui: {
     resourceUri: APP_RESOURCE_URI,
   },
-  'com.google.antigravity/ui': {
-    entrypoints: [
-      { type: 'aux_pane', title: 'AGY Studio', hideFloatingComposer: true },
-      { type: 'global', title: 'AGY Studio' },
-    ],
-  },
 };
+
+export type RegisteredToolHandler = (
+  args: Record<string, unknown>,
+  extra?: unknown,
+) => Promise<unknown>;
 
 export interface ServerServices {
   state: StateStore;
@@ -229,8 +228,21 @@ export function registerAgyStudioCapabilities(
   mcp: McpServer,
   services: ServerServices,
   htmlPathOverride?: string,
-): void {
+): Map<string, RegisteredToolHandler> {
   const { state, git, fs: fsEngine, terminal, lsp, watcher, history } = services;
+  const toolHandlers = new Map<string, RegisteredToolHandler>();
+  const origRegisterTool = mcp.registerTool.bind(mcp);
+  // Proxy registerTool so Sidecar and MCP Server share the exact same tool handler map
+  (mcp as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (
+    ...args: unknown[]
+  ) => {
+    const name = args[0];
+    const cb = args[2];
+    if (typeof name === 'string' && typeof cb === 'function') {
+      toolHandlers.set(name, cb as RegisteredToolHandler);
+    }
+    return (origRegisterTool as (...a: unknown[]) => unknown)(...args);
+  };
 
   const extractWordAt = (absPath: string, line1: number, col1: number): string | undefined => {
     try {
@@ -3147,6 +3159,8 @@ export function registerAgyStudioCapabilities(
       }
     },
   );
+
+  return toolHandlers;
 }
 
 export async function rollbackAgentTurnFiles(
