@@ -3122,10 +3122,10 @@ export function CodeEditor({
               <span style={{ fontSize: '11px', fontWeight: 600 }}>{imgPreviewMode ? '</>' : '预'}</span>
             </button>
           )}
-          {!compactToolbar && onOpenDiff && repoPath && (
+          {onOpenDiff && repoPath && (
             <button
               class="icon-btn"
-              data-tip={t(locale, 'viewDiffTip')}
+              data-tip={`${t(locale, 'viewDiffTip')}（源码 ↔ Diff 原地切换）`}
               onClick={onOpenDiff}
             >
               <DiffIcon size={13} />
@@ -3584,28 +3584,64 @@ export function CodeEditor({
               </div>
             )}
           </div>
-          {searchRulerMarks.length > 0 && !(isMarkdown && mdMode === 'preview') && (
-            <div class="editor-search-ruler">
-              {searchRulerMarks.map((m, i) => (
-                <div
-                  key={`${m.line}:${i}`}
-                  class={`editor-search-ruler-mark ${m.current ? 'current' : ''}`}
-                  style={{ top: `${m.topPct}%` }}
-                  data-tip={`匹配行 L${m.line}`}
-                  onClick={() => {
-                    const v = viewRef.current;
-                    if (!v || m.line < 1 || m.line > v.state.doc.lines) return;
-                    const ln = v.state.doc.line(m.line);
-                    v.dispatch({
-                      selection: { anchor: ln.from },
-                      effects: EditorView.scrollIntoView(ln.from, { y: 'center' }),
-                    });
-                    v.focus();
-                  }}
-                />
-              ))}
-            </div>
-          )}
+          {!(isMarkdown && mdMode === 'preview') && (() => {
+            const totalLines = Math.max(1, viewRef.current?.state.doc.lines ?? (fileInfo?.content ? fileInfo.content.split('\n').length : 1));
+            const diagMarks = diagListRef.current.slice(0, 60).map((d) => ({
+              line: d.line,
+              topPct: Math.min(98, Math.max(1, ((d.line - 1) / totalLines) * 100)),
+              kind: d.severity === 'error' ? ('error' as const) : ('warn' as const),
+              tip: `${d.severity === 'error' ? '错误' : '警告'} L${d.line}: ${d.message}`,
+            }));
+            const bmMarks = bookmarkedLines.map((ln) => ({
+              line: ln,
+              topPct: Math.min(98, Math.max(1, ((ln - 1) / totalLines) * 100)),
+              kind: 'bookmark' as const,
+              tip: `书签 L${ln}`,
+            }));
+            const hasAny = searchRulerMarks.length > 0 || diagMarks.length > 0 || bmMarks.length > 0;
+            if (!hasAny) return null;
+            const jumpToMarkLine = (lineNum: number) => {
+              const v = viewRef.current;
+              if (!v || lineNum < 1 || lineNum > v.state.doc.lines) return;
+              const ln = v.state.doc.line(lineNum);
+              v.dispatch({
+                selection: { anchor: ln.from },
+                effects: EditorView.scrollIntoView(ln.from, { y: 'center' }),
+              });
+              v.focus();
+            };
+            return (
+              <div class="editor-search-ruler editor-overview-ruler" aria-label="智能概览标尺">
+                {searchRulerMarks.map((m, i) => (
+                  <div
+                    key={`s:${m.line}:${i}`}
+                    class={`editor-search-ruler-mark ${m.current ? 'current' : ''}`}
+                    style={{ top: `${m.topPct}%` }}
+                    data-tip={`匹配行 L${m.line}`}
+                    onClick={() => jumpToMarkLine(m.line)}
+                  />
+                ))}
+                {bmMarks.map((m, i) => (
+                  <div
+                    key={`b:${m.line}:${i}`}
+                    class="editor-overview-mark bookmark"
+                    style={{ top: `${m.topPct}%` }}
+                    data-tip={m.tip}
+                    onClick={() => jumpToMarkLine(m.line)}
+                  />
+                ))}
+                {diagMarks.map((m, i) => (
+                  <div
+                    key={`d:${m.line}:${i}`}
+                    class={`editor-overview-mark ${m.kind}`}
+                    style={{ top: `${m.topPct}%` }}
+                    data-tip={m.tip}
+                    onClick={() => jumpToMarkLine(m.line)}
+                  />
+                ))}
+              </div>
+            );
+          })()}
         </div>
       )}
 

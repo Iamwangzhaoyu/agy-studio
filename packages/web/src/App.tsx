@@ -209,6 +209,8 @@ export function App(): JSX.Element {
   const lastClipboardHintTextRef = useRef<string>('');
   const lastProtectedAlertTsRef = useRef<number>(Date.now());
   const lastSilentCheckKeyRef = useRef<string>('');
+  const [pinnedFilesByProject, setPinnedFilesByProject] = useState<Record<string, string[]>>({});
+  const uiPrefsHydratedRef = useRef(false);
   const [pinnedScriptsByProject, setPinnedScriptsByProject] = useState<Record<string, import('@shared/types').ProjectScriptItem[]>>(() => {
     try {
       const raw = localStorage.getItem('agy_pinned_scripts_v1');
@@ -2222,6 +2224,57 @@ export function App(): JSX.Element {
     }
   };
 
+  // v4.2 Hydrate persisted workbench UI preferences from server state once
+  useEffect(() => {
+    if (uiPrefsHydratedRef.current) return;
+    const prefs = persisted.uiPrefs;
+    if (!prefs || Object.keys(prefs).length === 0) return;
+    uiPrefsHydratedRef.current = true;
+    if (typeof prefs.sidebarWidth === 'number' && prefs.sidebarWidth >= 148 && prefs.sidebarWidth <= 460) {
+      setSidebarWidth(prefs.sidebarWidth);
+    }
+    if (typeof prefs.terminalHeight === 'number' && prefs.terminalHeight >= 110 && prefs.terminalHeight <= 700) {
+      setTerminalHeight(prefs.terminalHeight);
+    }
+    if (prefs.pinnedFilesByProject && typeof prefs.pinnedFilesByProject === 'object') {
+      setPinnedFilesByProject(prefs.pinnedFilesByProject);
+    }
+    if (prefs.pinnedScriptsByProject && typeof prefs.pinnedScriptsByProject === 'object') {
+      setPinnedScriptsByProject(prefs.pinnedScriptsByProject);
+    }
+  }, [persisted.uiPrefs]);
+
+  // v4.2 Debounced server-side persistence of sidebarWidth / terminalHeight / pinned files & scripts
+  useEffect(() => {
+    if (!connected) return;
+    const timer = window.setTimeout(() => {
+      void bridge
+        .callTool('agy_update_ui_prefs', {
+          sidebarWidth: Math.round(sidebarWidth),
+          terminalHeight: Math.round(terminalHeight),
+          pinnedFilesByProject,
+          pinnedScriptsByProject,
+        })
+        .catch(() => {});
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [connected, sidebarWidth, terminalHeight, pinnedFilesByProject, pinnedScriptsByProject]);
+
+  // v4.2 Mouse side-buttons (Back=3 / Forward=4) for effortless cursor history navigation
+  useEffect(() => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        navigateHistory(-1);
+      } else if (e.button === 4) {
+        e.preventDefault();
+        navigateHistory(1);
+      }
+    };
+    window.addEventListener('mouseup', onMouseUp);
+    return () => window.removeEventListener('mouseup', onMouseUp);
+  }, []);
+
   const handleOpenWebPreview = (url: string) => {
     if (!activeProject) return;
     const clean = url.trim();
@@ -3424,6 +3477,9 @@ export function App(): JSX.Element {
           }
         }}
         onAttachProject={(p) => void handleAttachProjectContext(p)}
+        onRevealProjectInOs={(rootPath) => {
+          void bridge.callTool('agy_fs_reveal_in_os', { absPath: rootPath }).catch((e) => showToast(String(e), 'error'));
+        }}
         onOpenAddModal={() => {
           setAddModalMode('new-project');
           setPathInput('');
@@ -3511,6 +3567,17 @@ export function App(): JSX.Element {
                     revealSignal={revealSignal}
                     aiItems={aiItems}
                     protectedPaths={persisted.protectedPaths ?? []}
+                    pinnedFiles={pinnedFilesByProject[activeProject.id] || []}
+                    onTogglePinFile={(abs) => {
+                      const base = abs.split(/[\\/]/).pop() || abs;
+                      setPinnedFilesByProject((prev) => {
+                        const cur = prev[activeProject.id] || [];
+                        const exists = cur.includes(abs);
+                        const nextList = exists ? cur.filter((x) => x !== abs) : [abs, ...cur].slice(0, 12);
+                        showToast(exists ? `已取消收藏 "${base}"` : `已将 "${base}" 星标收藏置顶`, 'info');
+                        return { ...prev, [activeProject.id]: nextList };
+                      });
+                    }}
                     onToggleProtectedPath={(abs) => {
                       void bridge
                         .callTool<{ protectedPaths: string[]; isProtected: boolean }>('agy_toggle_protected_path', { absPath: abs })
@@ -3598,6 +3665,11 @@ export function App(): JSX.Element {
                     projectId={activeProject.id}
                     repos={currentRuntime.snapshot?.repos.map((r) => ({ path: r.repo.path, name: r.repo.name, color: r.repo.color }))}
                     openFilePaths={openFilePaths}
+                    modifiedFilePaths={(currentRuntime.snapshot?.repos || []).flatMap((r) => [
+                      ...r.changes.map((f) => f.absPath),
+                      ...r.staged.map((f) => f.absPath),
+                      ...r.conflicts.map((f) => f.absPath),
+                    ])}
                     folderScopePreset={currentRuntime.folderScopePreset}
                     queryPreset={currentRuntime.queryPreset}
                     onOpenMatch={(ctx: GlobalSearchMatchContext) => {

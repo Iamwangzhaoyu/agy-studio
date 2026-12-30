@@ -120,6 +120,13 @@ export interface ActiveFocusContext {
   updatedAt: number;
 }
 
+export interface WorkspaceUiPrefs {
+  sidebarWidth?: number;
+  terminalHeight?: number;
+  pinnedFilesByProject?: Record<string, string[]>;
+  pinnedScriptsByProject?: Record<string, ProjectScriptItem[]>;
+}
+
 export interface PersistedState {
   version: number;
   projects: ProjectTabConfig[];
@@ -128,6 +135,7 @@ export interface PersistedState {
   recentProjects?: RecentProjectEntry[];
   projectSessions?: Record<string, ProjectSessionState>;
   protectedPaths?: string[];
+  uiPrefs?: WorkspaceUiPrefs;
 }
 
 export interface RepoInfo {

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAgyStudioServer } from './index';
 import type { RegisteredToolHandler } from './register-tools';
@@ -100,17 +101,69 @@ async function fetchLoopbackPreviewHtml(rawTarget: string): Promise<{ status: nu
 }
 
 /**
+ * Pre-expand gzip-inlined CSS/JS payloads in dist/app.html on the Sidecar server once (cached by mtime),
+ * eliminating client-side atob + DecompressionStream startup overhead over loopback HTTP (<80ms first paint).
+ */
+export function expandCompressedSingleFileHtml(rawHtml: string): string {
+  const cssRe = /<script\s+id="agy-gz-css"\s+type="text\/plain">([\s\S]*?)<\/script>/i;
+  const jsRe = /<script\s+id="agy-gz-js"\s+type="text\/plain">([\s\S]*?)<\/script>/i;
+  const bootRe = /<script>\(async\(\)=>\{const u=async i=>[\s\S]*?DecompressionStream\('gzip'\)[\s\S]*?\}\)\(\);<\/script>/i;
+
+  const cssMatch = rawHtml.match(cssRe);
+  const jsMatch = rawHtml.match(jsRe);
+  if (!cssMatch && !jsMatch) return rawHtml;
+
+  try {
+    let out = rawHtml;
+    let expandedStyle = '';
+    let expandedScript = '';
+    if (cssMatch) {
+      const css = gunzipSync(Buffer.from(cssMatch[1].trim(), 'base64')).toString('utf8');
+      expandedStyle = `<style id="agy-preexpanded-css">${css}</style>`;
+      out = out.replace(cssRe, () => '');
+    }
+    if (jsMatch) {
+      const js = gunzipSync(Buffer.from(jsMatch[1].trim(), 'base64')).toString('utf8');
+      expandedScript = `<script type="module" id="agy-preexpanded-js">${js}</script>`;
+      out = out.replace(jsRe, () => '');
+    }
+    out = out.replace(bootRe, () => '');
+
+    if (expandedStyle) {
+      const headClose = out.indexOf('</head>');
+      if (headClose !== -1) {
+        out = out.slice(0, headClose) + expandedStyle + '\n' + out.slice(headClose);
+      } else {
+        out = expandedStyle + out;
+      }
+    }
+    if (expandedScript) {
+      const bodyClose = out.lastIndexOf('</body>');
+      if (bodyClose !== -1) {
+        out = out.slice(0, bodyClose) + expandedScript + '\n' + out.slice(bodyClose);
+      } else {
+        out += expandedScript;
+      }
+    }
+    return out;
+  } catch {
+    return rawHtml;
+  }
+}
+
+/**
  * Inject Antigravity Sidecar preload script and mode flag right after <head>.
  */
 export function renderSidecarHtml(rawHtml: string): string {
+  const expanded = expandCompressedSingleFileHtml(rawHtml);
   const injection = '<script src="/preload.js"></script><script>window.__AGY_SIDECAR_MODE__=true;</script>';
-  if (rawHtml.includes('window.__AGY_SIDECAR_MODE__')) return rawHtml;
-  const headMatch = rawHtml.match(/<head[^>]*>/i);
+  if (expanded.includes('<script src="/preload.js"></script>')) return expanded;
+  const headMatch = expanded.match(/<head[^>]*>/i);
   if (headMatch && typeof headMatch.index === 'number') {
     const insertAt = headMatch.index + headMatch[0].length;
-    return `${rawHtml.slice(0, insertAt)}${injection}${rawHtml.slice(insertAt)}`;
+    return `${expanded.slice(0, insertAt)}${injection}${expanded.slice(insertAt)}`;
   }
-  return `${injection}${rawHtml}`;
+  return `${injection}${expanded}`;
 }
 
 /**

@@ -25,6 +25,7 @@ interface Props {
   projectId: string | null;
   repos?: Array<{ path: string; name: string; color: string }>;
   openFilePaths: string[];
+  modifiedFilePaths?: string[];
   folderScopePreset?: { includePath: string; nonce: number } | null;
   queryPreset?: { query: string; nonce: number } | null;
   onOpenMatch: (ctx: GlobalSearchMatchContext) => void;
@@ -110,6 +111,7 @@ export function SearchPanel({
   projectId,
   repos = [],
   openFilePaths,
+  modifiedFilePaths = [],
   folderScopePreset,
   queryPreset,
   onOpenMatch,
@@ -146,6 +148,7 @@ export function SearchPanel({
   const [includePattern, setIncludePattern] = useState('');
   const [excludePattern, setExcludePattern] = useState('');
   const [onlyOpenFiles, setOnlyOpenFiles] = useState(false);
+  const [onlyModifiedFiles, setOnlyModifiedFiles] = useState(false);
   const [useIgnoreFiles, setUseIgnoreFiles] = useState(true);
 
   const [selectedRepo, setSelectedRepo] = useState('');
@@ -258,6 +261,7 @@ export function SearchPanel({
     wholeWordOverride?: boolean;
     regexOverride?: boolean;
     onlyOpenOverride?: boolean;
+    onlyModifiedOverride?: boolean;
     useIgnoreOverride?: boolean;
     repoOverride?: string;
   }) => {
@@ -286,6 +290,13 @@ export function SearchPanel({
     setDismissedMatches({});
     const effectiveInclude = (overrides?.includeOverride ?? includePattern).trim();
     const effectiveRepo = overrides?.repoOverride !== undefined ? overrides.repoOverride : selectedRepo;
+    const effOnlyOpen = overrides?.onlyOpenOverride ?? onlyOpenFiles;
+    const effOnlyMod = overrides?.onlyModifiedOverride ?? onlyModifiedFiles;
+    const restrictedPaths = effOnlyMod
+      ? modifiedFilePaths
+      : effOnlyOpen
+        ? openFilePaths
+        : undefined;
     try {
       const res = await bridge.callTool<{ result: SearchResult }>('agy_fs_search', {
         projectId,
@@ -296,8 +307,8 @@ export function SearchPanel({
         includePattern: effectiveInclude || undefined,
         excludePattern: (overrides?.excludeOverride ?? excludePattern).trim() || undefined,
         useIgnoreFiles: overrides?.useIgnoreOverride ?? useIgnoreFiles,
-        onlyOpenFiles: overrides?.onlyOpenOverride ?? onlyOpenFiles,
-        openFilePaths: (overrides?.onlyOpenOverride ?? onlyOpenFiles) ? openFilePaths : undefined,
+        onlyOpenFiles: effOnlyOpen || effOnlyMod,
+        openFilePaths: restrictedPaths,
         repoPath: effectiveRepo || undefined,
       });
       if (seq !== searchSeqRef.current) return;
@@ -870,10 +881,25 @@ export function SearchPanel({
                   onClick={() => {
                     const next = !onlyOpenFiles;
                     setOnlyOpenFiles(next);
-                    if (query) void runSearch({ onlyOpenOverride: next });
+                    if (next) setOnlyModifiedFiles(false);
+                    if (query) void runSearch({ onlyOpenOverride: next, onlyModifiedOverride: next ? false : onlyModifiedFiles });
                   }}
                 >
                   <BookOpenIcon size={12} />
+                </button>
+                <button
+                  type="button"
+                  class={`search-opt-btn ${onlyModifiedFiles ? 'solid-active' : ''}`}
+                  disabled={modifiedFilePaths.length === 0}
+                  data-tip={locale === 'zh-CN' ? `仅在当前已修改文件 (${modifiedFilePaths.length}) 中搜索` : `Search only modified files (${modifiedFilePaths.length})`}
+                  onClick={() => {
+                    const next = !onlyModifiedFiles;
+                    setOnlyModifiedFiles(next);
+                    if (next) setOnlyOpenFiles(false);
+                    if (query) void runSearch({ onlyModifiedOverride: next, onlyOpenOverride: next ? false : onlyOpenFiles });
+                  }}
+                >
+                  <span style={{ fontSize: '10px', fontWeight: 700 }}>M</span>
                 </button>
               </div>
             </div>

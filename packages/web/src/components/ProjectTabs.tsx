@@ -7,6 +7,7 @@ import { setCrossWindowFileDrag } from '../utils/crossDrag';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import {
   ChevronIcon,
+  ExternalIcon,
   FilesNavIcon,
   GitBranchIcon,
   PlusIcon,
@@ -46,6 +47,7 @@ interface Props {
   onCloseProject: (id: string) => void;
   onReorderProjects?: (projectIds: string[]) => void;
   onAttachProject: (project: ProjectTabConfig) => void;
+  onRevealProjectInOs?: (rootPath: string) => void;
   onOpenAddModal: () => void;
   onOpenQuickOpen: () => void;
   onToggleLocale: () => void;
@@ -69,11 +71,13 @@ export function ProjectTabs({
   onCloseProject,
   onReorderProjects,
   onAttachProject,
+  onRevealProjectInOs,
   onOpenAddModal,
   onOpenQuickOpen,
   onOpenSettings,
 }: Props): JSX.Element {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerFilter, setPickerFilter] = useState('');
   const [alignRight, setAlignRight] = useState(false);
   const [dragProjectId, setDragProjectId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
@@ -203,13 +207,29 @@ export function ProjectTabs({
                   {zh ? `工作区项目 (${projects.length})` : `Workspace Projects (${projects.length})`}
                 </span>
               </div>
+              {projects.length >= 4 && (
+                <div class="project-picker-search-wrap">
+                  <input
+                    class="project-picker-search"
+                    value={pickerFilter}
+                    placeholder={zh ? '快速筛选项目...' : 'Filter projects...'}
+                    onInput={(e) => setPickerFilter((e.target as HTMLInputElement).value)}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                </div>
+              )}
               <div class="project-picker-list">
                 {projects.length === 0 ? (
                   <div style={{ padding: '8px 10px', fontSize: '11.5px', color: 'var(--text-muted)' }}>
                     {zh ? '暂无已添加项目' : 'No projects yet'}
                   </div>
                 ) : (
-                  projects.map((p) => {
+                  projects
+                    .filter((p) => {
+                      const q = pickerFilter.trim().toLowerCase();
+                      return !q || p.name.toLowerCase().includes(q) || p.roots.some((r) => r.toLowerCase().includes(q));
+                    })
+                    .map((p) => {
                     const active = p.id === activeProjectId;
                     const badge = badges[p.id];
                     return (
@@ -268,6 +288,20 @@ export function ProjectTabs({
                           <span class="project-tab-badge">{badge.changes}</span>
                         ) : null}
                         <span class="project-picker-item-actions">
+                          {onRevealProjectInOs && p.roots[0] && (
+                            <button
+                              type="button"
+                              class="tab-icon-btn"
+                              data-tip={zh ? '在 Finder 中打开项目目录' : 'Reveal in Finder'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRevealProjectInOs(p.roots[0]);
+                                setPickerOpen(false);
+                              }}
+                            >
+                              <ExternalIcon size={11} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             class="tab-icon-btn at-btn"

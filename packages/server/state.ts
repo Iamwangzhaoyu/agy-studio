@@ -9,6 +9,7 @@ import {
   type EditorFeatureSettings,
   type PersistedState,
   type ProjectTabConfig,
+  type WorkspaceUiPrefs,
 } from '@shared/types';
 import { normalizeExistingDir } from './security';
 
@@ -63,6 +64,8 @@ export class StateStore {
         const protectedPaths = Array.isArray(parsed.protectedPaths)
           ? [...new Set(parsed.protectedPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0))]
           : [];
+        const uiPrefs: WorkspaceUiPrefs =
+          parsed.uiPrefs && typeof parsed.uiPrefs === 'object' ? parsed.uiPrefs : {};
         return {
           version: 1,
           projects,
@@ -78,6 +81,7 @@ export class StateStore {
           recentProjects,
           projectSessions,
           protectedPaths,
+          uiPrefs,
         };
       }
     } catch {
@@ -92,6 +96,7 @@ export class StateStore {
       recentProjects: [],
       projectSessions: {},
       protectedPaths: [],
+      uiPrefs: {},
     };
   }
 
@@ -290,8 +295,19 @@ export class StateStore {
   }
 
   updateSettings(patch: Partial<EditorFeatureSettings>): PersistedState {
+    this.syncFromDiskIfChanged();
     this.state.settings = {
       ...this.state.settings,
+      ...patch,
+    };
+    this.persist();
+    return this.getState();
+  }
+
+  updateUiPrefs(patch: Partial<WorkspaceUiPrefs>): PersistedState {
+    this.syncFromDiskIfChanged();
+    this.state.uiPrefs = {
+      ...(this.state.uiPrefs ?? {}),
       ...patch,
     };
     this.persist();

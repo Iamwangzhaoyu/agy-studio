@@ -3316,6 +3316,41 @@ export function registerAgyStudioCapabilities(
     },
   );
 
+  mcp.registerTool(
+    'agy_update_ui_prefs',
+    {
+      description: 'Persist workbench UI preferences (sidebarWidth, terminalHeight, pinned files/scripts) server-side across reloads',
+      inputSchema: {
+        sidebarWidth: z.number().int().min(148).max(460).optional(),
+        terminalHeight: z.number().int().min(110).max(700).optional(),
+        pinnedFilesByProject: z.record(z.string(), z.array(z.string())).optional(),
+        pinnedScriptsByProject: z
+          .record(
+            z.string(),
+            z.array(
+              z.object({
+                name: z.string(),
+                command: z.string(),
+                cwd: z.string(),
+                source: z.enum(['package.json', 'Makefile']),
+                repoName: z.string().optional(),
+              }),
+            ),
+          )
+          .optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const nextState = state.updateUiPrefs(args);
+        return okResult({ ok: true, uiPrefs: nextState.uiPrefs ?? {} });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
   return toolHandlers;
 }
 

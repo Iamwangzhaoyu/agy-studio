@@ -75,6 +75,8 @@ interface Props {
   aiItems?: AgentActivityItem[];
   protectedPaths?: string[];
   onToggleProtectedPath?: (absPath: string) => void;
+  pinnedFiles?: string[];
+  onTogglePinFile?: (absPath: string) => void;
   onRunScript?: (script: ProjectScriptItem) => void;
   pinnedScriptKeys?: string[];
   onTogglePinScript?: (script: ProjectScriptItem) => void;
@@ -151,6 +153,8 @@ export function FileTree({
   aiItems = [],
   protectedPaths = [],
   onToggleProtectedPath,
+  pinnedFiles = [],
+  onTogglePinFile,
   onRunScript,
   pinnedScriptKeys = [],
   onTogglePinScript,
@@ -1143,6 +1147,19 @@ export function FileTree({
                           onClick: () => onOpenFileSplit(node.absPath, 'horizontal', effRepoPath, effRepoColor),
                         },
                       ]),
+                  ...(!node.isDir && onTogglePinFile
+                    ? [
+                        {
+                          id: 'toggle-pin-file',
+                          label: pinnedFiles.includes(node.absPath)
+                            ? (locale === 'zh-CN' ? '取消星标收藏' : 'Unpin File')
+                            : (locale === 'zh-CN' ? '星标收藏置顶' : 'Pin to Top'),
+                          icon: <span style={{ fontSize: '11px' }}>★</span>,
+                          separatorBefore: true,
+                          onClick: () => onTogglePinFile(node.absPath),
+                        },
+                      ]
+                    : []),
                   ...(onToggleProtectedPath
                     ? [
                         {
@@ -1565,6 +1582,42 @@ export function FileTree({
         );
       })()}
 
+      {pinnedFiles.length > 0 && (
+        <div class="pinned-files-section">
+          <div class="pinned-files-header">
+            <span>{locale === 'zh-CN' ? `收藏文件 (${pinnedFiles.length})` : `Pinned (${pinnedFiles.length})`}</span>
+          </div>
+          {pinnedFiles.map((abs) => {
+            const name = abs.split(/[\\/]/).pop() || abs;
+            const matchedRepo = snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
+            return (
+              <div
+                key={abs}
+                class={`tree-row pinned-file-row ${activeFilePath === abs ? 'selected' : ''}`}
+                data-tip={abs}
+                onClick={() => onOpenFile(abs, matchedRepo?.path, matchedRepo?.color)}
+              >
+                <FileIcon name={name} size={13} />
+                <span class="tree-name">{name}</span>
+                {onTogglePinFile && (
+                  <button
+                    type="button"
+                    class="tab-icon-btn pinned-unpin-btn"
+                    data-tip={locale === 'zh-CN' ? '取消收藏' : 'Unpin'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTogglePinFile(abs);
+                    }}
+                  >
+                    <XIcon size={10} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       <div
         ref={scrollContainerRef}
         class="sidebar-scroll"
@@ -1833,6 +1886,23 @@ export function FileTree({
             <button class="context-menu-item" onClick={() => { onAttachPath(ctxMenu.absPath, ctxMenu.isDir, ctxMenu.name); setCtxMenu(null); }}>
               <span style={{ width: '13px', textAlign: 'center', fontWeight: 700 }}>@</span><span>{t(locale, 'attachFileContext')}</span>
             </button>
+            {!ctxMenu.isDir && onTogglePinFile && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  const p = ctxMenu.absPath;
+                  setCtxMenu(null);
+                  onTogglePinFile(p);
+                }}
+              >
+                <span style={{ width: '13px', textAlign: 'center', fontSize: '11px' }}>★</span>
+                <span>
+                  {pinnedFiles.includes(ctxMenu.absPath)
+                    ? (locale === 'zh-CN' ? '取消星标收藏' : 'Unpin from Favorites')
+                    : (locale === 'zh-CN' ? '星标收藏置顶' : 'Pin to Top')}
+                </span>
+              </button>
+            )}
             {onToggleProtectedPath && (
               <button
                 class="context-menu-item"
