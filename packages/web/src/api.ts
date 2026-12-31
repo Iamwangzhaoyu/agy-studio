@@ -51,11 +51,17 @@ export interface SidecarHostApi {
   };
 }
 
+export interface HybridHttpConfig {
+  baseUrl: string;
+  token: string;
+}
+
 declare global {
   interface Window {
     sidecar?: SidecarHostApi;
     __AGY_SIDECAR_MODE__?: boolean;
     __AGY_SIDECAR_TOKEN__?: string;
+    __AGY_HYBRID_HTTP__?: HybridHttpConfig;
   }
 }
 
@@ -65,8 +71,23 @@ export function getSidecarToken(): string | null {
   return typeof tok === 'string' && tok.length > 0 ? tok : null;
 }
 
+export function getHybridHttpConfig(): HybridHttpConfig | null {
+  if (typeof window === 'undefined') return null;
+  const cfg = window.__AGY_HYBRID_HTTP__;
+  if (!cfg || typeof cfg.baseUrl !== 'string' || typeof cfg.token !== 'string') return null;
+  const baseUrl = cfg.baseUrl.trim().replace(/\/+$/, '');
+  const token = cfg.token.trim();
+  if (!baseUrl || !token) return null;
+  return { baseUrl, token };
+}
+
 export function buildSidecarFileRawUrl(absPath: string): string | null {
-  if (!absPath || bridge.getMode() !== 'sidecar') return null;
+  if (!absPath) return null;
+  const hybrid = getHybridHttpConfig();
+  if (hybrid && bridge.getMode() === 'mcp') {
+    return `${hybrid.baseUrl}/api/file-raw?path=${encodeURIComponent(absPath)}&token=${encodeURIComponent(hybrid.token)}`;
+  }
+  if (bridge.getMode() !== 'sidecar') return null;
   if (typeof window !== 'undefined') {
     const proto = window.location?.protocol || '';
     // SafeContentFrame runs on blob: where relative /api/... URLs cannot resolve for <iframe>/<audio>/<video>
@@ -207,6 +228,7 @@ export class AgyBridge {
   private app: App | null = null;
   private mode: 'sidecar' | 'mcp' | 'none' = 'none';
   private connected = false;
+  private mcpConnected = false;
   private initPromise: Promise<void> | null = null;
   private toolResultListeners = new Set<ToolResultHandler>();
   private themeListeners = new Set<ThemeChangeHandler>();
@@ -389,7 +411,12 @@ export class AgyBridge {
       return;
     }
 
-    this.emitStage('引擎已就绪，正在连接 Antigravity 宿主...', 42, 1);
+    const hybrid = getHybridHttpConfig();
+    this.emitStage(
+      hybrid ? 'Hybrid HTTP 通道已就绪，正在加载工作区...' : '引擎已就绪，正在连接 Antigravity 宿主...',
+      hybrid ? 76 : 42,
+      hybrid ? 2 : 1,
+    );
     // Disable autoResize & webMcpBridge to avoid layout thrashing and extra startup probing
     const app = new App(
       { name: 'AGY Studio', version: '1.2.0' },
@@ -429,23 +456,62 @@ export class AgyBridge {
       }
     };
 
-    try {
+    const connectMcpHost = async () => {
       await app.connect();
+      this.mcpConnected = true;
       this.mode = 'mcp';
       this.connected = true;
       this.emitStage('已连接宿主，正在探测当前项目与文件树...', 72, 2);
       const ctx = app.getHostContext();
-      this.lastDetectedWorkspace = this.extractWorkspaceFromContext(ctx);
+      const detectedWs = this.extractWorkspaceFromContext(ctx);
+      if (detectedWs && detectedWs !== this.lastDetectedWorkspace) {
+        this.lastDetectedWorkspace = detectedWs;
+        for (const fn of this.workspaceListeners) fn(detectedWs);
+      }
       if (ctx?.theme) {
-        this.capabilities.theme = ctx.theme === 'light' ? 'light' : 'dark';
+        const nextTheme = ctx.theme === 'light' ? 'light' : 'dark';
+        if (nextTheme !== this.capabilities.theme) {
+          this.capabilities.theme = nextTheme;
+          for (const fn of this.themeListeners) fn(nextTheme);
+        } else {
+          this.capabilities.theme = nextTheme;
+        }
       }
       if (ctx?.styles?.variables) {
         applyHostStyleVariables(ctx.styles.variables);
       }
       const caps = app.getHostCapabilities();
-      this.capabilities.canCallServer = Boolean(caps?.serverTools);
+      this.capabilities.canCallServer = Boolean(hybrid || caps?.serverTools);
       this.capabilities.canUpdateContext = Boolean(caps?.updateModelContext);
       this.capabilities.canSendMessage = Boolean(caps?.message);
+      if (this.contextPills.length > 0 && this.capabilities.canUpdateContext) {
+        void this.syncContextPills();
+      }
+    };
+
+    if (hybrid) {
+      // Zero-wait first paint: unlock HTTP direct data plane immediately while MCP handshake completes in background
+      this.mode = 'mcp';
+      this.connected = true;
+      this.capabilities = {
+        canCallServer: true,
+        canUpdateContext: true,
+        canSendMessage: true,
+        theme:
+          typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches
+            ? 'light'
+            : 'dark',
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        void connectMcpHost().catch(() => {
+          // Keep Hybrid HTTP data plane active even if host postMessage handshake is unavailable
+        });
+      }
+      return;
+    }
+
+    try {
+      await connectMcpHost();
     } catch {
       // Standalone browser preview fallback
       this.mode = 'none';
@@ -541,7 +607,8 @@ export class AgyBridge {
     name: string,
     args: Record<string, unknown> = {},
   ): Promise<T> {
-    if (!this.connected || (this.mode === 'mcp' && !this.app)) {
+    const hybrid = this.mode === 'mcp' ? getHybridHttpConfig() : null;
+    if (!this.connected || (this.mode === 'mcp' && !hybrid && !this.app)) {
       throw new Error(`AGY Studio host not connected (tried to call ${name})`);
     }
 
@@ -556,25 +623,51 @@ export class AgyBridge {
       await this.acquireSlot(isTermPoll);
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
-        if (this.mode === 'sidecar') {
-          const fetchFn = window.sidecar?.fetch
-            ? window.sidecar.fetch.bind(window.sidecar)
-            : window.fetch.bind(window);
+        if (this.mode === 'sidecar' || hybrid) {
+          const fetchFn =
+            this.mode === 'sidecar' && window.sidecar?.fetch
+              ? window.sidecar.fetch.bind(window.sidecar)
+              : window.fetch.bind(window);
+          const endpoint = hybrid ? `${hybrid.baseUrl}/api/tool` : '/api/tool';
           const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-          const sidecarToken = getSidecarToken();
-          if (sidecarToken) headers['X-Agy-Token'] = sidecarToken;
-          const resp = await Promise.race([
-            fetchFn('/api/tool', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ name, args }),
-            }),
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => {
-                reject(new Error(`工具 ${name} 响应超时（${Math.round(timeoutMs / 1000)}s），请重试`));
-              }, timeoutMs);
-            }),
-          ]);
+          const authToken = hybrid ? hybrid.token : getSidecarToken();
+          if (authToken) headers['X-Agy-Token'] = authToken;
+          let resp: Response;
+          try {
+            resp = await Promise.race([
+              fetchFn(endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ name, args }),
+              }),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                  reject(new Error(`工具 ${name} 响应超时（${Math.round(timeoutMs / 1000)}s），请重试`));
+                }, timeoutMs);
+              }),
+            ]);
+          } catch (httpErr) {
+            if (hybrid && this.app && this.mcpConnected) {
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              const fallbackRes = await Promise.race([
+                this.app.callServerTool({ name, arguments: args }),
+                new Promise<never>((_, reject) => {
+                  timer = setTimeout(() => {
+                    reject(new Error(`工具 ${name} 响应超时（${Math.round(timeoutMs / 1000)}s），请重试`));
+                  }, timeoutMs);
+                }),
+              ]);
+              const fallbackData = extractStructured<T & { error?: string }>(fallbackRes);
+              if (fallbackRes.isError || fallbackData?.error) {
+                throw new Error(fallbackData?.error || `Tool ${name} failed`);
+              }
+              return (fallbackData ?? {}) as T;
+            }
+            throw httpErr;
+          }
           const payload = (await resp.json()) as { ok?: boolean; result?: T; error?: string };
           if (!resp.ok || !payload?.ok) {
             const msg = payload?.error || `Tool ${name} failed (HTTP ${resp.status})`;
@@ -706,7 +799,7 @@ export class AgyBridge {
         // ignore fallback
       }
     }
-    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'mcp' && this.app && this.mcpConnected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({
           content: this.contextPills.map((p) => ({
@@ -753,8 +846,9 @@ export class AgyBridge {
     lastAttachUri?: string;
   } {
     const sc = typeof window !== 'undefined' ? window.sidecar : undefined;
+    const effectiveMode = this.mode === 'mcp' && getHybridHttpConfig() ? 'mcp-hybrid' : this.mode;
     return {
-      mode: this.mode,
+      mode: effectiveMode,
       hasSidecar: Boolean(sc),
       hasConversationId: Boolean(sc?.conversationId),
       hasAddArtifactComment: Boolean(sc?.ui?.addArtifactComment),
@@ -800,7 +894,7 @@ export class AgyBridge {
         // Fallback to clipboard below
       }
     }
-    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'mcp' && this.app && this.mcpConnected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({
           content: this.contextPills.map((p) => ({
@@ -865,7 +959,7 @@ export class AgyBridge {
       }
       return;
     }
-    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'mcp' && this.app && this.mcpConnected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({
           content: this.contextPills.map((p) => ({
@@ -894,7 +988,7 @@ export class AgyBridge {
       }
       return;
     }
-    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
+    if (this.mode === 'mcp' && this.app && this.mcpConnected && this.capabilities.canUpdateContext) {
       try {
         await this.app.updateModelContext({ content: [] });
       } catch {
@@ -917,7 +1011,7 @@ export class AgyBridge {
         // Fallback to clipboard below
       }
     }
-    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canSendMessage) {
+    if (this.mode === 'mcp' && this.app && this.mcpConnected && this.capabilities.canSendMessage) {
       try {
         const params: Record<string, unknown> = {
           role: 'user',
@@ -1111,7 +1205,8 @@ export class AgyBridge {
     onEvent: (ev: SidecarRealtimeEvent) => void;
     onFallbackError?: () => void;
   }): () => void {
-    if (this.mode !== 'sidecar' || typeof window === 'undefined') {
+    const hybrid = this.mode === 'mcp' ? getHybridHttpConfig() : null;
+    if ((this.mode !== 'sidecar' && !hybrid) || typeof window === 'undefined') {
       return () => {};
     }
     let stopped = false;
@@ -1134,13 +1229,17 @@ export class AgyBridge {
           if (sinceAiTs > 0) qs.set('sinceAiTs', String(sinceAiTs));
           qs.set('timeoutMs', '25000');
 
-          const fetchFn = window.sidecar?.fetch
-            ? window.sidecar.fetch.bind(window.sidecar)
-            : window.fetch.bind(window);
+          const fetchFn =
+            this.mode === 'sidecar' && window.sidecar?.fetch
+              ? window.sidecar.fetch.bind(window.sidecar)
+              : window.fetch.bind(window);
           const pollHeaders: Record<string, string> = {};
-          const sidecarToken = getSidecarToken();
-          if (sidecarToken) pollHeaders['X-Agy-Token'] = sidecarToken;
-          const resp = await fetchFn(`/api/events/poll?${qs.toString()}`, {
+          const authToken = hybrid ? hybrid.token : getSidecarToken();
+          if (authToken) pollHeaders['X-Agy-Token'] = authToken;
+          const pollUrl = hybrid
+            ? `${hybrid.baseUrl}/api/events/poll?${qs.toString()}`
+            : `/api/events/poll?${qs.toString()}`;
+          const resp = await fetchFn(pollUrl, {
             method: 'GET',
             headers: pollHeaders,
             signal: ac.signal,

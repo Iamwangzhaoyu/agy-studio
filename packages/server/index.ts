@@ -10,9 +10,11 @@ import { LspEngine, type LspEngineOptions } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
 import {
   registerAgyStudioCapabilities,
+  type HybridHttpBinding,
   type RegisteredToolHandler,
   type ServerServices,
 } from './register-tools';
+import { startHybridMcpHttpServer, type HybridMcpHttpServerHandle } from './sidecar';
 import { StateStore } from './state';
 import { TerminalEngine } from './terminal-engine';
 
@@ -20,6 +22,7 @@ export interface CreateServerOptions {
   dataDir?: string;
   htmlPath?: string;
   lspOptions?: LspEngineOptions;
+  hybridHttp?: HybridHttpBinding;
 }
 
 export function createAgyStudioServer(options: CreateServerOptions = {}): {
@@ -52,7 +55,12 @@ export function createAgyStudioServer(options: CreateServerOptions = {}): {
   );
 
   const services: ServerServices = { state, queue, git, fs, terminal, lsp, watcher, history };
-  const toolHandlers = registerAgyStudioCapabilities(mcp, services, options.htmlPath);
+  const toolHandlers = registerAgyStudioCapabilities(
+    mcp,
+    services,
+    options.htmlPath,
+    options.hybridHttp,
+  );
   return { mcp, services, toolHandlers };
 }
 
@@ -71,20 +79,57 @@ const isDirectRun =
   (process.argv[1].endsWith('server.mjs') || process.argv[1].endsWith('index.ts'));
 
 if (isDirectRun) {
-  const dataDir = parseDataDirArg(process.argv.slice(2));
-  const { mcp, services } = createAgyStudioServer({ dataDir });
-  const cleanup = () => {
-    services.watcher.disposeAll();
-    services.terminal.disposeAll();
-    services.lsp.disposeAll();
-  };
-  process.on('beforeExit', cleanup);
-  process.on('exit', cleanup);
-  process.on('SIGINT', () => { cleanup(); process.exit(0); });
-  process.on('SIGTERM', () => { cleanup(); process.exit(0); });
-  const transport = new StdioServerTransport();
-  transport.onclose = cleanup;
-  mcp.connect(transport).catch((err) => {
+  void (async () => {
+    const dataDir = parseDataDirArg(process.argv.slice(2));
+    let serverBundle: ReturnType<typeof createAgyStudioServer> | null = null;
+    let hybridHandle: HybridMcpHttpServerHandle | null = null;
+    try {
+      hybridHandle = await startHybridMcpHttpServer({
+        services: () => serverBundle!.services,
+        toolHandlers: () => serverBundle!.toolHandlers,
+        dataDir,
+      });
+    } catch {
+      // Fallback gracefully to classic inline MCP App resource if local loopback bind fails
+      hybridHandle = null;
+    }
+    serverBundle = createAgyStudioServer({
+      dataDir,
+      ...(hybridHandle
+        ? {
+            hybridHttp: {
+              getOrigin: () => hybridHandle!.baseUrl,
+              getToken: () => hybridHandle!.token,
+            },
+          }
+        : {}),
+    });
+    const { mcp, services } = serverBundle;
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (hybridHandle) {
+        void hybridHandle.close();
+      }
+      services.watcher.disposeAll();
+      services.terminal.disposeAll();
+      services.lsp.disposeAll();
+    };
+    process.on('beforeExit', cleanup);
+    process.on('exit', cleanup);
+    process.on('SIGINT', () => {
+      cleanup();
+      process.exit(0);
+    });
+    process.on('SIGTERM', () => {
+      cleanup();
+      process.exit(0);
+    });
+    const transport = new StdioServerTransport();
+    transport.onclose = cleanup;
+    await mcp.connect(transport);
+  })().catch((err) => {
     process.stderr.write(`[agy-studio] Fatal startup error: ${err instanceof Error ? err.stack : String(err)}\n`);
     process.exit(1);
   });

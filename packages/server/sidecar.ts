@@ -561,6 +561,403 @@ export function expandCompressedSingleFileHtml(rawHtml: string): string {
 }
 
 /**
+ * Extract merged inline CSS and module JS from dist/app.html (expanding gzip-inlined payloads first)
+ * so Hybrid MCP mode can serve them over local loopback HTTP with immutable caching.
+ */
+export function extractInlineAssetsFromHtml(
+  rawHtml: string,
+): { css: string; js: string; versionHash: string } | null {
+  if (!rawHtml || typeof rawHtml !== 'string') return null;
+  const expanded = expandCompressedSingleFileHtml(rawHtml);
+
+  const cssParts: string[] = [];
+  const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = styleRe.exec(expanded)) !== null) {
+    if (m[1]) cssParts.push(m[1]);
+  }
+
+  const jsParts: string[] = [];
+  const moduleScriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  while ((m = moduleScriptRe.exec(expanded)) !== null) {
+    const attrs = m[1] || '';
+    const body = m[2] || '';
+    if (!body.trim()) continue;
+    if (/\bsrc\s*=/i.test(attrs)) continue;
+    if (/\btype\s*=\s*["']text\/plain["']/i.test(attrs)) continue;
+    if (/\btype\s*=\s*["']module["']/i.test(attrs) || /\bid\s*=\s*["']agy-preexpanded-js["']/i.test(attrs)) {
+      jsParts.push(body);
+    }
+  }
+
+  const js = jsParts.join('\n').trim();
+  if (!js) return null;
+  const css = cssParts.join('\n');
+  const versionHash = crypto
+    .createHash('sha256')
+    .update(css)
+    .update('\0')
+    .update(js)
+    .digest('hex')
+    .slice(0, 12);
+
+  return { css, js, versionHash };
+}
+
+/**
+ * Build a tiny (<2KB) MCP App HTML shell that loads app.css & app.js from the local Hybrid HTTP server
+ * and injects window.__AGY_HYBRID_HTTP__ = { baseUrl, token }.
+ */
+export function buildHybridMcpShellHtml(opts: {
+  baseUrl: string;
+  token: string;
+  versionHash: string;
+}): string {
+  const safeBase = opts.baseUrl.replace(/\/+$/, '');
+  const safeHash = encodeURIComponent(opts.versionHash);
+  const configJson = JSON.stringify({ baseUrl: safeBase, token: opts.token }).replace(/</g, '\\u003c');
+  return (
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">` +
+    `<meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>AGY Studio</title>` +
+    `<style>html,body,#root{margin:0;padding:0;width:100%;height:100%;background:#111318;color:#d4d8e0;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}</style>` +
+    `<link rel="stylesheet" href="${safeBase}/assets/app.css?v=${safeHash}" crossorigin>` +
+    `<script>window.__AGY_HYBRID_HTTP__=${configJson};</script>` +
+    `</head><body><div id="root"></div>` +
+    `<script type="module" crossorigin src="${safeBase}/assets/app.js?v=${safeHash}" ` +
+    `onerror="var r=document.getElementById('root');if(r)r.innerHTML='<div style=&quot;padding:24px;font-family:system-ui;color:#cbd5e1;font-size:13px&quot;>AGY Studio 本地极速服务暂不可达，请重新打开面板。</div>';"></script>` +
+    `</body></html>`
+  );
+}
+
+export interface HybridMcpHttpServerOptions {
+  services:
+    | {
+        watcher: SidecarEventWatcherLike;
+        state?: { getProject?: (id: string) => { roots?: string[] } | null | undefined };
+        fs: { getAllowedRoots: () => string[] };
+      }
+    | (() => {
+        watcher: SidecarEventWatcherLike;
+        state?: { getProject?: (id: string) => { roots?: string[] } | null | undefined };
+        fs: { getAllowedRoots: () => string[] };
+      });
+  toolHandlers: Map<string, RegisteredToolHandler> | (() => Map<string, RegisteredToolHandler>);
+  htmlPath?: string;
+  dataDir?: string;
+}
+
+export interface HybridMcpHttpServerHandle {
+  baseUrl: string;
+  token: string;
+  close: () => Promise<void>;
+}
+
+/**
+ * Start an ephemeral 127.0.0.1:0 loopback HTTP server for Hybrid MCP mode.
+ * Serves mtime-cached static /assets/app.css & /assets/app.js plus token-authenticated
+ * /api/tool, /api/events/poll, /api/file-raw, and /api/preview-proxy with CORS support
+ * for sandboxed MCP App iframes (including opaque Origin: null).
+ */
+export interface HybridMcpRequestHandlerHandle {
+  token: string;
+  handler: http.RequestListener;
+}
+
+/**
+ * Create the pure HTTP request listener for Hybrid MCP mode (used by startHybridMcpHttpServer
+ * and directly testable without opening OS sockets).
+ */
+export function createHybridMcpRequestHandler(
+  opts: HybridMcpHttpServerOptions,
+): HybridMcpRequestHandlerHandle {
+  const token = createSidecarSessionToken();
+  const getServices = () => (typeof opts.services === 'function' ? opts.services() : opts.services);
+  const getToolHandlers = () =>
+    typeof opts.toolHandlers === 'function' ? opts.toolHandlers() : opts.toolHandlers;
+
+  let assetCache: {
+    path: string;
+    mtimeMs: number;
+    css: string;
+    js: string;
+    versionHash: string;
+  } | null = null;
+
+  const getAssets = (): { css: string; js: string; versionHash: string } | null => {
+    const targetPath = opts.htmlPath || resolveAppHtmlPath();
+    try {
+      const st = fs.statSync(targetPath);
+      if (assetCache && assetCache.path === targetPath && assetCache.mtimeMs === st.mtimeMs) {
+        return { css: assetCache.css, js: assetCache.js, versionHash: assetCache.versionHash };
+      }
+      const raw = fs.readFileSync(targetPath, 'utf8');
+      const extracted = extractInlineAssetsFromHtml(raw);
+      if (!extracted) return null;
+      assetCache = { path: targetPath, mtimeMs: st.mtimeMs, ...extracted };
+      return extracted;
+    } catch {
+      return null;
+    }
+  };
+
+  const buildCorsHeaders = (req: http.IncomingMessage): Record<string, string> => {
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    return {
+      'Access-Control-Allow-Origin': rawOrigin || '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Agy-Token',
+      Vary: 'Origin',
+    };
+  };
+
+  const validateHybridAuth = (
+    req: http.IncomingMessage,
+    parsedUrl: URL,
+    requireJson: boolean,
+  ): { ok: true } | { ok: false; status: number; error: string } => {
+    if (req.headers.host !== undefined && !isLoopbackHostHeader(req.headers.host)) {
+      return { ok: false, status: 403, error: 'Forbidden: non-loopback Host header' };
+    }
+    const tokenHeader = typeof req.headers['x-agy-token'] === 'string' ? req.headers['x-agy-token'] : '';
+    const tokenQuery = parsedUrl.searchParams.get('token') || '';
+    const provided = (tokenHeader || tokenQuery).trim();
+    if (!timingSafeTokenEqual(provided, token)) {
+      return { ok: false, status: 403, error: 'Forbidden: missing or invalid hybrid session token' };
+    }
+    if (requireJson) {
+      const ct = (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        return { ok: false, status: 415, error: 'Unsupported Media Type: Content-Type application/json required' };
+      }
+    }
+    return { ok: true };
+  };
+
+  const handler: http.RequestListener = (req, res) => {
+    const cors = buildCorsHeaders(req);
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const urlPath = parsedUrl.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { ...cors, 'Access-Control-Max-Age': '600' });
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/health') {
+      res.writeHead(200, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, mode: 'mcp-hybrid', version: '1.2.0' }));
+      return;
+    }
+
+    if (req.method === 'GET' && (urlPath === '/assets/app.css' || urlPath === '/assets/app.js')) {
+      const assets = getAssets();
+      if (!assets) {
+        res.writeHead(404, {
+          'Access-Control-Allow-Origin': '*',
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end('Assets not available');
+        return;
+      }
+      const isCss = urlPath === '/assets/app.css';
+      res.writeHead(200, {
+        'Access-Control-Allow-Origin': '*',
+        'Content-Type': isCss ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(isCss ? assets.css : assets.js);
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/preview-proxy') {
+      if (req.headers.host !== undefined && !isLoopbackHostHeader(req.headers.host)) {
+        res.writeHead(403, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: non-loopback Host header' }));
+        return;
+      }
+      void fetchLoopbackPreviewHtml(parsedUrl.searchParams.get('target') || '').then((out) => {
+        if (res.writableEnded) return;
+        res.writeHead(out.status, { ...cors, 'Content-Type': out.contentType });
+        res.end(out.body);
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/file-raw') {
+      const auth = validateHybridAuth(req, parsedUrl, false);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
+      const providedToken = String(req.headers['x-agy-token'] || parsedUrl.searchParams.get('token') || '');
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      void serveRawFileRequest({
+        rawPath: parsedUrl.searchParams.get('path') || '',
+        token: providedToken,
+        expectedToken: token,
+        allowedRoots: getServices().fs.getAllowedRoots(),
+        rangeHeader,
+      }).then((served) => {
+        if (res.writableEnded) return;
+        res.writeHead(served.status, { ...cors, ...served.headers });
+        if (served.errorBody !== undefined || !served.filePath) {
+          res.end(served.errorBody ?? '');
+          return;
+        }
+        const start = served.start ?? 0;
+        const end = served.end ?? -1;
+        if (end < start) {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(served.filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        stream.pipe(res);
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/events/poll') {
+      const auth = validateHybridAuth(req, parsedUrl, false);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
+      const ac = new AbortController();
+      req.on('close', () => ac.abort());
+      const sinceAiRaw = parsedUrl.searchParams.get('sinceAiTs');
+      const timeoutRaw = parsedUrl.searchParams.get('timeoutMs');
+      void pollSidecarEvents(getServices(), getToolHandlers(), {
+        projectId: parsedUrl.searchParams.get('projectId') || undefined,
+        sinceRev: parsedUrl.searchParams.get('sinceRev') || undefined,
+        sinceAiTs: sinceAiRaw ? Number(sinceAiRaw) : undefined,
+        timeoutMs: timeoutRaw ? Number(timeoutRaw) : undefined,
+        signal: ac.signal,
+        activityDir: opts.dataDir,
+      })
+        .then((out) => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(out));
+        })
+        .catch((err) => {
+          if (res.writableEnded) return;
+          res.writeHead(500, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+        });
+      return;
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/tool') {
+      const auth = validateHybridAuth(req, parsedUrl, true);
+      if (!auth.ok) {
+        res.writeHead(auth.status, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
+      const MAX_BODY_BYTES = 16 * 1024 * 1024;
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let aborted = false;
+      req.on('error', () => {
+        aborted = true;
+        if (!res.writableEnded) {
+          res.writeHead(400, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Request stream error' }));
+        }
+      });
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          aborted = true;
+          if (!res.writableEnded) {
+            res.writeHead(413, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'Payload Too Large (limit 16MB)' }));
+          }
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        if (aborted) return;
+        void (async () => {
+          try {
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+            const out = await invokeSidecarTool(
+              getToolHandlers(),
+              String(parsed.name || ''),
+              parsed.args && typeof parsed.args === 'object'
+                ? (parsed.args as Record<string, unknown>)
+                : {},
+            );
+            if (!res.writableEnded) {
+              res.writeHead(200, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify(out));
+            }
+          } catch (err) {
+            if (!res.writableEnded) {
+              res.writeHead(400, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+            }
+          }
+        })();
+      });
+      return;
+    }
+
+    res.writeHead(404, { ...cors, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+  };
+
+  return { token, handler };
+}
+
+/**
+ * Start an ephemeral 127.0.0.1:0 loopback HTTP server for Hybrid MCP mode.
+ */
+export async function startHybridMcpHttpServer(
+  opts: HybridMcpHttpServerOptions,
+): Promise<HybridMcpHttpServerHandle> {
+  const { token, handler } = createHybridMcpRequestHandler(opts);
+  const server = http.createServer(handler);
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  server.unref();
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind Hybrid MCP HTTP server port');
+  }
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  return {
+    baseUrl,
+    token,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/**
  * Inject Antigravity Sidecar preload script, mode flag, and optional session token right after <head>.
  */
 export function renderSidecarHtml(rawHtml: string, sessionToken?: string): string {

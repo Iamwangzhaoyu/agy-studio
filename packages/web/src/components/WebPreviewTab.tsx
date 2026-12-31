@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
-import { bridge, copyToClipboard, isImeComposing } from '../api';
+import { bridge, copyToClipboard, getHybridHttpConfig, isImeComposing } from '../api';
 import { CopyIcon, ExternalIcon, PencilIcon, RefreshIcon, SparklesIcon, XIcon } from './Icons';
 
 export interface PickedDomElement {
@@ -34,8 +34,10 @@ interface Props {
 
 function buildProxySrc(rawUrl: string): string {
   const isSidecar = bridge.getMode() === 'sidecar';
-  if (!isSidecar) return rawUrl;
+  const hybrid = !isSidecar && bridge.getMode() === 'mcp' ? getHybridHttpConfig() : null;
+  if (!isSidecar && !hybrid) return rawUrl;
   const qs = new URLSearchParams({ target: rawUrl });
+  if (hybrid) return `${hybrid.baseUrl}/api/preview-proxy?${qs.toString()}`;
   return `/api/preview-proxy?${qs.toString()}`;
 }
 
@@ -255,7 +257,7 @@ export function WebPreviewTab({
     }
   };
 
-  const isSidecar = bridge.getMode() === 'sidecar';
+  const isSidecar = bridge.getMode() === 'sidecar' || (bridge.getMode() === 'mcp' && Boolean(getHybridHttpConfig()));
   const iframeSrc = `${buildProxySrc(url)}${buildProxySrc(url).includes('?') ? '&' : '?'}_r=${reloadTick}`;
 
   return (

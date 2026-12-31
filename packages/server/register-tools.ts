@@ -20,6 +20,7 @@ import type { HistoryEngine } from './history-engine';
 import type { LspEngine } from './lsp-engine';
 import { RepoWriteQueue } from './queue';
 import { assertWithinAllowedRoots, execGit } from './security';
+import { buildHybridMcpShellHtml, extractInlineAssetsFromHtml } from './sidecar';
 import { StateStore } from './state';
 import { TerminalEngine } from './terminal-engine';
 
@@ -229,10 +230,16 @@ async function resolveCurrentWorkspace(
   );
 }
 
+export interface HybridHttpBinding {
+  getOrigin: () => string | null;
+  getToken: () => string | null;
+}
+
 export function registerAgyStudioCapabilities(
   mcp: McpServer,
   services: ServerServices,
   htmlPathOverride?: string,
+  hybridHttp?: HybridHttpBinding,
 ): Map<string, RegisteredToolHandler> {
   const { state, git, fs: fsEngine, terminal, lsp, watcher, history } = services;
   const toolHandlers = new Map<string, RegisteredToolHandler>();
@@ -384,7 +391,22 @@ export function registerAgyStudioCapabilities(
   }, 20);
   if (typeof initTimer.unref === 'function') initTimer.unref();
 
-  // 1. UI Resource (mtime-cached in memory + supports live reload via AGY_STUDIO_HTML_PATH)
+  const buildUiMeta = (origin?: string | null) => ({
+    prefersBorder: false,
+    ...(origin
+      ? {
+          csp: {
+            resourceDomains: [origin],
+            connectDomains: [origin],
+            frameDomains: [origin],
+          },
+        }
+      : {}),
+  });
+
+  let hybridHashCache: { path: string; mtimeMs: number; versionHash: string | null } | null = null;
+
+  // 1. UI Resource (mtime-cached in memory + Hybrid MCP instant shell with CSP allowlist)
   mcp.registerResource(
     'agy_studio_app',
     APP_RESOURCE_URI,
@@ -393,16 +415,16 @@ export function registerAgyStudioCapabilities(
       description: 'Lightweight multi-project IDE, global search & multi-repo Git workbench UI',
       mimeType: APP_RESOURCE_MIME,
       _meta: {
-        ui: {
-          prefersBorder: false,
-        },
+        ui: buildUiMeta(hybridHttp?.getOrigin()),
       },
     },
     async () => {
       const targetPath = htmlPathOverride || resolveDefaultHtmlPath();
       let html = '';
-      if (fs.existsSync(targetPath)) {
-        const mtimeMs = fs.statSync(targetPath).mtimeMs;
+      let mtimeMs = 0;
+      const exists = fs.existsSync(targetPath);
+      if (exists) {
+        mtimeMs = fs.statSync(targetPath).mtimeMs;
         if (htmlCache && htmlCache.path === targetPath && htmlCache.mtimeMs === mtimeMs) {
           html = htmlCache.html;
         } else {
@@ -415,6 +437,39 @@ export function registerAgyStudioCapabilities(
           <p>Expected <code>${targetPath}</code>. Run <code>npm run build</code> to generate the UI bundle.</p>
         </body></html>`;
       }
+
+      const hybridOrigin = hybridHttp?.getOrigin() || null;
+      const hybridToken = hybridHttp?.getToken() || null;
+      if (exists && hybridOrigin && hybridToken) {
+        let versionHash: string | null;
+        if (hybridHashCache && hybridHashCache.path === targetPath && hybridHashCache.mtimeMs === mtimeMs) {
+          versionHash = hybridHashCache.versionHash;
+        } else {
+          const extracted = extractInlineAssetsFromHtml(html);
+          versionHash = extracted ? extracted.versionHash : null;
+          hybridHashCache = { path: targetPath, mtimeMs, versionHash };
+        }
+        if (versionHash) {
+          const shellHtml = buildHybridMcpShellHtml({
+            baseUrl: hybridOrigin,
+            token: hybridToken,
+            versionHash,
+          });
+          return {
+            contents: [
+              {
+                uri: APP_RESOURCE_URI,
+                mimeType: APP_RESOURCE_MIME,
+                text: shellHtml,
+                _meta: {
+                  ui: buildUiMeta(hybridOrigin),
+                },
+              },
+            ],
+          };
+        }
+      }
+
       return {
         contents: [
           {
@@ -422,9 +477,7 @@ export function registerAgyStudioCapabilities(
             mimeType: APP_RESOURCE_MIME,
             text: html,
             _meta: {
-              ui: {
-                prefersBorder: false,
-              },
+              ui: buildUiMeta(null),
             },
           },
         ],
