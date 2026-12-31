@@ -36,6 +36,11 @@ const OPEN_TOOL_META = {
   ui: {
     resourceUri: APP_RESOURCE_URI,
   },
+  'com.google.antigravity/ui': {
+    entrypoints: [
+      { type: 'aux_pane', title: 'AGY Studio (MCP @联动)', hideFloatingComposer: true },
+    ],
+  },
 };
 
 export type RegisteredToolHandler = (
@@ -364,9 +369,18 @@ export function registerAgyStudioCapabilities(
       .catch(() => {});
   };
 
-  // Pre-warm active project snapshot in background after startup (0ms blocking) so first UI open renders instantly
+  // Pre-warm active project snapshot & HTML resource asynchronously after startup (0ms blocking)
   const initTimer = setTimeout(() => {
     warmActiveProjectAsync(state.getState().activeProjectId);
+    const targetPath = htmlPathOverride || resolveDefaultHtmlPath();
+    void fs.promises
+      .stat(targetPath)
+      .then((st) =>
+        fs.promises.readFile(targetPath, 'utf8').then((html) => {
+          htmlCache = { path: targetPath, mtimeMs: st.mtimeMs, html };
+        }),
+      )
+      .catch(() => {});
   }, 20);
   if (typeof initTimer.unref === 'function') initTimer.unref();
 

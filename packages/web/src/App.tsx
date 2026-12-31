@@ -2117,7 +2117,12 @@ export function App(): JSX.Element {
       pageTitle: cleanLabel,
     });
     if (status === 'attached') {
-      showToast(`已挂入 Antigravity 对话：${cleanLabel}`, 'success');
+      showToast(
+        bridge.getMode() === 'sidecar'
+          ? `已加入上下文篮并复制 @路径：${cleanLabel}（输入框胶囊请用「MCP @联动」入口）`
+          : `已挂入 Antigravity 输入框：${cleanLabel}`,
+        'success',
+      );
     } else if (status === 'attached-global') {
       showToast('已装入上下文篮并复制路径（全局视图未绑定对话，在对话右侧分栏使用或点篮子直发）', 'info');
     } else {

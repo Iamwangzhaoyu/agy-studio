@@ -789,10 +789,10 @@ export class AgyBridge {
           ...(fallbackConvId ? { fallbackConversationId: fallbackConvId } : {}),
         });
         this.lastAttachUri = safeUri;
+        const refMatch = latestPill.text.match(/Referenced (?:File|Directory):\s*(.+)/);
+        const copyText = refMatch ? `@${refMatch[1].trim()}` : latestPill.text;
+        await copyToClipboard(copyText);
         if (!fallbackConvId) {
-          const refMatch = latestPill.text.match(/Referenced (?:File|Directory):\s*(.+)/);
-          const copyText = refMatch ? `@${refMatch[1].trim()}` : latestPill.text;
-          await copyToClipboard(copyText);
           return 'attached-global';
         }
         return 'attached';
