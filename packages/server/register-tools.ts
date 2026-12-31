@@ -3227,6 +3227,15 @@ export function registerAgyStudioCapabilities(
             }),
           )
           .optional(),
+        sidecarBridge: z
+          .object({
+            mode: z.string(),
+            hasSidecar: z.boolean(),
+            hasConversationId: z.boolean(),
+            hasAddArtifactComment: z.boolean(),
+            lastAttachUri: z.string().optional(),
+          })
+          .optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -3255,6 +3264,17 @@ export function registerAgyStudioCapabilities(
                 ...(f.absPath ? { absPath: f.absPath } : {}),
                 text: f.text.slice(0, 4000),
               }))
+            : undefined,
+          sidecarBridge: args.sidecarBridge
+            ? {
+                mode: args.sidecarBridge.mode.slice(0, 32),
+                hasSidecar: Boolean(args.sidecarBridge.hasSidecar),
+                hasConversationId: Boolean(args.sidecarBridge.hasConversationId),
+                hasAddArtifactComment: Boolean(args.sidecarBridge.hasAddArtifactComment),
+                ...(args.sidecarBridge.lastAttachUri
+                  ? { lastAttachUri: args.sidecarBridge.lastAttachUri.slice(0, 512) }
+                  : {}),
+              }
             : undefined,
           updatedAt: Date.now(),
         });

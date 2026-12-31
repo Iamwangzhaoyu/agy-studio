@@ -118,6 +118,13 @@ export interface ActiveFocusContext {
   latestTerminalError?: string | null;
   protectedPaths?: string[];
   attachedFiles?: Array<{ label: string; absPath?: string; text: string }>;
+  sidecarBridge?: {
+    mode: string;
+    hasSidecar: boolean;
+    hasConversationId: boolean;
+    hasAddArtifactComment: boolean;
+    lastAttachUri?: string;
+  };
   updatedAt: number;
 }
 

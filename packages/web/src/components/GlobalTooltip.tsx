@@ -66,6 +66,8 @@ export function GlobalTooltip(): JSX.Element | null {
       return null;
     };
 
+    let lastTooltipActiveTs = 0;
+
     const onPointerOver = (e: PointerEvent) => {
       const found = findTipTarget(e.target);
       if (!found) {
@@ -76,8 +78,10 @@ export function GlobalTooltip(): JSX.Element | null {
       activeElRef.current = found.el;
       clearTimer();
 
+      const delayMs = Date.now() - lastTooltipActiveTs < 500 ? 80 : 320;
       timerRef.current = window.setTimeout(() => {
         if (!activeElRef.current || !document.contains(activeElRef.current)) return;
+        lastTooltipActiveTs = Date.now();
         const r = activeElRef.current.getBoundingClientRect();
         setPos({ left: VIEWPORT_MARGIN, top: VIEWPORT_MARGIN, ready: false });
         setTarget({
@@ -91,13 +95,14 @@ export function GlobalTooltip(): JSX.Element | null {
             height: r.height,
           },
         });
-      }, 120);
+      }, delayMs);
     };
 
     const onPointerOut = (e: PointerEvent) => {
       if (!activeElRef.current) return;
       const related = e.relatedTarget as Node | null;
       if (related && activeElRef.current.contains(related)) return;
+      if (lastTooltipActiveTs > 0) lastTooltipActiveTs = Date.now();
       hide();
     };
 

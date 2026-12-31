@@ -621,10 +621,11 @@ export function QuickOpen({
                 {t(locale, 'noFilesFound')}
               </div>
             ) : (
-              filteredFiles.map(({ item, nameIndices }, idx) => {
+              filteredFiles.map(({ item, nameIndices, pathIndices }, idx) => {
                 const name = item.relPath.split('/').pop() || item.relPath;
                 const dir = item.relPath.includes('/') ? item.relPath.slice(0, item.relPath.lastIndexOf('/')) : '';
                 const dirLabel = dir ? `${item.repoName}/${dir}` : item.repoName;
+                const dirIndices = pathIndices?.filter((i) => i < dirLabel.length);
                 const isRecent = !fileFilter && mruRank.has(item.absPath);
                 return (
                   <div
@@ -637,7 +638,7 @@ export function QuickOpen({
                     <FileIcon name={name} />
                     <span class="tree-row-label file-label-pair">
                       <span class="file-label-name">{renderHighlighted(name, nameIndices)}</span>
-                      <span class="file-label-path">{dirLabel}</span>
+                      <span class="file-label-path">{renderHighlighted(dirLabel, dirIndices)}</span>
                     </span>
                     {isRecent && <span class="kbd" style={{ fontSize: '9px' }}>最近</span>}
                   </div>

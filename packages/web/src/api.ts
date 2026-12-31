@@ -721,6 +721,25 @@ export class AgyBridge {
     }
   }
 
+  private lastAttachUri?: string;
+
+  getSidecarBridgeDiagnostics(): {
+    mode: string;
+    hasSidecar: boolean;
+    hasConversationId: boolean;
+    hasAddArtifactComment: boolean;
+    lastAttachUri?: string;
+  } {
+    const sc = typeof window !== 'undefined' ? window.sidecar : undefined;
+    return {
+      mode: this.mode,
+      hasSidecar: Boolean(sc),
+      hasConversationId: Boolean(sc?.conversationId),
+      hasAddArtifactComment: Boolean(sc?.ui?.addArtifactComment),
+      ...(this.lastAttachUri ? { lastAttachUri: this.lastAttachUri } : {}),
+    };
+  }
+
   private async syncContextPills(latestPill?: {
     id: string;
     label: string;
@@ -728,13 +747,14 @@ export class AgyBridge {
     uri?: string;
     pageTitle?: string;
     selection?: string;
-  }): Promise<'attached' | 'copied'> {
+  }): Promise<'attached' | 'attached-global' | 'copied'> {
     const combined = this.contextPills.map((p) => p.text).join('\n\n');
     if (this.mode === 'sidecar' && window.sidecar?.ui?.addArtifactComment && latestPill) {
       try {
+        const rawUri = latestPill.uri?.trim();
         const safeUri =
-          latestPill.uri && latestPill.uri.startsWith('agy-studio://')
-            ? latestPill.uri
+          rawUri && (rawUri.startsWith('file://') || rawUri.startsWith('sidecar://') || rawUri.startsWith('agy-studio://'))
+            ? rawUri
             : `agy-studio://context/${encodeURIComponent(latestPill.id)}`;
         const fallbackConvId = window.sidecar?.conversationId || undefined;
         await window.sidecar.ui.addArtifactComment({
@@ -746,6 +766,13 @@ export class AgyBridge {
           sidecarViewLink: 'sidecar://agy-studio/studio/',
           ...(fallbackConvId ? { fallbackConversationId: fallbackConvId } : {}),
         });
+        this.lastAttachUri = safeUri;
+        if (!fallbackConvId) {
+          const refMatch = latestPill.text.match(/Referenced (?:File|Directory):\s*(.+)/);
+          const copyText = refMatch ? `@${refMatch[1].trim()}` : latestPill.text;
+          await copyToClipboard(copyText);
+          return 'attached-global';
+        }
         return 'attached';
       } catch {
         // Fallback to clipboard below
@@ -773,7 +800,7 @@ export class AgyBridge {
     label: string,
     text: string,
     opts?: { uri?: string; pageTitle?: string; selection?: string },
-  ): Promise<'attached' | 'copied'> {
+  ): Promise<'attached' | 'attached-global' | 'copied'> {
     const idx = this.contextPills.findIndex((p) => p.label === label);
     const nextId = `agy_pill_${++this.pillSeq}_${Date.now()}`;
     const item: {
@@ -933,7 +960,7 @@ export class AgyBridge {
     selectionText: string;
     comment: string;
     id?: string;
-  }): Promise<{ comment: InlineReviewComment; status: 'attached' | 'copied' }> {
+  }): Promise<{ comment: InlineReviewComment; status: 'attached' | 'attached-global' | 'copied' }> {
     const id = input.id || createInlineCommentId();
     const uri = `agy-studio://comment/${encodeURIComponent(id)}`;
     const lineRange =
@@ -981,7 +1008,7 @@ export class AgyBridge {
     return { comment: record, status };
   }
 
-  async replaceInlineReviewComment(id: string, newComment: string): Promise<'attached' | 'copied'> {
+  async replaceInlineReviewComment(id: string, newComment: string): Promise<'attached' | 'attached-global' | 'copied'> {
     const trimmed = newComment.trim();
     const updated = inlineCommentsStore.update(id, { text: trimmed });
     if (!updated) return 'copied';
@@ -1146,6 +1173,7 @@ export async function copyToClipboard(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
+    if (typeof document === 'undefined') return;
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.style.position = 'fixed';

@@ -107,6 +107,11 @@ function isPathInside(childPath: string, parentPath: string): boolean {
   );
 }
 
+function toFileUri(absPath: string): string {
+  const norm = absPath.replace(/\\/g, '/');
+  return norm.startsWith('/') ? `file://${encodeURI(norm)}` : `file:///${encodeURI(norm)}`;
+}
+
 export function App(): JSX.Element {
   const [persisted, setPersisted] = useState<PersistedState>({
     version: 1,
@@ -260,6 +265,22 @@ export function App(): JSX.Element {
   const openAiFileRef = useRef<
     (absPath: string, workspacePaths?: string[], preferDiff?: boolean, activityTs?: number, preview?: boolean) => Promise<void>
   >(async () => {});
+  const lastUserTypingTsRef = useRef(0);
+  const focusedTabDirtyRef = useRef(false);
+  useEffect(() => {
+    const onEditorTyping = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('.cm-editor')) {
+        lastUserTypingTsRef.current = Date.now();
+      }
+    };
+    window.addEventListener('keydown', onEditorTyping, true);
+    window.addEventListener('input', onEditorTyping, true);
+    return () => {
+      window.removeEventListener('keydown', onEditorTyping, true);
+      window.removeEventListener('input', onEditorTyping, true);
+    };
+  }, []);
   const [activeCrossDrag, setActiveCrossDrag] = useState<CrossDragEntry[]>([]);
   const [chatDockOver, setChatDockOver] = useState(false);
   const internalDropConsumedRef = useRef(false);
@@ -937,7 +958,22 @@ export function App(): JSX.Element {
             if (!firstRun && uiStateRef.current.followAi) {
               const latestEdit = aiRes.items.find((x) => x.action !== 'read');
               if (latestEdit) {
-                void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true, latestEdit.ts);
+                const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+                const typingInEditor = Boolean(activeEl?.closest?.('.cm-editor')) && Date.now() - lastUserTypingTsRef.current < 3000;
+                if (focusedTabDirtyRef.current || typingInEditor) {
+                  const fileName = latestEdit.absPath.split(/[\\/]/).pop() || latestEdit.absPath;
+                  showToast(
+                    `AI 更新了 ${fileName}`,
+                    'info',
+                    {
+                      label: '立即查看',
+                      onClick: () => void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true, latestEdit.ts),
+                    },
+                    4000,
+                  );
+                } else {
+                  void openAiFileRef.current(latestEdit.absPath, latestEdit.workspacePaths, true, latestEdit.ts);
+                }
               }
             }
           }
@@ -2064,19 +2100,25 @@ export function App(): JSX.Element {
     const text = isDir
       ? `Referenced Directory: ${absPath}\nPlease inspect files inside this directory as needed.`
       : `Referenced File: ${absPath}`;
-    const status = await bridge.attachContextPill(pillLabel, text);
-    showToast(
-      status === 'attached'
-        ? `已挂入 Antigravity 对话：${cleanLabel}`
-        : t(locale, 'copiedFallback'),
-      'success',
-    );
+    const status = await bridge.attachContextPill(pillLabel, text, {
+      uri: toFileUri(absPath),
+      selection: cleanLabel,
+      pageTitle: cleanLabel,
+    });
+    if (status === 'attached') {
+      showToast(`已挂入 Antigravity 对话：${cleanLabel}`, 'success');
+    } else if (status === 'attached-global') {
+      showToast('已装入上下文篮并复制路径（全局视图未绑定对话，在对话右侧分栏使用或点篮子直发）', 'info');
+    } else {
+      showToast(t(locale, 'copiedFallback'), 'success');
+    }
   };
 
   const handleAttachEntriesToChat = async (entries: CrossDragEntry[]) => {
     const valid = entries.filter((e) => e && e.absPath);
     if (valid.length === 0) return;
     let attachedCount = 0;
+    let globalCount = 0;
     for (const entry of valid) {
       const name = entry.label || entry.absPath.split(/[\\/]/).pop() || entry.absPath;
       const lineRef =
@@ -2085,8 +2127,13 @@ export function App(): JSX.Element {
       const text = entry.isDir
         ? `Referenced Directory: ${entry.absPath}`
         : `Referenced File: ${entry.absPath}${lineRef}`;
-      const st = await bridge.attachContextPill(pillLabel, text);
+      const st = await bridge.attachContextPill(pillLabel, text, {
+        uri: toFileUri(entry.absPath),
+        selection: `${name}${lineRef}`,
+        pageTitle: name,
+      });
       if (st === 'attached') attachedCount++;
+      else if (st === 'attached-global') globalCount++;
     }
     const firstName = valid[0].label || valid[0].absPath.split(/[\\/]/).pop() || valid[0].absPath;
     if (attachedCount > 0) {
@@ -2096,6 +2143,8 @@ export function App(): JSX.Element {
           : `已挂入 ${valid.length} 个文件到 Antigravity 对话`,
         'success',
       );
+    } else if (globalCount > 0) {
+      showToast('已装入上下文篮并复制路径（全局视图未绑定对话，在对话右侧分栏使用或点篮子直发）', 'info');
     } else {
       showToast(t(locale, 'copiedFallback'), 'info');
     }
@@ -2158,6 +2207,7 @@ export function App(): JSX.Element {
     currentRuntime.splitTabs.find((x) => x.key === currentRuntime.splitActiveTabKey) ?? null;
   const focusedTab =
     currentRuntime.focusedPane === 'secondary' && secondaryActiveTab ? secondaryActiveTab : primaryActiveTab;
+  focusedTabDirtyRef.current = Boolean(focusedTab?.dirty);
 
   const activeRepoInfo = (() => {
     const snap = currentRuntime.snapshot;
@@ -2534,6 +2584,7 @@ export function App(): JSX.Element {
           diffRelPath: focusedTab?.kind === 'diff' ? focusedTab.relPath : null,
           latestTerminalError: terminalLatestError?.text ?? null,
           attachedFiles,
+          sidecarBridge: bridge.getSidecarBridgeDiagnostics(),
         })
         .catch(() => {});
     }, 400);
@@ -3955,6 +4006,7 @@ export function App(): JSX.Element {
                     locale={locale}
                     aiItems={aiItems}
                     snapshot={currentRuntime.snapshot}
+                    activeAbsPath={focusedTab?.absPath}
                     followAi={followAi}
                     reviewedPaths={[...viewedPaths]}
                     projectRoots={activeProject.roots}
@@ -4246,6 +4298,19 @@ export function App(): JSX.Element {
                     lspErrors={aiLspErrors}
                     redoToken={lastTurnRedoToken}
                     pendingReviewCount={pendingReviewComments.length}
+                    pendingReviewComments={pendingReviewComments}
+                    onJumpToComment={(c) => {
+                      const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(c.absPath, r.repo.path))?.repo;
+                      handleOpenFile(c.absPath, matchedRepo?.path, matchedRepo?.color, c.startLine, undefined, undefined, true);
+                    }}
+                    onDeleteReviewComment={(id) => {
+                      inlineCommentsStore.remove(id);
+                    }}
+                    onClearAllReviewComments={() => {
+                      for (const c of inlineCommentsStore.getPending()) {
+                        inlineCommentsStore.remove(c.id);
+                      }
+                    }}
                     onSubmitBatchReview={async () => {
                       const pending = inlineCommentsStore.getPending();
                       if (pending.length === 0) return;

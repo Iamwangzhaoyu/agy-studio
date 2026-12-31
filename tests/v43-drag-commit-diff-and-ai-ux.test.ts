@@ -211,6 +211,7 @@ describe('v4.3.1 Sidecar addArtifactComment URI contract & repeat-attach regress
     (globalThis as unknown as { window: unknown }).window = {
       __AGY_SIDECAR_MODE__: true,
       sidecar: {
+        conversationId: 'conv-test-1',
         ui: {
           addArtifactComment: async (payload: ArtifactCommentPayload) => {
             added.push(payload);
@@ -243,25 +244,25 @@ describe('v4.3.1 Sidecar addArtifactComment URI contract & repeat-attach regress
     }
   }
 
-  it('forces agy-studio://context/ URI, AGY Studio pageTitle, and rejects file:// URI in attachContextPill', async () => {
+  it('preserves standard file:// URI for file attachments and falls back to agy-studio://context/ for non-file pills with sidecarViewLink', async () => {
     await withMockSidecarWindow(async ({ bridge, added }) => {
       const st1 = await bridge.attachContextPill('a.ts', 'Referenced File: /Users/dev/a.ts');
       expect(st1).toBe('attached');
       expect(added).toHaveLength(1);
       expect(added[0].uri.startsWith('agy-studio://context/')).toBe(true);
-      expect(added[0].uri.startsWith('file://')).toBe(false);
       expect(added[0].pageTitle).toBe('AGY Studio');
       expect(added[0].selection).toBe('a.ts');
       expect(added[0].comment).toContain('/Users/dev/a.ts');
 
       const st2 = await bridge.attachContextPill('b.ts', 'Referenced File: /Users/dev/b.ts', {
         uri: 'file:///Users/dev/b.ts',
+        pageTitle: 'b.ts',
+        selection: 'b.ts',
       });
       expect(st2).toBe('attached');
       expect(added).toHaveLength(2);
-      expect(added[1].uri.startsWith('agy-studio://context/')).toBe(true);
-      expect(added[1].uri.startsWith('file://')).toBe(false);
-      expect(added[1].pageTitle).toBe('AGY Studio');
+      expect(added[1].uri).toBe('file:///Users/dev/b.ts');
+      expect(added[1].pageTitle).toBe('b.ts');
       expect(added[1].selection).toBe('b.ts');
       expect(added[1].comment).toContain('/Users/dev/b.ts');
     });
@@ -314,14 +315,14 @@ describe('v4.3.1 Sidecar addArtifactComment URI contract & repeat-attach regress
     });
   });
 
-  it('ensures App.tsx handleAttachPath and handleAttachEntriesToChat no longer pass toFileUri to attachContextPill', () => {
+  it('ensures App.tsx handleAttachPath and handleAttachEntriesToChat pass toFileUri and handle attached-global honestly', () => {
     const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'packages/web/src/App.tsx'), 'utf8');
     const startIdx = appSrc.indexOf('const handleAttachPath =');
     const endIdx = appSrc.indexOf('attachEntriesRef.current = handleAttachEntriesToChat;');
     expect(startIdx).toBeGreaterThan(-1);
     expect(endIdx).toBeGreaterThan(startIdx);
     const block = appSrc.slice(startIdx, endIdx);
-    expect(block).toContain('bridge.attachContextPill(pillLabel, text)');
-    expect(block).not.toContain('toFileUri');
+    expect(block).toContain('toFileUri');
+    expect(block).toContain('attached-global');
   });
 });

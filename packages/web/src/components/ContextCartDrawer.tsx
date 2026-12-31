@@ -195,7 +195,7 @@ export function ContextCartDrawer({
           </div>
           <div class="cart-budget-track">
             <div
-              class={`cart-budget-fill ${budget.warning ? 'warn' : ''}`}
+              class={`cart-budget-fill ${budget.warning ? 'over-budget' : ''}`}
               style={{ width: `${Math.min(100, estTokens > 0 ? Math.max(budget.pct, 1.5) : 0)}%` }}
             />
           </div>
@@ -278,6 +278,16 @@ export function ContextCartDrawer({
               const filePath = detectCartItemFilePath(it);
               const mode = it.mode ?? 'full';
               const busySwitch = switchingLabel === it.label;
+              const baseName = (filePath || it.label).split(/[\\/]/).pop()?.toLowerCase() || '';
+              const isLockOrBundle =
+                baseName === 'package-lock.json' ||
+                baseName === 'pnpm-lock.yaml' ||
+                baseName === 'yarn.lock' ||
+                baseName === 'cargo.lock' ||
+                baseName.endsWith('.min.js') ||
+                baseName.endsWith('.min.css') ||
+                baseName.endsWith('.map');
+              const isHeavyItem = checked && tok > 3000 && itemPct > 35;
               return (
                 <div key={it.label} class={`cart-item ${checked ? '' : 'muted'}`}>
                   <input
@@ -295,8 +305,35 @@ export function ContextCartDrawer({
                       <div class="cart-item-label" title={it.label}>{it.label}</div>
                     )}
                     <div class="cart-item-meta">
-                      {lines} {zh ? '行' : 'lines'} · {formatTokenCount(tok)}
-                      {checked && estTokens > 0 ? ` · ${itemPct}%` : ''}
+                      <span>
+                        {lines} {zh ? '行' : 'lines'} · {formatTokenCount(tok)}
+                        {checked && estTokens > 0 ? ` · ${itemPct}%` : ''}
+                      </span>
+                      {isLockOrBundle && (
+                        <span class="cart-noise-badge">
+                          <span>{zh ? '锁/产物' : 'Lock/Min'}</span>
+                          <button
+                            type="button"
+                            class="cart-noise-action"
+                            onClick={() => onRemoveItem(it.label)}
+                          >
+                            {zh ? '移除' : 'Remove'}
+                          </button>
+                        </span>
+                      )}
+                      {!isLockOrBundle && isHeavyItem && mode === 'full' && filePath && onToggleItemMode && (
+                        <span class="cart-noise-badge">
+                          <span>{zh ? '体积偏大' : 'Heavy'}</span>
+                          <button
+                            type="button"
+                            class="cart-noise-action"
+                            disabled={busySwitch}
+                            onClick={() => void handleSwitchMode(it, 'signatures')}
+                          >
+                            {zh ? '切仅签名' : 'Use Sigs'}
+                          </button>
+                        </span>
+                      )}
                     </div>
                   </div>
                   {filePath && onToggleItemMode && (

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { AgentActivityItem, Locale, ProjectSnapshot } from '@shared/types';
 import { setCrossWindowFileDrag } from '../utils/crossDrag';
@@ -47,6 +47,7 @@ interface Props {
   locale: Locale;
   aiItems: AgentActivityItem[];
   snapshot?: ProjectSnapshot | null;
+  activeAbsPath?: string;
   followAi: boolean;
   reviewedPaths: string[];
   projectRoots: string[];
@@ -115,6 +116,7 @@ export function AiActivityPanel({
   locale,
   aiItems,
   snapshot,
+  activeAbsPath,
   followAi,
   reviewedPaths,
   projectRoots,
@@ -293,6 +295,102 @@ export function AiActivityPanel({
       : []),
   ];
 
+  const listRef = useRef<HTMLDivElement>(null);
+  const [focusedAbsPath, setFocusedAbsPath] = useState<string | null>(null);
+  const flatVisibleFiles = useMemo(() => projectGroups.flatMap((g) => g.files), [projectGroups]);
+
+  useEffect(() => {
+    if (!activeAbsPath) return;
+    const grp = projectGroups.find((g) => g.files.some((f) => f.item.absPath === activeAbsPath));
+    if (grp) {
+      setCollapsedGroups((prev) => (prev[grp.id] ? { ...prev, [grp.id]: false } : prev));
+      setCollapsedDirs((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k.startsWith(`${grp.id}:`) && next[k]) {
+            next[k] = false;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    const raf = requestAnimationFrame(() => {
+      const container = listRef.current;
+      if (!container) return;
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(activeAbsPath)
+        : activeAbsPath.replace(/"/g, '\\"');
+      const el = container.querySelector(`[data-ai-abs-path="${escaped}"]`) as HTMLElement | null;
+      el?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [viewMode, activeAbsPath]);
+
+  const handleListKeyDown = (e: KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+      return;
+    }
+    if (flatVisibleFiles.length === 0) return;
+    const currentPath = focusedAbsPath || activeAbsPath || flatVisibleFiles[0]?.item.absPath;
+    const curIdx = Math.max(0, flatVisibleFiles.findIndex((f) => f.item.absPath === currentPath));
+    const scrollToPath = (p: string) => {
+      requestAnimationFrame(() => {
+        const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(p)
+          : p.replace(/"/g, '\\"');
+        const el = listRef.current?.querySelector(`[data-ai-abs-path="${escaped}"]`) as HTMLElement | null;
+        el?.scrollIntoView({ block: 'nearest' });
+      });
+    };
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      const next = flatVisibleFiles[(curIdx + delta + flatVisibleFiles.length) % flatVisibleFiles.length];
+      if (next) {
+        setFocusedAbsPath(next.item.absPath);
+        onOpenAiItem(next.item, next.badgeType === 'read', true);
+        scrollToPath(next.item.absPath);
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const cur = flatVisibleFiles[curIdx];
+      if (cur) onOpenAiItem(cur.item, cur.badgeType === 'read', false);
+    } else if (e.key === 'v' || e.key === 'V') {
+      e.preventDefault();
+      const cur = flatVisibleFiles[curIdx];
+      if (cur && cur.badgeType !== 'read' && onToggleReviewed) {
+        const wasReviewed = cur.reviewed;
+        onToggleReviewed(cur.item.absPath);
+        if (!wasReviewed) {
+          const remaining = flatVisibleFiles.filter((f) => !f.reviewed && f.item.absPath !== cur.item.absPath);
+          const nextUnrev = remaining.find((_, i) => flatVisibleFiles.indexOf(remaining[i]) > curIdx) ?? remaining[0];
+          if (nextUnrev) {
+            setFocusedAbsPath(nextUnrev.item.absPath);
+            onOpenAiItem(nextUnrev.item, nextUnrev.badgeType === 'read', true);
+            scrollToPath(nextUnrev.item.absPath);
+          }
+        }
+      }
+    } else if (e.key === 'j' || e.key === 'k') {
+      e.preventDefault();
+      const unrev = flatVisibleFiles.filter((f) => !f.reviewed);
+      if (unrev.length === 0) return;
+      const uIdx = unrev.findIndex((f) => f.item.absPath === currentPath);
+      const delta = e.key === 'j' ? 1 : -1;
+      const next = uIdx === -1
+        ? (delta > 0 ? unrev[0] : unrev[unrev.length - 1])
+        : unrev[(uIdx + delta + unrev.length) % unrev.length];
+      if (next) {
+        setFocusedAbsPath(next.item.absPath);
+        onOpenAiItem(next.item, next.badgeType === 'read', true);
+        scrollToPath(next.item.absPath);
+      }
+    }
+  };
+
   const renderGitStatePill = (state: AiGitSyncState, badgeType: 'edit' | 'create' | 'read') => {
     if (badgeType === 'read') return null;
     if (state === 'uncommitted') {
@@ -373,10 +471,13 @@ export function AiActivityPanel({
     const padLeft = inTreeMode ? Math.min(depth * 10, 72) + 8 : showGroupHeaders ? 14 : 8;
     const displayDir = inTreeMode ? '' : entry.relDirInGroup;
 
+    const isActiveRow = entry.item.absPath === activeAbsPath || entry.item.absPath === focusedAbsPath;
+
     return (
       <div
         key={entry.item.absPath}
-        class={`tree-row ai-file-row ${entry.reviewed ? 'reviewed' : ''}`}
+        data-ai-abs-path={entry.item.absPath}
+        class={`tree-row ai-file-row ${entry.reviewed ? 'reviewed' : ''} ${isActiveRow ? 'active-review-row' : ''}`}
         style={{ paddingLeft: `${padLeft}px` }}
         data-tip={`${entry.item.absPath}${entry.gitState === 'committed' ? (zh ? '\n已提交：点击自动对比该次提交前后差异' : '\nCommitted: opens commit diff') : ''}${zh ? '\n单击临时预览 · 双击常驻打开' : '\nClick to preview · Double-click to keep open'}`}
         draggable
@@ -674,7 +775,12 @@ export function AiActivityPanel({
       )}
 
       {/* Grouped File list / tree */}
-      <div class="sidebar-scroll ai-panel-list">
+      <div
+        ref={listRef}
+        class="sidebar-scroll ai-panel-list"
+        tabIndex={0}
+        onKeyDown={handleListKeyDown}
+      >
         {visibleList.length === 0 ? (
           <div class="ai-panel-empty">
             <SparklesIcon size={18} />

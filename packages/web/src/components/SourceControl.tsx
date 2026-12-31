@@ -125,7 +125,40 @@ export function SourceControl({
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const toggleSection = (key: string) =>
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
-  const [commitMsgs, setCommitMsgs] = useState<Record<string, string>>({});
+  const [commitMsgs, setCommitMsgs] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem('agy-studio:commit-drafts-v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) out[k] = v;
+        }
+        return out;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  });
+  const commitDraftTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (commitDraftTimerRef.current) window.clearTimeout(commitDraftTimerRef.current);
+    commitDraftTimerRef.current = window.setTimeout(() => {
+      try {
+        const entries = Object.entries(commitMsgs)
+          .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+          .slice(-20);
+        localStorage.setItem('agy-studio:commit-drafts-v1', JSON.stringify(Object.fromEntries(entries)));
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 300);
+    return () => {
+      if (commitDraftTimerRef.current) window.clearTimeout(commitDraftTimerRef.current);
+    };
+  }, [commitMsgs]);
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
   const [highlightedRepoPath, setHighlightedRepoPath] = useState<string | null>(null);
   const focusRepoCard = (repoPath: string) => {
@@ -596,7 +629,19 @@ export function SourceControl({
         }
       }
       commitHistIdxRef.current[repoPath] = -1;
-      setCommitMsgs((prev) => ({ ...prev, [repoPath]: '' }));
+      setCommitMsgs((prev) => {
+        const next = { ...prev };
+        delete next[repoPath];
+        try {
+          const entries = Object.entries(next)
+            .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+            .slice(-20);
+          localStorage.setItem('agy-studio:commit-drafts-v1', JSON.stringify(Object.fromEntries(entries)));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
       onToast(`提交成功 ${res.commitHash || ''}`, 'success', {
         label: '撤销提交',
         onClick: () => {
