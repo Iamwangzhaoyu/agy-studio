@@ -2096,8 +2096,16 @@ export function App(): JSX.Element {
         }
       }
       const status = await bridge.attachContextPill(`[项目] ${project.name}`, lines.join('\n'));
+      const projectLinks = project.roots.map((r) => `@${r}`).join(' ');
+      if (bridge.getMode() === 'sidecar' && projectLinks) {
+        await copyToClipboard(projectLinks);
+      }
       showToast(
-        status === 'attached' ? `${t(locale, 'attachedPill')}: ${project.name}` : t(locale, 'copiedFallback'),
+        bridge.getMode() === 'sidecar'
+          ? `已复制项目链接，⌘V 粘贴到输入框：${project.name}`
+          : status === 'attached'
+            ? `${t(locale, 'attachedPill')}: ${project.name}`
+            : t(locale, 'copiedFallback'),
         'success',
       );
     } catch (err) {
@@ -2119,12 +2127,12 @@ export function App(): JSX.Element {
     if (status === 'attached') {
       showToast(
         bridge.getMode() === 'sidecar'
-          ? `已加入上下文篮并复制 @路径：${cleanLabel}（输入框胶囊请用「MCP @联动」入口）`
+          ? `已复制链接，⌘V 粘贴到输入框：${cleanLabel}`
           : `已挂入 Antigravity 输入框：${cleanLabel}`,
         'success',
       );
     } else if (status === 'attached-global') {
-      showToast('已装入上下文篮并复制路径（全局视图未绑定对话，在对话右侧分栏使用或点篮子直发）', 'info');
+      showToast(`已复制链接，⌘V 粘贴到输入框：${cleanLabel}`, 'info');
     } else {
       showToast(t(locale, 'copiedFallback'), 'success');
     }
@@ -2135,10 +2143,12 @@ export function App(): JSX.Element {
     if (valid.length === 0) return;
     let attachedCount = 0;
     let globalCount = 0;
+    const allLinks: string[] = [];
     for (const entry of valid) {
       const name = entry.label || entry.absPath.split(/[\\/]/).pop() || entry.absPath;
       const lineRef =
         typeof entry.line === 'number' && entry.line > 0 ? `#L${Math.floor(entry.line)}` : '';
+      allLinks.push(`@${entry.absPath}${lineRef}`);
       const pillLabel = `${entry.isDir ? '[目录] ' : ''}${name}${lineRef}`;
       const text = entry.isDir
         ? `Referenced Directory: ${entry.absPath}`
@@ -2151,16 +2161,28 @@ export function App(): JSX.Element {
       if (st === 'attached') attachedCount++;
       else if (st === 'attached-global') globalCount++;
     }
+    if (bridge.getMode() === 'sidecar' && allLinks.length > 0) {
+      await copyToClipboard(allLinks.join(' '));
+    }
     const firstName = valid[0].label || valid[0].absPath.split(/[\\/]/).pop() || valid[0].absPath;
     if (attachedCount > 0) {
       showToast(
-        valid.length === 1
-          ? `已挂入 Antigravity 对话：${firstName}`
-          : `已挂入 ${valid.length} 个文件到 Antigravity 对话`,
+        bridge.getMode() === 'sidecar'
+          ? valid.length === 1
+            ? `已复制链接，⌘V 粘贴到输入框：${firstName}`
+            : `已复制 ${valid.length} 个链接，⌘V 粘贴到输入框`
+          : valid.length === 1
+            ? `已挂入 Antigravity 对话：${firstName}`
+            : `已挂入 ${valid.length} 个文件到 Antigravity 对话`,
         'success',
       );
     } else if (globalCount > 0) {
-      showToast('已装入上下文篮并复制路径（全局视图未绑定对话，在对话右侧分栏使用或点篮子直发）', 'info');
+      showToast(
+        valid.length === 1
+          ? `已复制链接，⌘V 粘贴到输入框：${firstName}`
+          : `已复制 ${valid.length} 个链接，⌘V 粘贴到输入框`,
+        'info',
+      );
     } else {
       showToast(t(locale, 'copiedFallback'), 'info');
     }

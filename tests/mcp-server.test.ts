@@ -55,11 +55,8 @@ describe('MCP App protocol, Schema 2020-12 & zero-cache-pollution contract', () 
       };
     };
     expect(openTool._meta?.ui?.resourceUri).toBe(APP_RESOURCE_URI);
-    // Dual-entrypoint mode: Sidecar owns instant-boot aux_pane/sidebar, while MCP App exposes aux_pane for native composer @ pills
-    const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints;
-    expect(entrypoints).toEqual([
-      { type: 'aux_pane', title: 'AGY Studio (MCP @联动)', hideFloatingComposer: true },
-    ]);
+    // Sidecar owns instant-boot aux_pane/sidebar entrypoints; MCP open_agy_studio avoids duplicate slow aux_pane item
+    expect(openTool._meta?.['com.google.antigravity/ui']?.entrypoints).toBeUndefined();
 
     // Every other tool must declare visibility: ['app'] and strictly conform to JSON Schema 2020-12
     const appOnlyTools = tools.filter((t) => t.name !== 'open_agy_studio');

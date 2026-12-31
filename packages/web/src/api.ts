@@ -884,7 +884,17 @@ export class AgyBridge {
         });
         this.lastAttachUri = safeUri;
         const refMatch = latestPill.text.match(/Referenced (?:File|Directory):\s*(.+)/);
-        const copyText = refMatch ? `@${refMatch[1].trim()}` : latestPill.text;
+        const rootsMatch = latestPill.text.match(/^Roots:\s*(.+)$/m);
+        const copyText = refMatch
+          ? `@${refMatch[1].trim()}`
+          : rootsMatch
+            ? rootsMatch[1]
+                .split(',')
+                .map((r) => r.trim())
+                .filter(Boolean)
+                .map((r) => `@${r}`)
+                .join(' ')
+            : latestPill.text;
         await copyToClipboard(copyText);
         if (!fallbackConvId) {
           return 'attached-global';

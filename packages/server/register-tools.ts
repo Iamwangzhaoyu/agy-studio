@@ -37,11 +37,6 @@ const OPEN_TOOL_META = {
   ui: {
     resourceUri: APP_RESOURCE_URI,
   },
-  'com.google.antigravity/ui': {
-    entrypoints: [
-      { type: 'aux_pane', title: 'AGY Studio (MCP @联动)', hideFloatingComposer: true },
-    ],
-  },
 };
 
 export type RegisteredToolHandler = (
