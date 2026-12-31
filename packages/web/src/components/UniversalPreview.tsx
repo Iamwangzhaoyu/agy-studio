@@ -1,3 +1,4 @@
+import { FileIcon, FolderIcon, PaperclipIcon } from './Icons';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { BinaryFileReadResult } from '@shared/types';
 import {
@@ -266,7 +267,7 @@ export function UniversalPreview({
     <div class="uprev-root">
       <div class="uprev-toolbar">
         <div class="uprev-meta">
-          {externalFile && <span class="badge accent">📎 外部文件</span>}
+          {externalFile && <span class="badge accent" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}><PaperclipIcon size={11} /><span>外部文件</span></span>}
           <strong class="uprev-name" title={meta.name}>{meta.name}</strong>
           <span class="badge">{category.toUpperCase()}</span>
           <span class="muted small">{formatByteSize(meta.totalSize)}</span>
@@ -402,7 +403,7 @@ export function UniversalPreview({
                   class={`uprev-zip-row ${e.isDir ? 'dir' : 'file'} ${zipPreviewEntry?.name === e.name ? 'active' : ''}`}
                   onClick={() => void openZipSubEntry(e)}
                 >
-                  <span class="uprev-zip-name">{e.isDir ? '📁' : '📄'} {e.name}</span>
+                  <span class="uprev-zip-name" style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>{e.isDir ? <FolderIcon open={false} /> : <FileIcon name={e.name} />}<span>{e.name}</span></span>
                   <span class="muted small">{e.isDir ? '' : formatByteSize(e.uncompressedSize)}</span>
                 </div>
               ))}

@@ -400,7 +400,7 @@ export function SearchPanel({
   const requestReplaceFiles = (targetPaths: string[]) => {
     if (!query || targetPaths.length === 0) return;
     const truncatedWarn = result?.truncated && targetPaths.length > 1
-      ? '\n⚠️ 注意：当前搜索结果已达到上限被截断，本次仅替换当前列出的文件，建议缩小搜索范围。'
+      ? '\n注意：当前搜索结果已达到上限被截断，本次仅替换当前列出的文件，建议缩小搜索范围。'
       : '';
     onRequestConfirm({
       title: '确认批量替换',

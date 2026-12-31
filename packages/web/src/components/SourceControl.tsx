@@ -24,8 +24,7 @@ import { setCrossWindowFileDrag } from '../utils/crossDrag';
 import { CompactActionMenu, type CompactActionItem } from './CompactActionMenu';
 import type { ConfirmDialogRequest } from './ConfirmDialog';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
-import {
-  ArrowDownIcon,
+import { AlertTriangleIcon, ArrowDownIcon,
   ArrowUpIcon,
   BanIcon,
   CheckIcon,
@@ -45,8 +44,7 @@ import {
   TrashIcon,
   TreeViewIcon,
   UndoIcon,
-  XIcon,
-} from './Icons';
+  XIcon, } from './Icons';
 
 interface Props {
   locale: Locale;
@@ -118,6 +116,18 @@ export function SourceControl({
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
   const [commitMsgs, setCommitMsgs] = useState<Record<string, string>>({});
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
+  const [highlightedRepoPath, setHighlightedRepoPath] = useState<string | null>(null);
+  const focusRepoCard = (repoPath: string) => {
+    setCollapsedRepos((prev) => ({ ...prev, [repoPath]: false }));
+    setHighlightedRepoPath(repoPath);
+    window.setTimeout(() => {
+      const el = document.querySelector(`[data-repo-card="${CSS.escape(repoPath)}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 30);
+    window.setTimeout(() => {
+      setHighlightedRepoPath((cur) => (cur === repoPath ? null : cur));
+    }, 2600);
+  };
   const [aiBusyRepo, setAiBusyRepo] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState<'working' | 'branch'>('working');
   const [compareRef, setCompareRef] = useState('main');
@@ -701,9 +711,20 @@ export function SourceControl({
       await onRefresh();
       if (action === 'pull' || action === 'checkout') onFilesMutated();
       if (failed.length === 0) {
-        onToast(`全仓 ${action} 成功（${repos.length} 个仓库）`, 'success');
+        onToast(
+          locale === 'en-US'
+            ? `Batch ${action} succeeded (${repos.length} repos)`
+            : `全仓 ${action} 成功（${repos.length} 个仓库）`,
+          'success',
+        );
       } else {
-        onToast(`全仓 ${action}：${failed.length} 个失败（${failed.map((f) => f.repoName).join(', ')}）`, 'error');
+        focusRepoCard(failed[0].repoPath);
+        onToast(
+          locale === 'en-US'
+            ? `Batch ${action}: ${failed.length} failed (${failed.map((f) => f.repoName).join(', ')})`
+            : `全仓 ${action}：${failed.length} 个失败（${failed.map((f) => f.repoName).join(', ')}）`,
+          'error',
+        );
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), 'error');
@@ -1145,6 +1166,42 @@ export function SourceControl({
           </div>
         )}
 
+        {repos.length > 1 && (() => {
+          const changedRepos = repos.filter((r) => r.staged.length + r.changes.length + r.conflicts.length > 0);
+          const totalFiles = repos.reduce((sum, r) => sum + r.staged.length + r.changes.length + r.conflicts.length, 0);
+          const behindRepos = repos.filter((r) => (r.repo.behind || 0) > 0);
+          const conflictRepos = repos.filter((r) => r.conflicts.length > 0);
+          const totalConflicts = conflictRepos.reduce((sum, r) => sum + r.conflicts.length, 0);
+          const parts: string[] = [];
+          if (changedRepos.length > 0) {
+            parts.push(
+              locale === 'en-US'
+                ? `${changedRepos.length} repos changed · ${totalFiles} files`
+                : `${changedRepos.length} 仓有改动 · ${totalFiles} 文件`,
+            );
+          } else {
+            parts.push(t(locale, 'scMultiSummaryClean'));
+          }
+          if (behindRepos.length > 0) {
+            parts.push(locale === 'en-US' ? `${behindRepos.length} behind` : `${behindRepos.length} 仓落后`);
+          }
+          return (
+            <div class="sc-multi-summary-bar" data-testid="sc-multi-summary">
+              <span class="sc-multi-summary-text">{parts.join(' · ')}</span>
+              {totalConflicts > 0 && (
+                <button
+                  type="button"
+                  class="sc-multi-conflict-pill"
+                  data-tip={locale === 'en-US' ? 'Jump to conflicted repository' : '点击展开并定位到冲突仓库'}
+                  onClick={() => focusRepoCard(conflictRepos[0].repo.path)}
+                >
+                  <AlertTriangleIcon size={11} />
+                  <span>{locale === 'en-US' ? `${totalConflicts} ${t(locale, 'scConflictsBadge')}` : `${totalConflicts} ${t(locale, 'scConflictsBadge')}`}</span>
+                </button>
+              )}
+            </div>
+          );
+        })()}
         {repos.length > 1 && (
           <div class="sc-toolbar-row sc-batch-row">
             <button class="btn-secondary sc-batch-btn" data-tip="全仓 Fetch" disabled={busyRepo !== null} onClick={() => void handleBatch('fetch')}>
@@ -1188,7 +1245,7 @@ export function SourceControl({
             const commitList = commitsByRepo[r.repo.path] || [];
 
             return (
-              <section key={r.repo.path} class="repo-card">
+              <section key={r.repo.path} data-repo-card={r.repo.path} class={`repo-card ${highlightedRepoPath === r.repo.path ? 'sc-repo-highlight' : ''}`}>
                 <div
                   class="repo-card-header"
                   onClick={() => setCollapsedRepos((prev) => ({ ...prev, [r.repo.path]: !prev[r.repo.path] }))}
@@ -1244,7 +1301,7 @@ export function SourceControl({
                   <>
                     {r.repo.detached && (
                       <div class="inline-banner warning">
-                        <span>⚠️ 当前处于游离 HEAD</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}><AlertTriangleIcon size={12} /><span>{t(locale, 'scDetachedHead')}</span></span>
                         <button class="btn-primary" style={{ height: '22px', fontSize: '11px' }} onClick={() => void openBranchModal(r.repo.path)}>
                           切回分支
                         </button>
@@ -1496,7 +1553,7 @@ export function SourceControl({
                                 disabled={totalCount === 0 || draftBusyRepo === r.repo.path}
                                 onClick={() => void handleGenerateCommitDraft(r.repo.path, false)}
                               >
-                                <span style={{ fontSize: '11px', fontWeight: 700 }}>⚡</span>
+                                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.8 3.6 9h4.2l-1 5.2L12.4 7H8.2l1-5.2Z" /></svg>
                               </button>
                               <button
                                 class="btn-secondary sc-icon-action"

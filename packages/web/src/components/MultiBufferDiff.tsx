@@ -154,6 +154,7 @@ function renderHunkRows(hunk: DiffHunk): JSX.Element[] {
 }
 
 export function MultiBufferDiff({
+  locale,
   projectId,
   snapshot,
   aiItems,
@@ -665,7 +666,7 @@ export function MultiBufferDiff({
               <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
                 <path d="M2.5 6V3.5A1 1 0 0 1 3.5 2.5H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
               </svg>
-              <span>{zenReview ? '退出专注' : '专注审阅'}</span>
+              <span>{zenReview ? (locale === 'en-US' ? 'Exit Zen' : '退出专注') : (locale === 'en-US' ? 'Zen Review' : '专注审阅')}</span>
             </button>
           )}
           <button
@@ -861,7 +862,7 @@ export function MultiBufferDiff({
                                 <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
                                   <path d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6.5L3 14.5v-2H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
                                 </svg>
-                                <span>批注</span>
+                                <span>{locale === 'en-US' ? 'Comment' : '批注'}</span>
                               </button>
                               <button
                                 class="btn-secondary"

@@ -1492,7 +1492,7 @@ export function DiffEditor({
             <button
               type="button"
               class={`icon-btn zen-review-toggle-btn ${zenReview ? 'active' : ''}`}
-              data-tip={zenReview ? '退出专注审阅 (⌘⇧Z)' : '专注审阅：收起侧栏与终端 (⌘⇧Z)'}
+              data-tip={zenReview ? t(locale, 'zenReviewExit') : t(locale, 'zenReviewEnter')}
               onClick={onToggleZenReview}
             >
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2000,7 +2000,7 @@ export function DiffEditor({
                 <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10" />
                 </svg>
-                <span>{zenReview ? '退出专注审阅 (⌘⇧Z)' : '专注审阅 (⌘⇧Z)'}</span>
+                <span>{zenReview ? t(locale, 'zenReviewExit') : t(locale, 'zenReviewEnter')}</span>
               </button>
             )}
             <div class="context-menu-sep" />

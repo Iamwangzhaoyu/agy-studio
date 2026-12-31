@@ -4,7 +4,7 @@ import type { Locale, SymbolItem, WorkspaceSymbolItem } from '@shared/types';
 import { bridge, isImeComposing } from '../api';
 import { t } from '../i18n';
 import { fmtShortcut } from '../utils/platform';
-import { FileIcon } from './Icons';
+import { EyeIcon, FileIcon } from './Icons';
 
 const quickOpenFilesCache = new Map<string, QuickFileItem[]>();
 const quickPreviewCache = new Map<string, { lines: string[]; language: string; totalLines: number; isBinary?: boolean }>();
@@ -14,7 +14,7 @@ function loadCmdMru(): string[] {
   try {
     const raw = localStorage.getItem(CMD_MRU_KEY);
     const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 15) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 8) : [];
   } catch {
     return [];
   }
@@ -22,7 +22,7 @@ function loadCmdMru(): string[] {
 
 function recordCmdMru(id: string): string[] {
   const prev = loadCmdMru();
-  const next = [id, ...prev.filter((x) => x !== id)].slice(0, 15);
+  const next = [id, ...prev.filter((x) => x !== id)].slice(0, 8);
   try {
     localStorage.setItem(CMD_MRU_KEY, JSON.stringify(next));
   } catch {}
@@ -38,9 +38,14 @@ export interface QuickFileItem {
   line?: number;
 }
 
+export type QuickCommandGroup = 'AI' | 'Git' | 'View' | 'File';
+
 export interface QuickCommandItem {
   id: string;
   label: string;
+  group?: QuickCommandGroup;
+  keywords?: string;
+  icon?: JSX.Element;
   shortcut?: string;
   run: () => void;
 }
@@ -319,11 +324,21 @@ export function QuickOpen({
         .map((c) => ({ item: c, indices: [] as number[], isRecent: cmdMruRank.has(c.id) }));
     }
     const scored: Array<{ item: QuickCommandItem; score: number; indices: number[]; isRecent: boolean }> = [];
+    const qLower = rawBody.trim().toLowerCase();
     for (const c of commands) {
-      const m = fuzzyMatch(rawBody, c.label);
-      if (m) {
+      const mLabel = fuzzyMatch(rawBody, c.label);
+      const searchCorpus = `${c.group || ''} ${c.keywords || ''}`.trim();
+      const mKw = searchCorpus ? fuzzyMatch(rawBody, searchCorpus) : null;
+      const directHit = searchCorpus.toLowerCase().includes(qLower);
+      if (mLabel || mKw || directHit) {
         const mruBoost = cmdMruRank.has(c.id) ? Math.max(0, 15 - cmdMruRank.get(c.id)!) : 0;
-        scored.push({ item: c, score: m.score + mruBoost, indices: m.indices, isRecent: cmdMruRank.has(c.id) });
+        const baseScore = Math.max(mLabel ? mLabel.score + 20 : -9999, mKw ? mKw.score : -9999, directHit ? 25 : -9999);
+        scored.push({
+          item: c,
+          score: baseScore + mruBoost,
+          indices: mLabel ? mLabel.indices : [],
+          isRecent: cmdMruRank.has(c.id),
+        });
       }
     }
     scored.sort((a, b) => b.score - a.score);
@@ -512,7 +527,7 @@ export function QuickOpen({
               data-tip={locale === 'zh-CN' ? '开启 / 关闭右侧实时代码预览' : 'Toggle Live Preview'}
               onClick={() => setPreviewEnabled((v) => !v)}
             >
-              <span style={{ fontSize: '11px' }}>👁</span>
+              <EyeIcon size={12} />
             </button>
           )}
         </div>
@@ -564,20 +579,41 @@ export function QuickOpen({
             ))}
           {mode === 'cmd' &&
             (filteredCmds.length === 0 ? (
-              <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>无匹配命令</div>
+              <div style={{ padding: '14px', textAlign: 'center', color: 'var(--text-muted)' }}>
+                {locale === 'en-US' ? 'No matching commands' : '无匹配命令'}
+              </div>
             ) : (
-              filteredCmds.map(({ item: c, indices, isRecent }, idx) => (
-                <div
-                  key={c.id}
-                  class={`tree-row ${idx === selectedIdx ? 'selected' : ''}`}
-                  style={{ padding: '0 12px', height: '28px' }}
-                  onClick={() => commitIdx(idx)}
-                >
-                  <span class="tree-row-label">{renderHighlighted(c.label, indices)}</span>
-                  {!rawBody && isRecent && <span class="kbd" style={{ fontSize: '9px' }}>最近</span>}
-                  {c.shortcut && <span class="kbd">{fmtShortcut(c.shortcut)}</span>}
-                </div>
-              ))
+              filteredCmds.map(({ item: c, indices, isRecent }, idx) => {
+                const groupLabel =
+                  c.group === 'AI'
+                    ? t(locale, 'cmdGroupAI')
+                    : c.group === 'Git'
+                      ? t(locale, 'cmdGroupGit')
+                      : c.group === 'View'
+                        ? t(locale, 'cmdGroupView')
+                        : c.group === 'File'
+                          ? t(locale, 'cmdGroupFile')
+                          : '';
+                const showRecentHeader = !rawBody && idx === 0 && isRecent;
+                return (
+                  <div key={c.id}>
+                    {showRecentHeader && (
+                      <div class="qo-section-header">{t(locale, 'cmdRecent')}</div>
+                    )}
+                    <div
+                      class={`tree-row qo-cmd-row ${idx === selectedIdx ? 'selected' : ''}`}
+                      style={{ padding: '0 12px', height: '28px' }}
+                      onClick={() => commitIdx(idx)}
+                    >
+                      {c.icon && <span class="qo-cmd-icon">{c.icon}</span>}
+                      {groupLabel && <span class="qo-cmd-group">{groupLabel}</span>}
+                      <span class="tree-row-label">{renderHighlighted(c.label, indices)}</span>
+                      {!rawBody && isRecent && <span class="kbd" style={{ fontSize: '9px' }}>{t(locale, 'cmdRecent')}</span>}
+                      {c.shortcut && <span class="kbd">{fmtShortcut(c.shortcut)}</span>}
+                    </div>
+                  </div>
+                );
+              })
             ))}
           {mode === 'file' &&
             (filteredFiles.length === 0 ? (

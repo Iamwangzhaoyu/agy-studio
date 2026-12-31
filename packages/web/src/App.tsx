@@ -38,7 +38,7 @@ import { EmptyWorkspaceDashboard } from './components/EmptyWorkspaceDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AGY_DRAG_MIME, FileTree, isInternalDragActive, setInternalDragActive } from './components/FileTree';
 import { GlobalTooltip } from './components/GlobalTooltip';
-import { FolderIcon, PaperclipIcon, XIcon } from './components/Icons';
+import { DiffIcon, FolderIcon, GitBranchIcon, PaperclipIcon, RefreshIcon, SettingsIcon, SparklesIcon, TerminalIcon, XIcon } from './components/Icons';
 import { MultiBufferDiff, type MultiBufferMode } from './components/MultiBufferDiff';
 import { ProjectTabs, type ProjectBadgeInfo } from './components/ProjectTabs';
 import { QuickOpen } from './components/QuickOpen';
@@ -4548,49 +4548,325 @@ export function App(): JSX.Element {
           mruPaths={mruPathsByProjectRef.current[activeProject.id] || []}
           initialPrefix={quickOpenPrefix}
           commands={[
-            { id: 'save-all', label: '全部保存 (Save All)', shortcut: fmtShortcut('⌥⌘S'), run: () => { setSaveAllNonce((n) => n + 1); showToast('已触发全部保存', 'success'); } },
-            { id: 'format', label: '格式化当前文档 (Format Document)', shortcut: fmtShortcut('⇧⌥F'), run: () => setEditorAction({ type: 'format', nonce: Date.now() }) },
-            { id: 'quick-fix', label: '快速修复 / 自动导入 (Quick Fix)', shortcut: fmtShortcut('⌘.'), run: () => setEditorAction({ type: 'quickFix', nonce: Date.now() }) },
-            { id: 'peek-def', label: '原地预览定义 / 引用 (Peek Definition)', shortcut: '⌥F12', run: () => setEditorAction({ type: 'peekDef', nonce: Date.now() }) },
-            { id: 'call-hierarchy', label: '查看调用层级 (Call Hierarchy)', run: () => setEditorAction({ type: 'callHierarchy', nonce: Date.now() }) },
-            { id: 'find-local', label: '在当前文件中查找 (Find)', shortcut: fmtShortcut('⌘F'), run: () => setEditorAction({ type: 'find', nonce: Date.now() }) },
-            { id: 'replace-local', label: '在当前文件中查找替换 (Replace)', shortcut: fmtShortcut('⌥⌘F'), run: () => setEditorAction({ type: 'replace', nonce: Date.now() }) },
-            { id: 'bookmark-toggle', label: '切换当前行书签 (Toggle Bookmark)', shortcut: '⌥⌘K', run: () => setEditorAction({ type: 'toggleBookmark', nonce: Date.now() }) },
-            { id: 'bookmark-next', label: '跳至下一个书签 (Next Bookmark)', shortcut: '⌥⌘N', run: () => setEditorAction({ type: 'nextBookmark', nonce: Date.now() }) },
-            { id: 'rename', label: '重命名符号 (Rename Symbol)', shortcut: 'F2', run: () => setEditorAction({ type: 'rename', nonce: Date.now() }) },
-            { id: 'files', label: '显示文件资源管理器', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'files' })); } },
-            { id: 'search', label: '全局搜索 (Search)', shortcut: fmtShortcut('⌘⇧F'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
-            { id: 'changes', label: '源代码管理 (Git)', shortcut: fmtShortcut('⌘⇧G'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); } },
-            { id: 'multibuffer-diff', label: '打开瀑布流聚合 Diff (MultiBuffer)', run: () => openMultiBufferTab('working') },
-            { id: 'context-cart', label: '打开智能上下文装配篮 (Context Cart)', run: () => setContextCartOpen(true) },
-            { id: 'sidebar', label: '折叠/展开侧边栏', shortcut: fmtShortcut('⌘B'), run: () => setSidebarCollapsed((v) => !v) },
-            { id: 'term', label: '切换底部终端', shortcut: fmtShortcut('⌘`'), run: () => void handleToggleTerminalPanel() },
-            { id: 'problems-panel', label: '切换问题面板 (Problems)', shortcut: fmtShortcut('⌘⇧M'), run: () => openBottomTab('problems') },
-            { id: 'output-panel', label: '切换输出日志面板 (Output)', shortcut: fmtShortcut('⌘⇧U'), run: () => openBottomTab('output') },
-            { id: 'term-new', label: '新建集成终端', run: () => void handleOpenTerminal(activeProject.roots[0]) },
-            { id: 'term-max', label: terminalMaximized ? '还原底部终端高度' : '最大化底部终端', run: () => { setTerminalOpen(true); setTerminalMaximized((v) => !v); } },
-            { id: 'term-ext', label: '在外部终端 (iTerm2) 打开项目', run: () => void handleOpenExternalTerminal(activeProject.roots[0]) },
-            { id: 'split-h', label: '向右分屏当前标签', run: () => splitActiveTab(activeProject.id, currentRuntime.focusedPane, 'horizontal') },
-            { id: 'split-v', label: '向下分屏当前标签', run: () => splitActiveTab(activeProject.id, currentRuntime.focusedPane, 'vertical') },
-            { id: 'reopen-tab', label: '恢复最近关闭的标签页', shortcut: fmtShortcut('⌘⇧T'), run: () => { const last = closedTabsRef.current[activeProject.id]?.pop(); if (last) openEditorTab(activeProject.id, { ...last, dirty: false }); } },
-            { id: 'close-saved', label: '关闭所有已保存标签页', run: () => batchCloseEditorTabs(activeProject.id, currentRuntime.focusedPane, 'saved', '') },
-            { id: 'fold-all', label: '折叠全部代码块 (Fold All)', shortcut: fmtShortcut('⌘K ⌘0'), run: () => setEditorAction({ type: 'foldAll', nonce: Date.now() }) },
-            { id: 'unfold-all', label: '展开全部代码块 (Unfold All)', shortcut: fmtShortcut('⌘K ⌘J'), run: () => setEditorAction({ type: 'unfoldAll', nonce: Date.now() }) },
-            { id: 'case-upper', label: '选区转大写 (UPPERCASE)', run: () => setEditorAction({ type: 'upper', nonce: Date.now() }) },
-            { id: 'case-lower', label: '选区转小写 (lowercase)', run: () => setEditorAction({ type: 'lower', nonce: Date.now() }) },
-            { id: 'case-camel', label: 'camelCase ↔ snake_case 互转', run: () => setEditorAction({ type: 'camelSnake', nonce: Date.now() }) },
-            { id: 'sort-lines', label: '按字典序排列选中行 (Sort Lines)', run: () => setEditorAction({ type: 'sortLines', nonce: Date.now() }) },
-            { id: 'dedup-lines', label: '删除重复行 (Deduplicate Lines)', run: () => setEditorAction({ type: 'dedupLines', nonce: Date.now() }) },
-            { id: 'join-lines', label: '合并选中行 (Join Lines)', shortcut: fmtShortcut('⌃J'), run: () => setEditorAction({ type: 'joinLines', nonce: Date.now() }) },
-            { id: 'wrap', label: settings.wordWrap ? '关闭自动换行' : '开启自动换行', run: () => void handleUpdateSettings({ wordWrap: !settings.wordWrap }) },
-            { id: 'sticky', label: settings.stickyScroll ? '关闭代码吸顶 (Sticky Scroll)' : '开启代码吸顶 (Sticky Scroll)', run: () => void handleUpdateSettings({ stickyScroll: !settings.stickyScroll }) },
-            { id: 'autosave', label: settings.autoSave ? '关闭自动保存' : '开启自动保存', run: () => void handleUpdateSettings({ autoSave: !settings.autoSave }) },
-            { id: 'theme-toggle', label: isDark ? '切换浅色主题' : '切换深色主题', run: () => void handleUpdateSettings({ theme: isDark ? 'light' : 'dark', syntaxTheme: isDark ? 'github-light-default' : 'github-dark-default' }) },
-            { id: 'refresh-git', label: '刷新项目目录与 Git 状态', run: () => void refreshProjectSnapshot(activeProject.id, true, { notifyBranchChange: true }) },
-            { id: 'zen-mode', label: zenMode ? '退出禅模式 (Exit Zen Mode)' : '切换禅模式 (Toggle Zen Mode)', shortcut: fmtShortcut('⌘K Z'), run: () => setZenMode((v) => !v) },
-            { id: 'ws-symbols', label: '搜索工作区符号 (#symbol)', shortcut: fmtShortcut('⌘T'), run: () => { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } },
-            { id: 'shortcuts', label: '快捷键速查卡 (Keyboard Shortcuts)', shortcut: fmtShortcut('⌘K ⌘S'), run: () => setShortcutsOpen(true) },
-            { id: 'settings', label: '打开设置抽屉', run: () => setSettingsOpen(true) },
+            // === AI 协作 ===
+            {
+              id: 'ai-review-last-turn',
+              group: 'AI',
+              icon: <SparklesIcon size={12} />,
+              label: locale === 'en-US' ? 'Review Latest AI Turn (MultiBuffer)' : '审阅本轮 AI 改动 (Review Last Turn)',
+              keywords: 'ai review last turn 审阅 本轮 改动',
+              run: () => openMultiBufferTab('last-turn'),
+            },
+            {
+              id: 'multibuffer-diff',
+              group: 'AI',
+              icon: <DiffIcon size={12} />,
+              label: locale === 'en-US' ? 'Open MultiBuffer Aggregated Diff' : '打开瀑布流聚合 Diff (MultiBuffer)',
+              keywords: 'multibuffer diff 瀑布流 聚合 审阅',
+              run: () => openMultiBufferTab('working'),
+            },
+            {
+              id: 'ai-submit-batch-review',
+              group: 'AI',
+              icon: <SparklesIcon size={12} />,
+              label: locale === 'en-US' ? `Submit Pending Review Comments (${pendingReviewComments.length})` : `打包发送待返工批注 (${pendingReviewComments.length})`,
+              keywords: 'batch review comment submit 批注 返工 打包 发给 ai',
+              run: () => {
+                const pending = inlineCommentsStore.getPending();
+                if (pending.length === 0) {
+                  showToast(locale === 'en-US' ? 'No pending review comments' : '当前没有待返工批注', 'info');
+                  return;
+                }
+                const prompt = formatBatchReviewPrompt(pending, persisted.protectedPaths ?? []);
+                if (!prompt) return;
+                void bridge.sendMessageToAI(prompt, false).then(() => {
+                  inlineCommentsStore.markSubmitted(pending.map((c) => c.id));
+                  showToast(locale === 'en-US' ? `Sent ${pending.length} review comments` : `已打包发送 ${pending.length} 条审阅批注`, 'success');
+                });
+              },
+            },
+            {
+              id: 'context-cart',
+              group: 'AI',
+              icon: <PaperclipIcon size={12} />,
+              label: locale === 'en-US' ? 'Open Context Cart' : '打开智能上下文装配篮 (Context Cart)',
+              keywords: 'context cart 上下文 篮子 装配 token',
+              run: () => setContextCartOpen(true),
+            },
+            {
+              id: 'context-cart-clear',
+              group: 'AI',
+              icon: <PaperclipIcon size={12} />,
+              label: locale === 'en-US' ? 'Clear Context Cart' : '清空上下文装配篮 (Clear Cart)',
+              keywords: 'clear cart context 清空 篮子 上下文',
+              run: () => {
+                void bridge.clearContextPills();
+                setContextPills([]);
+                showToast(locale === 'en-US' ? 'Context Cart cleared' : '已清空上下文篮子', 'info');
+              },
+            },
+            {
+              id: 'ai-rollback-last-turn',
+              group: 'AI',
+              icon: <SparklesIcon size={12} />,
+              label: locale === 'en-US' ? 'Open AI Activity & Rollback Panel' : '一键回滚 / 查看 AI 本轮改动历史',
+              keywords: 'rollback undo ai turn 回滚 撤销 改动',
+              run: () => {
+                setSidebarCollapsed(false);
+                updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'ai' }));
+              },
+            },
+            {
+              id: 'ai-commit-msg',
+              group: 'AI',
+              icon: <SparklesIcon size={12} />,
+              label: locale === 'en-US' ? 'AI Generate Commit Message (Source Control)' : 'AI 生成规范 Commit Message',
+              keywords: 'ai commit message 生成 提交 说明',
+              run: () => {
+                setSidebarCollapsed(false);
+                updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' }));
+                showToast(locale === 'en-US' ? 'Opened Source Control — click AI Commit Msg on target repo' : '已切到源代码管理，点击目标仓库的 AI 写 Commit 即可生成', 'info');
+              },
+            },
+            // === Git 多仓 ===
+            {
+              id: 'git-fetch-all',
+              group: 'Git',
+              icon: <RefreshIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Fetch All Repositories' : 'Git: 全仓 Fetch (Fetch All)',
+              keywords: 'git fetch all 拉取 远程 同步',
+              run: () => {
+                const repos = currentRuntime.snapshot?.repos || [];
+                if (repos.length === 0) return;
+                void bridge.callTool('agy_git_batch', { repoPaths: repos.map((r) => r.repo.path), action: 'fetch' }).then(() => {
+                  void refreshProjectSnapshot(activeProject.id, true);
+                  showToast(locale === 'en-US' ? `Fetched ${repos.length} repositories` : `已完成全仓 Fetch（${repos.length} 仓）`, 'success');
+                });
+              },
+            },
+            {
+              id: 'git-pull-all',
+              group: 'Git',
+              icon: <GitBranchIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Pull All Repositories' : 'Git: 全仓 Pull (Pull All)',
+              keywords: 'git pull all 拉取 更新 同步',
+              run: () => {
+                const repos = currentRuntime.snapshot?.repos || [];
+                if (repos.length === 0) return;
+                void bridge.callTool('agy_git_batch', { repoPaths: repos.map((r) => r.repo.path), action: 'pull' }).then(() => {
+                  void refreshProjectSnapshot(activeProject.id, true);
+                  triggerReloadOpenEditors();
+                  showToast(locale === 'en-US' ? `Pulled ${repos.length} repositories` : `已完成全仓 Pull（${repos.length} 仓）`, 'success');
+                });
+              },
+            },
+            {
+              id: 'changes',
+              group: 'Git',
+              icon: <GitBranchIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Source Control / Branches / Stash / Reflog' : 'Git: 源代码管理（分支 / Stash / Reflog / 对比）',
+              keywords: 'git source control branch checkout stash reflog compare 分支 切换 暂存 时间机器 对比',
+              shortcut: fmtShortcut('⌘⇧G'),
+              run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); },
+            },
+            {
+              id: 'git-branch-new',
+              group: 'Git',
+              icon: <GitBranchIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Switch or Create Branch' : 'Git: 切换分支 / 新建分支',
+              keywords: 'git switch create branch checkout 切换 新建 分支',
+              run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); },
+            },
+            {
+              id: 'git-stash',
+              group: 'Git',
+              icon: <GitBranchIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Manage Stashes' : 'Git: 管理暂存区 (Stash)',
+              keywords: 'git stash 暂存',
+              run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); },
+            },
+            {
+              id: 'git-reflog',
+              group: 'Git',
+              icon: <GitBranchIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Reflog Time Machine' : 'Git: Reflog 时间机器',
+              keywords: 'git reflog time machine 时间机器 回退',
+              run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); },
+            },
+            {
+              id: 'git-compare-branch',
+              group: 'Git',
+              icon: <DiffIcon size={12} />,
+              label: locale === 'en-US' ? 'Git: Compare Branch Diff' : 'Git: 对比分支差异 (Compare Branch)',
+              keywords: 'git compare branch diff 对比 分支',
+              run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'changes' })); },
+            },
+            {
+              id: 'refresh-git',
+              group: 'Git',
+              icon: <RefreshIcon size={12} />,
+              label: locale === 'en-US' ? 'Refresh Workspace & Git Status' : '刷新项目目录与 Git 状态',
+              keywords: 'refresh git status 刷新 状态',
+              run: () => void refreshProjectSnapshot(activeProject.id, true, { notifyBranchChange: true }),
+            },
+            // === 视图与布局 ===
+            {
+              id: 'zen-review',
+              group: 'View',
+              icon: <DiffIcon size={12} />,
+              label: zenReview ? t(locale, 'zenReviewExit') : t(locale, 'zenReviewEnter'),
+              keywords: 'zen review focus 专注 审阅 diff',
+              shortcut: fmtShortcut('⌘⇧Z'),
+              run: () => toggleZenReview(),
+            },
+            {
+              id: 'sidebar',
+              group: 'View',
+              icon: <FolderIcon open={false} />,
+              label: locale === 'en-US' ? 'Toggle Sidebar' : '折叠/展开侧边栏',
+              keywords: 'sidebar 侧栏 折叠 展开',
+              shortcut: fmtShortcut('⌘B'),
+              run: () => setSidebarCollapsed((v) => !v),
+            },
+            {
+              id: 'term',
+              group: 'View',
+              icon: <TerminalIcon size={12} />,
+              label: locale === 'en-US' ? 'Toggle Bottom Terminal' : '切换底部终端',
+              keywords: 'terminal 终端 底部',
+              shortcut: fmtShortcut('⌘`'),
+              run: () => void handleToggleTerminalPanel(),
+            },
+            {
+              id: 'term-new',
+              group: 'View',
+              icon: <TerminalIcon size={12} />,
+              label: locale === 'en-US' ? 'New Integrated Terminal' : '新建集成终端',
+              keywords: 'new terminal 新建 终端',
+              run: () => void handleOpenTerminal(activeProject.roots[0]),
+            },
+            {
+              id: 'term-max',
+              group: 'View',
+              icon: <TerminalIcon size={12} />,
+              label: terminalMaximized ? (locale === 'en-US' ? 'Restore Terminal Height' : '还原底部终端高度') : (locale === 'en-US' ? 'Maximize Bottom Terminal' : '最大化底部终端'),
+              keywords: 'maximize terminal 终端 最大化',
+              run: () => { setTerminalOpen(true); setTerminalMaximized((v) => !v); },
+            },
+            {
+              id: 'term-ext',
+              group: 'View',
+              icon: <TerminalIcon size={12} />,
+              label: locale === 'en-US' ? 'Open in External Terminal (iTerm2)' : '在外部终端 (iTerm2) 打开项目',
+              keywords: 'external terminal iterm2 外部 终端',
+              run: () => void handleOpenExternalTerminal(activeProject.roots[0]),
+            },
+            {
+              id: 'open-local-preview',
+              group: 'View',
+              icon: <SparklesIcon size={12} />,
+              label: locale === 'en-US' ? 'Open Localhost Web Preview' : '打开本地网页预览 (Localhost Preview)',
+              keywords: 'preview localhost web 预览 本地 网页',
+              run: () => {
+                const defaultUrl = 'http' + '://localhost:5173';
+                handleOpenWebPreview(defaultUrl);
+              },
+            },
+            {
+              id: 'problems-panel',
+              group: 'View',
+              label: locale === 'en-US' ? 'Toggle Problems Panel' : '切换问题面板 (Problems)',
+              keywords: 'problems diagnostics 问题 诊断',
+              shortcut: fmtShortcut('⌘⇧M'),
+              run: () => openBottomTab('problems'),
+            },
+            {
+              id: 'output-panel',
+              group: 'View',
+              label: locale === 'en-US' ? 'Toggle Output Log Panel' : '切换输出日志面板 (Output)',
+              keywords: 'output log 输出 日志',
+              shortcut: fmtShortcut('⌘⇧U'),
+              run: () => openBottomTab('output'),
+            },
+            {
+              id: 'split-h',
+              group: 'View',
+              label: locale === 'en-US' ? 'Split Editor Right' : '向右分屏当前标签',
+              keywords: 'split right horizontal 分屏 向右',
+              run: () => splitActiveTab(activeProject.id, currentRuntime.focusedPane, 'horizontal'),
+            },
+            {
+              id: 'split-v',
+              group: 'View',
+              label: locale === 'en-US' ? 'Split Editor Down' : '向下分屏当前标签',
+              keywords: 'split down vertical 分屏 向下',
+              run: () => splitActiveTab(activeProject.id, currentRuntime.focusedPane, 'vertical'),
+            },
+            {
+              id: 'reopen-tab',
+              group: 'View',
+              label: locale === 'en-US' ? 'Reopen Closed Tab' : '恢复最近关闭的标签页',
+              keywords: 'reopen tab 恢复 标签',
+              shortcut: fmtShortcut('⌘⇧T'),
+              run: () => { const last = closedTabsRef.current[activeProject.id]?.pop(); if (last) openEditorTab(activeProject.id, { ...last, dirty: false }); },
+            },
+            {
+              id: 'close-saved',
+              group: 'View',
+              label: locale === 'en-US' ? 'Close Unmodified Tabs' : '关闭所有已保存标签页',
+              keywords: 'close saved unmodified tabs 关闭 未修改 标签',
+              run: () => batchCloseEditorTabs(activeProject.id, currentRuntime.focusedPane, 'saved', ''),
+            },
+            {
+              id: 'theme-toggle',
+              group: 'View',
+              label: isDark ? (locale === 'en-US' ? 'Switch to Light Theme' : '切换浅色主题') : (locale === 'en-US' ? 'Switch to Dark Theme' : '切换深色主题'),
+              keywords: 'theme light dark 主题 浅色 深色',
+              run: () => void handleUpdateSettings({ theme: isDark ? 'light' : 'dark', syntaxTheme: isDark ? 'github-light-default' : 'github-dark-default' }),
+            },
+            {
+              id: 'zen-mode',
+              group: 'View',
+              label: zenMode ? (locale === 'en-US' ? 'Exit Zen Mode' : '退出禅模式 (Exit Zen Mode)') : (locale === 'en-US' ? 'Toggle Zen Mode' : '切换禅模式 (Toggle Zen Mode)'),
+              keywords: 'zen mode 禅模式',
+              shortcut: fmtShortcut('⌘K Z'),
+              run: () => setZenMode((v) => !v),
+            },
+            {
+              id: 'shortcuts',
+              group: 'View',
+              label: locale === 'en-US' ? 'Keyboard Shortcuts Reference' : '快捷键速查卡 (Keyboard Shortcuts)',
+              keywords: 'shortcuts keybindings 快捷键',
+              shortcut: fmtShortcut('⌘K ⌘S'),
+              run: () => setShortcutsOpen(true),
+            },
+            {
+              id: 'settings',
+              group: 'View',
+              icon: <SettingsIcon size={12} />,
+              label: locale === 'en-US' ? 'Open Settings Drawer' : '打开设置抽屉',
+              keywords: 'settings preferences 设置',
+              run: () => setSettingsOpen(true),
+            },
+            // === 文件与编辑 ===
+            { id: 'save-all', group: 'File', label: locale === 'en-US' ? 'Save All Files' : '全部保存 (Save All)', keywords: 'save all 保存', shortcut: fmtShortcut('⌥⌘S'), run: () => { setSaveAllNonce((n) => n + 1); showToast(locale === 'en-US' ? 'Saved all open files' : '已触发全部保存', 'success'); } },
+            { id: 'format', group: 'File', label: locale === 'en-US' ? 'Format Document' : '格式化当前文档 (Format Document)', keywords: 'format prettier 格式化', shortcut: fmtShortcut('⇧⌥F'), run: () => setEditorAction({ type: 'format', nonce: Date.now() }) },
+            { id: 'quick-fix', group: 'File', label: locale === 'en-US' ? 'Quick Fix / Auto Import' : '快速修复 / 自动导入 (Quick Fix)', keywords: 'quick fix auto import 修复', shortcut: fmtShortcut('⌘.'), run: () => setEditorAction({ type: 'quickFix', nonce: Date.now() }) },
+            { id: 'peek-def', group: 'File', label: locale === 'en-US' ? 'Peek Definition / References' : '原地预览定义 / 引用 (Peek Definition)', keywords: 'peek definition 定义 引用', shortcut: '⌥F12', run: () => setEditorAction({ type: 'peekDef', nonce: Date.now() }) },
+            { id: 'call-hierarchy', group: 'File', label: locale === 'en-US' ? 'Show Call Hierarchy' : '查看调用层级 (Call Hierarchy)', keywords: 'call hierarchy 调用 层级', run: () => setEditorAction({ type: 'callHierarchy', nonce: Date.now() }) },
+            { id: 'find-local', group: 'File', label: locale === 'en-US' ? 'Find in File' : '在当前文件中查找 (Find)', keywords: 'find 查找', shortcut: fmtShortcut('⌘F'), run: () => setEditorAction({ type: 'find', nonce: Date.now() }) },
+            { id: 'replace-local', group: 'File', label: locale === 'en-US' ? 'Replace in File' : '在当前文件中查找替换 (Replace)', keywords: 'replace 替换', shortcut: fmtShortcut('⌥⌘F'), run: () => setEditorAction({ type: 'replace', nonce: Date.now() }) },
+            { id: 'bookmark-toggle', group: 'File', label: locale === 'en-US' ? 'Toggle Line Bookmark' : '切换当前行书签 (Toggle Bookmark)', keywords: 'bookmark 书签', shortcut: '⌥⌘K', run: () => setEditorAction({ type: 'toggleBookmark', nonce: Date.now() }) },
+            { id: 'bookmark-next', group: 'File', label: locale === 'en-US' ? 'Jump to Next Bookmark' : '跳至下一个书签 (Next Bookmark)', keywords: 'next bookmark 下一个 书签', shortcut: '⌥⌘N', run: () => setEditorAction({ type: 'nextBookmark', nonce: Date.now() }) },
+            { id: 'rename', group: 'File', label: locale === 'en-US' ? 'Rename Symbol' : '重命名符号 (Rename Symbol)', keywords: 'rename symbol 重命名', shortcut: 'F2', run: () => setEditorAction({ type: 'rename', nonce: Date.now() }) },
+            { id: 'files', group: 'File', label: locale === 'en-US' ? 'Show File Explorer' : '显示文件资源管理器', keywords: 'files explorer 文件 树', run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'files' })); } },
+            { id: 'search', group: 'File', label: locale === 'en-US' ? 'Global Search' : '全局搜索 (Search)', keywords: 'global search 全局 搜索', shortcut: fmtShortcut('⌘⇧F'), run: () => { setSidebarCollapsed(false); updateProjectRuntime(activeProject.id, (c) => ({ ...c, activity: 'search' })); } },
+            { id: 'ws-symbols', group: 'File', label: locale === 'en-US' ? 'Search Workspace Symbols (#symbol)' : '搜索工作区符号 (#symbol)', keywords: 'workspace symbol 符号', shortcut: fmtShortcut('⌘T'), run: () => { setQuickOpenPrefix('#'); setQuickOpenVisible(true); } },
+            { id: 'fold-all', group: 'File', label: locale === 'en-US' ? 'Fold All Code Blocks' : '折叠全部代码块 (Fold All)', keywords: 'fold all 折叠', shortcut: fmtShortcut('⌘K ⌘0'), run: () => setEditorAction({ type: 'foldAll', nonce: Date.now() }) },
+            { id: 'unfold-all', group: 'File', label: locale === 'en-US' ? 'Unfold All Code Blocks' : '展开全部代码块 (Unfold All)', keywords: 'unfold all 展开', shortcut: fmtShortcut('⌘K ⌘J'), run: () => setEditorAction({ type: 'unfoldAll', nonce: Date.now() }) },
+            { id: 'wrap', group: 'View', label: settings.wordWrap ? (locale === 'en-US' ? 'Disable Word Wrap' : '关闭自动换行') : (locale === 'en-US' ? 'Enable Word Wrap' : '开启自动换行'), keywords: 'word wrap 换行', run: () => void handleUpdateSettings({ wordWrap: !settings.wordWrap }) },
+            { id: 'sticky', group: 'View', label: settings.stickyScroll ? (locale === 'en-US' ? 'Disable Sticky Scroll' : '关闭代码吸顶 (Sticky Scroll)') : (locale === 'en-US' ? 'Enable Sticky Scroll' : '开启代码吸顶 (Sticky Scroll)'), keywords: 'sticky scroll 吸顶', run: () => void handleUpdateSettings({ stickyScroll: !settings.stickyScroll }) },
+            { id: 'autosave', group: 'File', label: settings.autoSave ? (locale === 'en-US' ? 'Disable Auto Save' : '关闭自动保存') : (locale === 'en-US' ? 'Enable Auto Save' : '开启自动保存'), keywords: 'auto save 自动保存', run: () => void handleUpdateSettings({ autoSave: !settings.autoSave }) },
           ]}
           onClose={() => setQuickOpenVisible(false)}
           onSelect={(item) => handleOpenFile(item.absPath, item.repoPath, item.repoColor, item.line, undefined, undefined, false)}

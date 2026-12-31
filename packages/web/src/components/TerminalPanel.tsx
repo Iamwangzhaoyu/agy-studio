@@ -1342,7 +1342,7 @@ export function TerminalPanel({
           <div class="term-error-sniffer">
             <span class="term-err-badge">
               <AlertTriangleIcon size={12} />
-              <span>{isBatch ? `发现 ${diagBatch.length} 处报错` : '检测到报错'}</span>
+              <span>{isBatch ? (locale === 'en-US' ? `${diagBatch.length} Errors` : `发现 ${diagBatch.length} 处报错`) : (locale === 'en-US' ? 'Error Detected' : '检测到报错')}</span>
             </span>
             <span class="term-err-summary" title={summaryText}>{summaryText}</span>
             <div class="term-err-actions">
@@ -1442,7 +1442,7 @@ export function TerminalPanel({
                   }}
                 >
                   <SparklesIcon size={11} />
-                  <span>{isBatch ? `发现 ${diagBatch.length} 处报错 · 打包修复` : '让 AI 修复'}</span>
+                  <span>{isBatch ? (locale === 'en-US' ? `${diagBatch.length} errors · Batch Fix` : `发现 ${diagBatch.length} 处报错 · 打包修复`) : (locale === 'en-US' ? 'Fix with AI' : '让 AI 修复')}</span>
                 </button>
               )}
               <button
