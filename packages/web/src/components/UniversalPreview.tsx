@@ -81,6 +81,7 @@ export function UniversalPreview({
   const [imgRotate, setImgRotate] = useState(0);
   const [imgChecker, setImgChecker] = useState(true);
   const [imgLoadError, setImgLoadError] = useState<string | null>(null);
+  const [imgNatural, setImgNatural] = useState<{ w: number; h: number } | null>(null);
 
   const category = useMemo(
     () => externalFile?.category ?? detectFilePreviewCategory(meta.name, meta.mime),
@@ -177,6 +178,7 @@ export function UniversalPreview({
     setImgLoadError(null);
     setImgRotate(0);
     setImgZoom(1);
+    setImgNatural(null);
   }, [absPath, externalFile]);
 
   const effectiveUrl =
@@ -381,14 +383,40 @@ export function UniversalPreview({
               <button class="btn btn-xs" onClick={() => { setImgZoom(1); setImgRotate(0); }}>100%</button>
               <button class="btn btn-xs" onClick={() => setImgRotate((r) => (r + 90) % 360)}>90°</button>
               <button class={`btn btn-xs ${imgChecker ? 'active' : ''}`} onClick={() => setImgChecker((v) => !v)}>背景网格</button>
+              {imgNatural && <span class="muted small uprev-img-dim">{imgNatural.w} × {imgNatural.h}</span>}
             </div>
-            <div class={`uprev-img-stage ${imgChecker ? 'uprev-checker' : ''}`}>
+            <div
+              class={`uprev-img-stage ${imgChecker ? 'uprev-checker' : ''}`}
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === '+' || e.key === '=') {
+                  e.preventDefault();
+                  setImgZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)));
+                } else if (e.key === '-') {
+                  e.preventDefault();
+                  setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)));
+                } else if (e.key === '0') {
+                  e.preventDefault();
+                  setImgZoom(1);
+                  setImgRotate(0);
+                } else if (e.key === 'r' || e.key === 'R') {
+                  e.preventDefault();
+                  setImgRotate((r) => (r + 90) % 360);
+                }
+              }}
+            >
               {imgLoadError ? (
                 <div class="uprev-error">{imgLoadError}</div>
               ) : (
                 <img
                   src={effectiveUrl}
                   alt={meta.name}
+                  onLoad={(e) => {
+                    const el = e.currentTarget as HTMLImageElement;
+                    if (el.naturalWidth && el.naturalHeight) {
+                      setImgNatural({ w: el.naturalWidth, h: el.naturalHeight });
+                    }
+                  }}
                   onError={() => setImgLoadError(`无法解码图片：${meta.name} (${meta.mime || 'unknown'})`)}
                   style={{
                     maxWidth: '100%',

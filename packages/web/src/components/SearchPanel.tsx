@@ -325,7 +325,14 @@ export function SearchPanel({
     }
   };
 
+  const flatVisibleRef = useRef<SearchMatch[]>([]);
+
   const handleReplaceSingle = async (m: SearchMatch) => {
+    const prevScrollTop = scrollRef.current?.scrollTop ?? 0;
+    const visibleSnapshot = flatVisibleRef.current;
+    const curKey = matchKey(m);
+    const curIdx = visibleSnapshot.findIndex((item) => matchKey(item) === curKey);
+    const nextCandidate = curIdx >= 0 ? (visibleSnapshot[curIdx + 1] ?? visibleSnapshot[curIdx - 1] ?? null) : null;
     try {
       const matchLen = Math.max(0, m.matchLength || m.matchText.length);
       const res = await bridge.callTool<{ ok: boolean; replacedLength?: number; lineDelta?: number; error?: string }>('agy_fs_replace_one', {
@@ -369,7 +376,7 @@ export function SearchPanel({
           }
           next[k] = v;
         }
-        next[matchKey(m)] = true;
+        next[curKey] = true;
         return next;
       });
       if (delta !== 0 || lineDelta !== 0) {
@@ -390,6 +397,22 @@ export function SearchPanel({
           };
         });
       }
+      if (nextCandidate) {
+        let nextLine = nextCandidate.line;
+        let nextCol = nextCandidate.column;
+        if (nextCandidate.absPath === m.absPath) {
+          if (lineDelta !== 0 && nextLine > m.line) nextLine = Math.max(1, nextLine + lineDelta);
+          else if (delta !== 0 && nextLine === m.line && nextCol > m.column) nextCol = Math.max(1, nextCol + delta);
+        }
+        setSelectedKey(`${nextCandidate.absPath}:${nextLine}:${nextCol}`);
+      } else {
+        setSelectedKey('');
+      }
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = prevScrollTop;
+        }
+      });
       onReplaced();
       onToast('已替换 1 处匹配', 'success');
     } catch (err) {
@@ -448,6 +471,7 @@ export function SearchPanel({
       if (!collapsedFiles[m.absPath]) flatVisible.push(m);
     }
   }
+  flatVisibleRef.current = flatVisible;
 
   const navStateRef = useRef({ matches: allActiveMatches, selectedKey, emitOpenMatch });
   navStateRef.current = { matches: allActiveMatches, selectedKey, emitOpenMatch };

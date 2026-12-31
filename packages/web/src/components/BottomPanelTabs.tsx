@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { EditorDiagnostic } from '@shared/types';
 import { bridge, copyToClipboard, type OutputLogEntry } from '../api';
-import { AlertTriangleIcon, SparklesIcon } from './Icons';
+import { AlertTriangleIcon, CopyIcon, SparklesIcon } from './Icons';
 
 export type BottomTab = 'terminal' | 'problems' | 'output';
 
@@ -78,16 +78,19 @@ export function BottomPanelTabs({
 
 export function ProblemsPanel({
   diagnosticsByFile,
+  activeAbsPath,
   onJumpToProblem,
   onSendToAI,
   onToast,
 }: {
   diagnosticsByFile: Record<string, FileDiagnosticsGroup>;
+  activeAbsPath?: string;
   onJumpToProblem: (absPath: string, line: number, col: number, opts?: { preview?: boolean }) => void;
   onSendToAI?: (prompt: string) => void;
   onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }): JSX.Element {
   const [onlyErrors, setOnlyErrors] = useState(false);
+  const [onlyCurrentFile, setOnlyCurrentFile] = useState(false);
   const [sendingKey, setSendingKey] = useState<string | null>(null);
 
   const sendDiagnosticsToAI = async (key: string, absPath: string, relPath: string, diags: EditorDiagnostic[]) => {
@@ -136,6 +139,7 @@ export function ProblemsPanel({
   };
 
   const groups = Object.values(diagnosticsByFile)
+    .filter((g) => !onlyCurrentFile || !activeAbsPath || g.absPath === activeAbsPath)
     .map((g) => ({
       ...g,
       diagnostics: onlyErrors ? g.diagnostics.filter((d) => d.severity === 'error') : g.diagnostics,
@@ -161,14 +165,25 @@ export function ProblemsPanel({
             编辑器内按 F8 / ⇧F8 跳错
           </span>
         </span>
-        <label class="bottom-filter-toggle">
-          <input
-            type="checkbox"
-            checked={onlyErrors}
-            onChange={(e) => setOnlyErrors((e.target as HTMLInputElement).checked)}
-          />
-          <span>仅看错误</span>
-        </label>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <button
+            type="button"
+            class={`bottom-filter-btn ${onlyCurrentFile ? 'active' : ''}`}
+            disabled={!activeAbsPath}
+            data-tip={activeAbsPath ? '仅显示当前聚焦编辑器的诊断问题' : '当前无打开文件'}
+            onClick={() => setOnlyCurrentFile((v) => !v)}
+          >
+            仅当前文件
+          </button>
+          <label class="bottom-filter-toggle">
+            <input
+              type="checkbox"
+              checked={onlyErrors}
+              onChange={(e) => setOnlyErrors((e.target as HTMLInputElement).checked)}
+            />
+            <span>仅看错误</span>
+          </label>
+        </div>
       </div>
       <div class="bottom-subpanel-scroll">
         {groups.length === 0 ? (
@@ -217,6 +232,19 @@ export function ProblemsPanel({
                     <span class="problem-pos">
                       {d.line}:{d.col || 1}
                     </span>
+                    <button
+                      type="button"
+                      class="tab-icon-btn problem-copy-btn"
+                      data-tip="复制此条报错信息"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const text = `${g.relPath}:${d.line}:${d.col || 1} ${d.source ? `[${d.source}] ` : ''}${d.message}`;
+                        void copyToClipboard(text);
+                        onToast?.('已复制报错信息', 'success');
+                      }}
+                    >
+                      <CopyIcon size={11} />
+                    </button>
                     <button
                       type="button"
                       class="tab-icon-btn problem-ai-btn"

@@ -1362,7 +1362,16 @@ export function FileTree({
 
   const handleTreeKeyDown = (e: KeyboardEvent) => {
     if (isImeComposing(e)) return;
-    if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.tagName === 'INPUT' ||
+      target?.tagName === 'TEXTAREA' ||
+      target?.isContentEditable ||
+      renamingPath ||
+      creatingIn
+    ) {
+      return;
+    }
     if (e.key === '/') {
       e.preventDefault();
       setShowFilter(true);
@@ -1383,21 +1392,45 @@ export function FileTree({
       const prev = flatItems[Math.max(0, curIdx - 1)];
       setFocusedPath(prev.absPath);
       rowRefs.current.get(prev.absPath)?.scrollIntoView({ block: 'nearest' });
-    } else if (e.key === 'ArrowRight' && cur.isDir) {
-      e.preventDefault();
-      if (!expanded[cur.absPath]) toggleDir(cur.absPath, cur.repoPath, cur.repoColor);
-    } else if (e.key === 'ArrowLeft' && cur.isDir) {
-      e.preventDefault();
-      if (expanded[cur.absPath]) toggleDir(cur.absPath, cur.repoPath, cur.repoColor);
+    } else if (e.key === 'ArrowRight') {
+      if (cur.isDir) {
+        e.preventDefault();
+        if (!expanded[cur.absPath]) {
+          toggleDir(cur.absPath, cur.repoPath, cur.repoColor);
+        } else {
+          const next = flatItems[curIdx + 1];
+          const prefix = cur.absPath.endsWith('/') || cur.absPath.endsWith('\\') ? cur.absPath : `${cur.absPath}/`;
+          if (next && (next.absPath.startsWith(prefix) || next.absPath.startsWith(`${cur.absPath}\\`))) {
+            setFocusedPath(next.absPath);
+            rowRefs.current.get(next.absPath)?.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      }
+    } else if (e.key === 'ArrowLeft') {
+      if (cur.isDir && expanded[cur.absPath]) {
+        e.preventDefault();
+        toggleDir(cur.absPath, cur.repoPath, cur.repoColor);
+      } else if (!cur.isRoot) {
+        e.preventDefault();
+        const parent = flatItems.find((i) => i.absPath === cur.parentDir);
+        if (parent) {
+          setFocusedPath(parent.absPath);
+          rowRefs.current.get(parent.absPath)?.scrollIntoView({ block: 'nearest' });
+        }
+      }
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (cur.isDir) toggleDir(cur.absPath, cur.repoPath, cur.repoColor);
-      else onOpenFile(cur.absPath, cur.repoPath, cur.repoColor);
+      else onOpenFile(cur.absPath, cur.repoPath, cur.repoColor, { preview: false });
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      if (cur.isDir) toggleDir(cur.absPath, cur.repoPath, cur.repoColor);
+      else onOpenFile(cur.absPath, cur.repoPath, cur.repoColor, { preview: true });
     } else if (e.key === 'F2' && !cur.isRoot) {
       e.preventDefault();
       setRenamingPath(cur.absPath);
       setRenameValue(cur.name);
-    } else if ((e.metaKey || e.ctrlKey) && e.key === 'Backspace' && !cur.isRoot) {
+    } else if ((((e.metaKey || e.ctrlKey) && e.key === 'Backspace') || e.key === 'Delete') && !cur.isRoot) {
       e.preventDefault();
       requestDelete(cur.absPath, cur.parentDir, cur.name, cur.isDir, cur.repoPath, cur.repoColor);
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && !cur.isRoot) {

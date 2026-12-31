@@ -2772,13 +2772,14 @@ export function App(): JSX.Element {
     void bridge.callTool('agy_term_close', { sessionId }).catch(() => {});
     const fresh = await createTerminalPane(oldPane.cwd);
     if (!fresh) return;
+    const freshWithTitle = oldPane.customTitle ? { ...fresh, customTitle: oldPane.customTitle } : fresh;
     setTerminalGroups((prev) =>
       prev.map((g) =>
         g.id === groupId
           ? {
               ...g,
-              panes: g.panes.map((p) => (p.sessionId === sessionId ? fresh : p)),
-              focusedSessionId: g.focusedSessionId === sessionId ? fresh.sessionId : g.focusedSessionId,
+              panes: g.panes.map((p) => (p.sessionId === sessionId ? freshWithTitle : p)),
+              focusedSessionId: g.focusedSessionId === sessionId ? freshWithTitle.sessionId : g.focusedSessionId,
             }
           : g,
       ),
@@ -3173,6 +3174,10 @@ export function App(): JSX.Element {
             onReorderTabs={(fromKey, toKey) => reorderEditorTabs(activeProject.id, pane, fromKey, toKey)}
             onCompareTabs={(leftAbs, rightAbs) => handleCompareTwoFiles(leftAbs, rightAbs)}
             onBatchClose={(mode, key) => batchCloseEditorTabs(activeProject.id, pane, mode, key)}
+            onEmptyBarDoubleClick={() => {
+              setQuickOpenPrefix('');
+              setQuickOpenVisible(true);
+            }}
             onTogglePin={(key) => togglePinEditorTab(activeProject.id, pane, key)}
             activeCursorLine={activeCursorLine}
             onToast={showToast}
@@ -4428,6 +4433,7 @@ export function App(): JSX.Element {
                     bottomTab === 'problems' ? (
                       <ProblemsPanel
                         diagnosticsByFile={diagnosticsByFile}
+                        activeAbsPath={focusedTab?.absPath}
                         onJumpToProblem={(absPath, line, col, opts) => {
                           const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
                           handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, opts?.preview ?? true, col);
@@ -4469,9 +4475,9 @@ export function App(): JSX.Element {
                   onAskAi={(prompt) => void handleAskAiPrompt(prompt)}
                   onLatestErrorChange={setTerminalLatestError}
                   onOpenPreviewUrl={handleOpenWebPreview}
-                  onOpenFile={(absPath, line, col) => {
+                  onOpenFile={(absPath, line, col, opts) => {
                     const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
-                    handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, true, col);
+                    handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, opts?.preview ?? true, col);
                   }}
                   onCommandFinished={() => {
                     if (activeProject) {

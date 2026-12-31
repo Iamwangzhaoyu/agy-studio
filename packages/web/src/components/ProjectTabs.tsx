@@ -116,11 +116,19 @@ export function ProjectTabs({
     });
   };
 
+  const handleHorizontalWheel = (e: WheelEvent) => {
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
+    }
+  };
+
   return (
-    <header class="project-bar">
+    <header class="project-bar" onWheel={handleHorizontalWheel}>
       {/* Left: 4 unified sidebar view tabs + hairline divider + Project Picker */}
       <div class="top-bar-left">
-        <nav class="top-nav-tabs" aria-label={zh ? '主视图切换' : 'Primary Views'}>
+        <nav class="top-nav-tabs" aria-label={zh ? '主视图切换' : 'Primary Views'} onWheel={handleHorizontalWheel}>
           <button
             type="button"
             class={`top-nav-tab ${!sidebarCollapsed && activity === 'files' ? 'active' : ''}`}

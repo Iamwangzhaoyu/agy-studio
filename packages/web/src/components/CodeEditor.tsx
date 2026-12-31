@@ -337,7 +337,15 @@ export function CodeEditor({
   const [mdTocOpen, setMdTocOpen] = useState(false);
   const [jsonTreeMode, setJsonTreeMode] = useState(false);
   const [jsonTreeContent, setJsonTreeContent] = useState('');
-  const mdSyncLockRef = useRef<'editor' | 'preview' | null>(null);
+  const syncSourceRef = useRef<'editor' | 'preview' | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const scheduleReleaseMdSyncLock = (source: 'editor' | 'preview') => {
+    if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = window.setTimeout(() => {
+      if (syncSourceRef.current === source) syncSourceRef.current = null;
+      syncTimerRef.current = null;
+    }, 120);
+  };
   const [stickyScopes, setStickyScopes] = useState<Array<{ line: number; text: string }>>([]);
   const mdPreviewRef = useRef<HTMLDivElement>(null);
   const lastSaveAllNonceRef = useRef(saveAllNonce);
@@ -2352,13 +2360,6 @@ export function CodeEditor({
       setSigHelp(null);
       computeSticky();
       updateRulerOffset();
-      if (mdPreviewRef.current && isMarkdown) {
-        const sc = view.scrollDOM;
-        const maxS = Math.max(1, sc.scrollHeight - sc.clientHeight);
-        const ratio = sc.scrollTop / maxS;
-        const pv = mdPreviewRef.current;
-        pv.scrollTop = ratio * Math.max(0, pv.scrollHeight - pv.clientHeight);
-      }
     };
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
@@ -2618,6 +2619,31 @@ export function CodeEditor({
       viewRef.current = null;
     };
   }, [loading, fileInfo?.absPath, fileInfo?.sha256, fileInfo?.mtimeMs]);
+
+  // [A-06] Markdown split-view bidirectional proportional sync scroll with 120ms anti-loop lock
+  useEffect(() => {
+    if (!isMarkdown || mdMode !== 'split') return;
+    const scroller = viewRef.current?.scrollDOM;
+    if (!scroller) return;
+    const onEditorSplitScroll = () => {
+      if (syncSourceRef.current === 'preview') return;
+      const pv = mdPreviewRef.current;
+      if (!pv) return;
+      syncSourceRef.current = 'editor';
+      const maxEd = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
+      const ratio = scroller.scrollTop / maxEd;
+      pv.scrollTop = ratio * Math.max(0, pv.scrollHeight - pv.clientHeight);
+      scheduleReleaseMdSyncLock('editor');
+    };
+    scroller.addEventListener('scroll', onEditorSplitScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', onEditorSplitScroll);
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+    };
+  }, [isMarkdown, mdMode, loading, fileInfo?.absPath]);
 
   // Zero-rebuild Compartment updates for theme / fontSize / wrap / tabSize / locale / cursor features
   useEffect(() => {
@@ -3318,6 +3344,7 @@ export function CodeEditor({
             if (e.key === '0') { e.preventDefault(); resetImageFit(); }
             else if (e.key === '+' || e.key === '=') { e.preventDefault(); stepImageZoom(1.25); }
             else if (e.key === '-') { e.preventDefault(); stepImageZoom(1 / 1.25); }
+            else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); setImgRotate((r) => (r + 90) % 360); }
           }}
         >
           <div class="image-viewer-controls">
@@ -3367,6 +3394,14 @@ export function CodeEditor({
             >
               {imgLightBg ? '暗底' : '亮底'}
             </button>
+            {imgNatural && (
+              <>
+                <span class="img-ctrl-sep" />
+                <span class="img-zoom-label" style={{ cursor: 'default' }}>
+                  {imgNatural.w} × {imgNatural.h}
+                </span>
+              </>
+            )}
           </div>
 
           <div
@@ -3452,19 +3487,6 @@ export function CodeEditor({
               style={{
                 display: (isMarkdown && mdMode === 'preview') || (isCsv && csvPreviewMode) || (isJson && jsonTreeMode) ? 'none' : 'flex',
                 position: 'relative',
-              }}
-              onScrollCapture={() => {
-                if (!isMarkdown || mdMode !== 'split' || mdSyncLockRef.current === 'preview') return;
-                const scroller = viewRef.current?.scrollDOM;
-                const preview = mdPreviewRef.current;
-                if (!scroller || !preview) return;
-                const maxEd = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
-                const maxPr = Math.max(1, preview.scrollHeight - preview.clientHeight);
-                mdSyncLockRef.current = 'editor';
-                preview.scrollTop = (scroller.scrollTop / maxEd) * maxPr;
-                window.setTimeout(() => {
-                  if (mdSyncLockRef.current === 'editor') mdSyncLockRef.current = null;
-                }, 40);
               }}
             >
               {settings.stickyScroll && stickyScopes.length > 0 && !fileInfo.largeFileMode && (
@@ -3574,17 +3596,15 @@ export function CodeEditor({
                   ref={mdPreviewRef}
                   class="md-preview"
                   onScroll={() => {
-                    if (mdMode !== 'split' || mdSyncLockRef.current === 'editor') return;
+                    if (mdMode !== 'split' || syncSourceRef.current === 'editor') return;
                     const scroller = viewRef.current?.scrollDOM;
                     const preview = mdPreviewRef.current;
                     if (!scroller || !preview) return;
                     const maxPr = Math.max(1, preview.scrollHeight - preview.clientHeight);
-                    const maxEd = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
-                    mdSyncLockRef.current = 'preview';
+                    const maxEd = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+                    syncSourceRef.current = 'preview';
                     scroller.scrollTop = (preview.scrollTop / maxPr) * maxEd;
-                    window.setTimeout(() => {
-                      if (mdSyncLockRef.current === 'preview') mdSyncLockRef.current = null;
-                    }, 40);
+                    scheduleReleaseMdSyncLock('preview');
                   }}
                   onClick={(e) => {
                     const btn = (e.target as HTMLElement | null)?.closest?.('[data-md-copy]') as HTMLElement | null;

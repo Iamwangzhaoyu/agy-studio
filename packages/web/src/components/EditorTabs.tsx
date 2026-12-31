@@ -51,6 +51,7 @@ interface Props {
   onReveal?: (absPath: string) => void;
   onSplitActive?: (direction: SplitDirection) => void;
   onClosePane?: () => void;
+  onEmptyBarDoubleClick?: () => void;
   onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -96,6 +97,7 @@ export function EditorTabs({
   onReveal,
   onSplitActive,
   onClosePane,
+  onEmptyBarDoubleClick,
 }: Props): JSX.Element {
   const barRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; tab: OpenEditorTab } | null>(null);
@@ -143,6 +145,11 @@ export function EditorTabs({
           if (!el) return;
           if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
             el.scrollLeft += e.deltaY;
+          }
+        }}
+        onDblClick={(e) => {
+          if (e.target === e.currentTarget) {
+            onEmptyBarDoubleClick?.();
           }
         }}
       >

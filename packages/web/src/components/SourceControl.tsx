@@ -161,6 +161,9 @@ export function SourceControl({
   }, [commitMsgs]);
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
   const [highlightedRepoPath, setHighlightedRepoPath] = useState<string | null>(null);
+  const [focusedScKey, setFocusedScKey] = useState<string | null>(null);
+  const scRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const flatScRows: Array<{ key: string; file: GitChangedFile; section: 'staged' | 'changes' | 'conflicts' | 'branch' }> = [];
   const focusRepoCard = (repoPath: string) => {
     setCollapsedRepos((prev) => ({ ...prev, [repoPath]: false }));
     setHighlightedRepoPath(repoPath);
@@ -940,7 +943,9 @@ export function SourceControl({
   ): JSX.Element => {
     const base = f.relPath.split('/').pop() || f.relPath;
     const dir = f.relPath.includes('/') ? f.relPath.slice(0, f.relPath.lastIndexOf('/')) : '';
-    const isSelected = activeDiffAbsPath === f.absPath;
+    const rowKey = `${section}:${f.repoPath}:${f.relPath}`;
+    flatScRows.push({ key: rowKey, file: f, section });
+    const isSelected = activeDiffAbsPath === f.absPath || focusedScKey === rowKey;
     const badge =
       section === 'conflicts'
         ? 'U'
@@ -952,7 +957,11 @@ export function SourceControl({
 
     return (
       <div
-        key={`${section}:${f.repoPath}:${f.relPath}`}
+        key={rowKey}
+        ref={(el) => {
+          if (el) scRowRefs.current.set(rowKey, el);
+          else scRowRefs.current.delete(rowKey);
+        }}
         class={`tree-row ${isSelected ? 'selected' : ''}`}
         style={{ paddingLeft: `${padLeft}px` }}
         draggable
@@ -985,22 +994,24 @@ export function SourceControl({
           const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
           setCtxMenu({ x, y, file: f, section });
         }}
-        onClick={() =>
+        onClick={() => {
+          setFocusedScKey(rowKey);
           onOpenDiff(
             f,
             section === 'staged' ? 'staged' : section === 'branch' ? 'branch' : 'working',
             section === 'branch' ? compareRef : undefined,
             { preview: true },
-          )
-        }
-        onDblClick={() =>
+          );
+        }}
+        onDblClick={() => {
+          setFocusedScKey(rowKey);
           onOpenDiff(
             f,
             section === 'staged' ? 'staged' : section === 'branch' ? 'branch' : 'working',
             section === 'branch' ? compareRef : undefined,
             { preview: false },
-          )
-        }
+          );
+        }}
       >
         <FileIcon name={base} />
         <span class="tree-row-label file-label-pair" data-tip={f.relPath}>
@@ -1285,7 +1296,52 @@ export function SourceControl({
         )}
       </div>
 
-      <div class="sidebar-scroll">
+      <div
+        class="sidebar-scroll"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (isImeComposing(e)) return;
+          const target = e.target as HTMLElement | null;
+          if (
+            target?.tagName === 'INPUT' ||
+            target?.tagName === 'TEXTAREA' ||
+            target?.tagName === 'SELECT' ||
+            target?.isContentEditable
+          ) {
+            return;
+          }
+          if (flatScRows.length === 0) return;
+          const curIdx = flatScRows.findIndex(
+            (r) => (focusedScKey ? r.key === focusedScKey : r.file.absPath === activeDiffAbsPath),
+          );
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const nextIdx =
+              curIdx < 0
+                ? (e.key === 'ArrowDown' ? 0 : flatScRows.length - 1)
+                : Math.max(0, Math.min(flatScRows.length - 1, curIdx + (e.key === 'ArrowDown' ? 1 : -1)));
+            const targetRow = flatScRows[nextIdx];
+            if (!targetRow) return;
+            setFocusedScKey(targetRow.key);
+            const mode = targetRow.section === 'staged' ? 'staged' : targetRow.section === 'branch' ? 'branch' : 'working';
+            onOpenDiff(targetRow.file, mode, targetRow.section === 'branch' ? compareRef : undefined, { preview: true });
+            scRowRefs.current.get(targetRow.key)?.scrollIntoView({ block: 'nearest' });
+          } else if (e.key === 'Enter' && curIdx >= 0) {
+            e.preventDefault();
+            const targetRow = flatScRows[curIdx];
+            const mode = targetRow.section === 'staged' ? 'staged' : targetRow.section === 'branch' ? 'branch' : 'working';
+            onOpenDiff(targetRow.file, mode, targetRow.section === 'branch' ? compareRef : undefined, { preview: false });
+          } else if (e.key === ' ' && curIdx >= 0) {
+            e.preventDefault();
+            const targetRow = flatScRows[curIdx];
+            if (targetRow.section === 'changes') {
+              void handleStage(targetRow.file.repoPath, [targetRow.file.relPath]);
+            } else if (targetRow.section === 'staged') {
+              void handleUnstage(targetRow.file.repoPath, [targetRow.file.relPath]);
+            }
+          }
+        }}
+      >
         {!snapshot ? (
           <div class="empty-editor" style={{ padding: '24px 12px', fontSize: '12px' }}>
             正在检查多仓库 Git 状态...

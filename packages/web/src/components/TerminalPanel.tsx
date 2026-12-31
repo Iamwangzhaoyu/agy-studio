@@ -98,6 +98,7 @@ function shellEscapePath(p: string): string {
 export interface TerminalPaneState {
   sessionId: string;
   title: string;
+  customTitle?: string;
   cwd: string;
   mode: 'pty' | 'pipe';
   shellName: string;
@@ -135,7 +136,7 @@ interface Props {
   onUpdatePane: (sessionId: string, updater: (prev: TerminalPaneState) => TerminalPaneState) => void;
   onAttachText: (label: string, text: string) => void;
   onAskAi?: (prompt: string) => void;
-  onOpenFile?: (absPath: string, line?: number, col?: number) => void;
+  onOpenFile?: (absPath: string, line?: number, col?: number, opts?: { preview?: boolean }) => void;
   onLatestErrorChange?: (err: { label: string; text: string } | null) => void;
   onOpenPreviewUrl?: (url: string) => void;
   onCommandFinished: () => void;
@@ -231,7 +232,7 @@ function XtermPane({
   onAttachText: (label: string, text: string) => void;
   onAskAi?: (prompt: string) => void;
   onSelectionChange?: (sessionId: string, text: string) => void;
-  onOpenFile?: (absPath: string, line?: number, col?: number) => void;
+  onOpenFile?: (absPath: string, line?: number, col?: number, opts?: { preview?: boolean }) => void;
   onCommandFinished: () => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }): JSX.Element {
@@ -523,7 +524,7 @@ function XtermPane({
             const links: Array<{
               range: { start: { x: number; y: number }; end: { x: number; y: number } };
               text: string;
-              activate: () => void;
+              activate: (event: MouseEvent, text: string) => void;
             }> = [];
             const urlRe = /https?:\/\/[^\s"'`<>()]+/g;
             let um: RegExpExecArray | null;
@@ -554,12 +555,12 @@ function XtermPane({
                   end: { x: matchStart + fullText.length, y: bufferLineNumber },
                 },
                 text: fullText,
-                activate: () => {
+                activate: (event) => {
                   if (!onOpenFileRef.current) return;
                   const resolved = rawPath.startsWith('/')
                     ? rawPath
                     : `${paneCwdRef.current.replace(/[\\/]+$/, '')}/${rawPath.replace(/^\.\//, '')}`;
-                  onOpenFileRef.current(resolved, lineNum, colNum);
+                  onOpenFileRef.current(resolved, lineNum, colNum, { preview: !(event?.metaKey || event?.ctrlKey) });
                 },
               });
             }
@@ -1074,6 +1075,44 @@ export function TerminalPanel({
     }
   };
 
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameVal, setRenameVal] = useState('');
+  const [tabCtxMenu, setTabCtxMenu] = useState<{
+    x: number;
+    y: number;
+    groupId: string;
+    sessionId: string;
+    currentName: string;
+    cwd: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!tabCtxMenu) return;
+    const close = () => setTabCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tabCtxMenu]);
+
+  const startRename = (sessionId: string, currentName: string) => {
+    setTabCtxMenu(null);
+    setRenamingSessionId(sessionId);
+    setRenameVal(currentName);
+  };
+
+  const commitRename = (sessionId: string) => {
+    const trimmed = renameVal.trim();
+    onUpdatePane(sessionId, (prev) => ({ ...prev, customTitle: trimmed || undefined }));
+    setRenamingSessionId(null);
+  };
+
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
   const focusedPane =
     activeGroup?.panes.find((p) => p.sessionId === activeGroup.focusedSessionId) ??
@@ -1188,18 +1227,59 @@ export function TerminalPanel({
             groups.map((g, idx) => {
               const isActive = activeGroup?.id === g.id;
               const first = g.panes[0];
+              const baseTitle = first?.customTitle || first?.title || `终端 ${idx + 1}`;
               const label =
                 g.panes.length > 1
-                  ? `${first?.title || `终端 ${idx + 1}`} (${g.panes.length})`
-                  : (first?.title || `终端 ${idx + 1}`);
+                  ? `${baseTitle} (${g.panes.length})`
+                  : baseTitle;
+              const isRenaming = Boolean(first && renamingSessionId === first.sessionId);
               return (
                 <div
                   key={g.id}
                   class={`term-group-tab ${isActive ? 'active' : ''}`}
                   data-tip={`切换到终端组 "${label}" (${first?.cwd || ''})`}
                   onClick={() => onSelectGroup(g.id)}
+                  onDblClick={(e) => {
+                    if (!first) return;
+                    e.stopPropagation();
+                    startRename(first.sessionId, baseTitle);
+                  }}
+                  onContextMenu={(e) => {
+                    if (!first) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTabCtxMenu({
+                      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 180)),
+                      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 130)),
+                      groupId: g.id,
+                      sessionId: first.sessionId,
+                      currentName: baseTitle,
+                      cwd: first.cwd,
+                    });
+                  }}
                 >
-                  <span>{label}</span>
+                  {isRenaming && first ? (
+                    <input
+                      class="term-rename-input"
+                      value={renameVal}
+                      autoFocus
+                      onClick={(e) => e.stopPropagation()}
+                      onInput={(e) => setRenameVal((e.target as HTMLInputElement).value)}
+                      onBlur={() => commitRename(first.sessionId)}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitRename(first.sessionId);
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setRenamingSessionId(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span>{label}</span>
+                  )}
                   {g.panes.some((p) => p.running) && <span class="term-run-dot" />}
                   <button
                     class="tab-icon-btn danger"
@@ -1350,7 +1430,8 @@ export function TerminalPanel({
                 <button
                   type="button"
                   class="term-err-jump-btn"
-                  onClick={() => onOpenFile(detected.absPath!, detected.line, detected.col)}
+                  onClick={() => onOpenFile(detected.absPath!, detected.line, detected.col, { preview: true })}
+                  onDblClick={() => onOpenFile(detected.absPath!, detected.line, detected.col, { preview: false })}
                 >
                   <span>定位 {detected.displayPath}</span>
                 </button>
@@ -1556,11 +1637,12 @@ export function TerminalPanel({
                   const isSplit = g.panes.length > 1;
                   const safeShell = p.shellName || 'zsh';
                   const safeCwd = p.cwd || '';
-                  const safeTitle = p.title || safeCwd.split(/[\\/]/).pop() || 'Terminal';
+                  const safeTitle = p.customTitle || p.title || safeCwd.split(/[\\/]/).pop() || 'Terminal';
                   const procHint = p.processTitle
                     ? p.processTitle.split(/\s+/)[0]?.replace(/^.*\//, '') || safeShell
                     : safeShell;
                   const shortProc = procHint.length > 10 ? safeShell : procHint;
+                  const isRenaming = renamingSessionId === p.sessionId;
                   return (
                     <div
                       key={p.sessionId}
@@ -1570,6 +1652,22 @@ export function TerminalPanel({
                         onSelectGroup(g.id);
                         onFocusPane(g.id, p.sessionId);
                       }}
+                      onDblClick={(e) => {
+                        e.stopPropagation();
+                        startRename(p.sessionId, safeTitle);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setTabCtxMenu({
+                          x: Math.max(8, Math.min(e.clientX, window.innerWidth - 180)),
+                          y: Math.max(8, Math.min(e.clientY, window.innerHeight - 130)),
+                          groupId: g.id,
+                          sessionId: p.sessionId,
+                          currentName: safeTitle,
+                          cwd: p.cwd,
+                        });
+                      }}
                     >
                       {isSplit && (
                         <span class="term-side-branch">
@@ -1578,7 +1676,28 @@ export function TerminalPanel({
                       )}
                       {p.running ? <span class="term-run-dot" /> : <TerminalIcon size={11} />}
                       <span class="term-side-proc">{shortProc}</span>
-                      <span class="term-side-dir">{safeTitle}</span>
+                      {isRenaming ? (
+                        <input
+                          class="term-rename-input"
+                          value={renameVal}
+                          autoFocus
+                          onClick={(e) => e.stopPropagation()}
+                          onInput={(e) => setRenameVal((e.target as HTMLInputElement).value)}
+                          onBlur={() => commitRename(p.sessionId)}
+                          onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitRename(p.sessionId);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setRenamingSessionId(null);
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span class="term-side-dir">{safeTitle}</span>
+                      )}
                       <span class="term-side-actions" onClick={(e) => e.stopPropagation()}>
                         <button
                           class="tab-icon-btn"
@@ -1603,6 +1722,43 @@ export function TerminalPanel({
           </>
         )}
       </div>
+      {tabCtxMenu &&
+        createPortal(
+          <div
+            class="context-menu"
+            style={{ left: `${tabCtxMenu.x}px`, top: `${tabCtxMenu.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              class="ctx-item"
+              onClick={() => startRename(tabCtxMenu.sessionId, tabCtxMenu.currentName)}
+            >
+              <span>重命名终端</span>
+            </button>
+            <button
+              class="ctx-item"
+              onClick={() => {
+                const { groupId, cwd } = tabCtxMenu;
+                setTabCtxMenu(null);
+                onSplitTerminal(groupId, cwd);
+              }}
+            >
+              <span>拆分终端</span>
+            </button>
+            <div class="ctx-sep" />
+            <button
+              class="ctx-item danger"
+              onClick={() => {
+                const { groupId, sessionId } = tabCtxMenu;
+                setTabCtxMenu(null);
+                onClosePane(groupId, sessionId);
+              }}
+            >
+              <span>关闭终端</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </section>
   );
 }

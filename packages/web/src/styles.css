@@ -8057,3 +8057,69 @@ button.ai-capsule-review-badge.active {
 [data-theme='light'] .sidebar-scroll:hover::-webkit-scrollbar-thumb {
   background: rgba(15, 23, 42, 0.24);
 }
+
+/* [S-08] Inline rename input in terminal tab / side-list */
+.term-rename-input {
+  width: 110px;
+  max-width: 150px;
+  height: 18px;
+  padding: 0 4px;
+  font-size: 11px;
+  font-family: inherit;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  outline: none;
+}
+
+/* [A-03] Problems panel current-file filter toggle & hover copy button */
+.bottom-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.bottom-filter-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.bottom-filter-btn.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.problem-row .problem-copy-btn {
+  opacity: 0;
+  margin-left: auto;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
+.problem-row:hover .problem-copy-btn,
+.problem-row:focus-within .problem-copy-btn {
+  opacity: 1;
+}
+
+/* [A-04] Web preview disabled nav button */
+.web-preview-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+
+/* [A-05] Image natural dimension label in UniversalPreview toolbar */
+.uprev-img-dim {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+}
+

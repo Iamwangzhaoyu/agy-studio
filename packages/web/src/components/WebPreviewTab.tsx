@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
-import { bridge, isImeComposing } from '../api';
-import { ExternalIcon, PencilIcon, RefreshIcon, SparklesIcon, XIcon } from './Icons';
+import { bridge, copyToClipboard, isImeComposing } from '../api';
+import { CopyIcon, ExternalIcon, PencilIcon, RefreshIcon, SparklesIcon, XIcon } from './Icons';
 
 export interface PickedDomElement {
   tag: string;
@@ -50,6 +50,9 @@ export function WebPreviewTab({
 }: Props): JSX.Element {
   const zh = locale === 'zh-CN';
   const [urlInput, setUrlInput] = useState(url);
+  const [historyStack, setHistoryStack] = useState<string[]>(() => (url ? [url] : []));
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const navigatingHistoryRef = useRef(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
   const [inspectMode, setInspectMode] = useState(false);
@@ -66,8 +69,36 @@ export function WebPreviewTab({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
+  const pushHistory = (nextUrl: string) => {
+    setHistoryStack((prev) => {
+      const sliced = prev.slice(0, historyIdx + 1);
+      if (sliced[sliced.length - 1] === nextUrl) {
+        setHistoryIdx(sliced.length - 1);
+        return sliced;
+      }
+      const appended = [...sliced, nextUrl];
+      const capped = appended.length > 30 ? appended.slice(appended.length - 30) : appended;
+      setHistoryIdx(capped.length - 1);
+      return capped;
+    });
+  };
+
   useEffect(() => {
     setUrlInput(url);
+    if (navigatingHistoryRef.current) {
+      navigatingHistoryRef.current = false;
+      return;
+    }
+    if (url) {
+      setHistoryStack((prev) => {
+        if (prev[historyIdx] === url) return prev;
+        const sliced = prev.slice(0, historyIdx + 1);
+        const appended = [...sliced, url];
+        const capped = appended.length > 30 ? appended.slice(appended.length - 30) : appended;
+        setHistoryIdx(capped.length - 1);
+        return capped;
+      });
+    }
   }, [url]);
 
   // Sync inspect mode toggle to proxied iframe
@@ -137,7 +168,36 @@ export function WebPreviewTab({
     const trimmed = urlInput.trim();
     if (!trimmed) return;
     const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    pushHistory(normalized);
+    navigatingHistoryRef.current = true;
     onChangeUrl(normalized);
+    setReloadTick((n) => n + 1);
+  };
+
+  const canGoBack = historyIdx > 0;
+  const canGoForward = historyIdx < historyStack.length - 1;
+
+  const handleBack = () => {
+    if (!canGoBack) return;
+    const nextIdx = historyIdx - 1;
+    const target = historyStack[nextIdx];
+    if (!target) return;
+    navigatingHistoryRef.current = true;
+    setHistoryIdx(nextIdx);
+    setUrlInput(target);
+    onChangeUrl(target);
+    setReloadTick((n) => n + 1);
+  };
+
+  const handleForward = () => {
+    if (!canGoForward) return;
+    const nextIdx = historyIdx + 1;
+    const target = historyStack[nextIdx];
+    if (!target) return;
+    navigatingHistoryRef.current = true;
+    setHistoryIdx(nextIdx);
+    setUrlInput(target);
+    onChangeUrl(target);
     setReloadTick((n) => n + 1);
   };
 
@@ -201,6 +261,24 @@ export function WebPreviewTab({
   return (
     <div class="web-preview-root">
       <div class="web-preview-bar">
+        <button
+          type="button"
+          class="icon-btn web-preview-nav-btn"
+          disabled={!canGoBack}
+          data-tip={zh ? '后退' : 'Back'}
+          onClick={handleBack}
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+        </button>
+        <button
+          type="button"
+          class="icon-btn web-preview-nav-btn"
+          disabled={!canGoForward}
+          data-tip={zh ? '前进' : 'Forward'}
+          onClick={handleForward}
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+        </button>
         <input
           class="web-preview-url"
           value={urlInput}
@@ -264,6 +342,17 @@ export function WebPreviewTab({
         >
           <PencilIcon size={11} />
           <span>{zh ? '圈选标注' : 'Annotate'}</span>
+        </button>
+        <button
+          type="button"
+          class="icon-btn"
+          data-tip={zh ? '复制预览地址' : 'Copy URL'}
+          onClick={() => {
+            void copyToClipboard(url);
+            onToast(zh ? '已复制预览地址' : 'Preview URL copied', 'success');
+          }}
+        >
+          <CopyIcon size={12} />
         </button>
         <button
           type="button"
