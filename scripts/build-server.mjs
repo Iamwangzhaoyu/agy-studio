@@ -22,6 +22,10 @@ await build({
   outfile: path.join(rootDir, 'dist/server.mjs'),
   sourcemap: false,
   minify: false,
+  external: ['sidecar_sdk'],
+  define: {
+    __AGY_ENTRY_ROLE__: '"mcp"',
+  },
   alias: {
     '@shared': path.join(rootDir, 'packages/shared'),
   },
@@ -40,6 +44,9 @@ await build({
   sourcemap: false,
   minify: false,
   external: ['sidecar_sdk'],
+  define: {
+    __AGY_ENTRY_ROLE__: '"sidecar"',
+  },
   alias: {
     '@shared': path.join(rootDir, 'packages/shared'),
   },

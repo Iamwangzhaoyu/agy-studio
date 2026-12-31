@@ -74,7 +74,10 @@ function parseDataDirArg(argv: string[]): string | undefined {
   return process.env.AGY_STUDIO_DATA_DIR || process.env.AGY_GIT_DATA_DIR || undefined;
 }
 
+declare const __AGY_ENTRY_ROLE__: string | undefined;
+
 const isDirectRun =
+  (typeof __AGY_ENTRY_ROLE__ !== 'string' || __AGY_ENTRY_ROLE__ === 'mcp') &&
   process.argv[1] &&
   (process.argv[1].endsWith('server.mjs') || process.argv[1].endsWith('index.ts'));
 

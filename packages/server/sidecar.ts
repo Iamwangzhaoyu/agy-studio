@@ -1762,7 +1762,12 @@ async function startSidecarEntry(): Promise<void> {
   });
 }
 
+declare const __AGY_ENTRY_ROLE__: string | undefined;
+
 function isExecutedDirectly(): boolean {
+  if (typeof __AGY_ENTRY_ROLE__ === 'string' && __AGY_ENTRY_ROLE__ !== 'sidecar') {
+    return false;
+  }
   const entry = process.argv[1];
   if (!entry) return false;
   const resolveReal = (p: string): string => {
