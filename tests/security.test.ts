@@ -51,3 +51,42 @@ describe('security path boundary', () => {
     );
   });
 });
+
+import { renderMarkdownSafe } from '../packages/web/src/utils/markdown';
+
+describe('B-06: renderMarkdownSafe XSS regression suite', () => {
+  const maliciousPayloads: Array<{ name: string; input: string }> = [
+    { name: 'mixed-case javascript: link', input: '[click](JaVaScRiPt:alert(1))' },
+    { name: 'lowercase javascript: link', input: '[click](javascript:alert(document.cookie))' },
+    { name: 'vbscript: link', input: '[run](vbscript:msgbox(1))' },
+    { name: 'data:text/html link', input: '[open](data:text/html,<script>alert(1)</script>)' },
+    { name: 'HTML entity encoded javascript: link', input: '[ent](&#106;avascript:alert(1))' },
+    { name: 'img tag with onerror handler', input: '<img src=x onerror=alert(1)>' },
+    { name: 'svg tag with onload handler', input: '<svg onload=alert(1)></svg>' },
+    { name: 'iframe injection', input: '<iframe src="https://evil.example/phish"></iframe>' },
+    { name: 'raw script tag', input: '<script>alert("xss")</script>' },
+    { name: 'closing tag breakout', input: '</p><script>alert(1)</script><p>' },
+    { name: 'attribute quote breakout in https link', input: '[x](https://example.com/" onclick="alert(1))' },
+    { name: 'single-quote breakout in https link', input: "[x](https://example.com/' onmouseover='alert(1))" },
+    { name: 'LSP hover markdown with inline event inside heading', input: '# fn `<img src=x onerror=alert(1)>` <svg/onload=alert(1)>' },
+    { name: 'table cell script injection', input: '| col |\n| --- |\n| <script>alert(1)</script> |' },
+  ];
+
+  for (const { name, input } of maliciousPayloads) {
+    it(`neutralizes ${name}`, () => {
+      const html = renderMarkdownSafe(input);
+      expect(html).not.toMatch(/<script\b/i);
+      expect(html).not.toMatch(/<iframe\b/i);
+      expect(html).not.toMatch(/<svg\b/i);
+      expect(html).not.toMatch(/<img\b/i);
+      expect(html).not.toMatch(/<[^>]*\son[a-z]+\s*=/i);
+      expect(html).not.toMatch(/<a\b[^>]*href\s*=\s*["']\s*(?:javascript|vbscript|data):/i);
+    });
+  }
+
+  it('still renders safe https links properly', () => {
+    const html = renderMarkdownSafe('[AGY](https://example.com/docs)');
+    expect(html).toContain('<a href="https://example.com/docs" target="_blank" rel="noreferrer">AGY</a>');
+  });
+});
+

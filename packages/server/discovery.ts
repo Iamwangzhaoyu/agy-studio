@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ProjectTabConfig, RepoInfo } from '@shared/types';
+import { LruMap } from './lru-map';
 import { execGit, execSafeBinary } from './security';
 
 const SKIP_DIRS = new Set([
@@ -60,7 +61,7 @@ interface DiscoveryCacheEntry {
   value: { repos: DiscoveredRepo[]; nonGitRoots: string[] };
 }
 
-const discoveryCache = new Map<string, DiscoveryCacheEntry>();
+const discoveryCache = new LruMap<string, DiscoveryCacheEntry>(64);
 const DISCOVERY_TTL_MS = 30_000;
 
 export function invalidateDiscoveryCache(projectId?: string): void {

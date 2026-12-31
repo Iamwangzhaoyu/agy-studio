@@ -1402,7 +1402,7 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        const file = fsEngine.readFile(args.absPath, args.repoPath, Boolean(args.forceLoad));
+        const file = await fsEngine.readFileAsync(args.absPath, args.repoPath, Boolean(args.forceLoad));
         return okResult({ file });
       } catch (err) {
         return errResult(err);
@@ -1580,7 +1580,7 @@ export function registerAgyStudioCapabilities(
     },
     async (args) => {
       try {
-        const res = fsEngine.replaceInFiles(args);
+        const res = await fsEngine.replaceInFilesAsync(args);
         invalidateWarmCache();
         return okResult(res);
       } catch (err) {

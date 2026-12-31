@@ -3,7 +3,8 @@ function escapeHtml(raw: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function renderInline(line: string): string {
@@ -17,7 +18,7 @@ function renderInline(line: string): string {
   out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
   out = out.replace(/\x00AGYCODE(\d+)\x00/g, (_, idx: string) => codeSlots[Number(idx)] ?? '');
   return out;
 }

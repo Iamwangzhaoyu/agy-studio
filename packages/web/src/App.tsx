@@ -65,7 +65,7 @@ import {
   type CrossDragEntry,
 } from './utils/crossDrag';
 import { fmtShortcut, isMac } from './utils/platform';
-import { detectFilePreviewCategory, findOwningRepo, isUniversalBinaryExt } from './utils/universalFilePreview';
+import { detectFilePreviewCategory, findOwningRepo, isUniversalBinaryExt, uint8ArrayToDataUrl } from './utils/universalFilePreview';
 
 type PaneId = 'primary' | 'secondary';
 type DropZone = 'left' | 'right' | 'top' | 'bottom' | 'center' | null;
@@ -621,6 +621,10 @@ export function App(): JSX.Element {
           file.size <= 10 * 1024 * 1024
         ) {
           text = await file.text();
+          if (category === 'svg' && file.size <= 8 * 1024 * 1024) {
+            bytes = new TextEncoder().encode(text);
+            objectUrl = uint8ArrayToDataUrl(bytes, file.type || 'image/svg+xml');
+          }
         } else {
           if (file.size <= 50 * 1024 * 1024) {
             bytes = new Uint8Array(await file.arrayBuffer());
@@ -628,7 +632,14 @@ export function App(): JSX.Element {
           if (category === 'pdf') {
             // Force application/pdf MIME so a renamed HTML file cannot execute inside iframe
             objectUrl = URL.createObjectURL(new Blob([file], { type: 'application/pdf' }));
-          } else if (category === 'image' || category === 'audio' || category === 'video') {
+          } else if (category === 'image') {
+            // [S-10] Prefer CSP-safe data: URL for dropped images (<= 8MB) so strict iframes never blank out
+            if (bytes && bytes.byteLength <= 8 * 1024 * 1024) {
+              objectUrl = uint8ArrayToDataUrl(bytes, file.type || 'image/png');
+            } else {
+              objectUrl = URL.createObjectURL(file);
+            }
+          } else if (category === 'audio' || category === 'video') {
             objectUrl = URL.createObjectURL(file);
           }
         }

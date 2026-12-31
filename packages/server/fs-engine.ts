@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { LruMap } from './lru-map';
 import type {
   BinaryFileReadResult,
   DefinitionLocation,
@@ -479,7 +480,7 @@ export class FsEngine {
     return foundAny ? result : null;
   }
 
-  private getAllowedRoots(): string[] {
+  public getAllowedRoots(): string[] {
     return this.state.getAllAllowedRoots();
   }
 
@@ -800,6 +801,183 @@ export class FsEngine {
     };
   }
 
+  /**
+   * Async version of readFile for non-blocking large file reads (>1MB) in server tool handlers.
+   * Keeps event loop responsive for terminal PTY and LSP while preserving exact FileReadResult semantics.
+   */
+  async readFileAsync(absPath: string, repoPath?: string, forceLoad = false): Promise<FileReadResult> {
+    const realPath = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    const stat = await fs.promises.stat(realPath);
+    if (!stat.isFile()) throw new Error(`Not a file: ${absPath}`);
+
+    const ext = path.extname(realPath).toLowerCase();
+    const relPath = repoPath ? path.relative(repoPath, realPath).replace(/\\/g, '/') : path.basename(realPath);
+    const language = detectLanguage(realPath);
+
+    const imageMime = IMAGE_MIME[ext];
+    if (imageMime && ext !== '.svg') {
+      if (stat.size > MAX_IMAGE_BYTES) {
+        return {
+          absPath: realPath,
+          relPath,
+          repoPath,
+          content: '',
+          sha256: '',
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          language,
+          isBinary: true,
+          isImage: true,
+          tooLarge: true,
+        };
+      }
+      const buf = await fs.promises.readFile(realPath);
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      return {
+        absPath: realPath,
+        relPath,
+        repoPath,
+        content: '',
+        sha256,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        language,
+        isBinary: true,
+        isImage: true,
+        imageDataUrl: `data:${imageMime};base64,${buf.toString('base64')}`,
+        tooLarge: false,
+      };
+    }
+
+    const maxAllowed = forceLoad ? FORCE_LOAD_MAX_BYTES : HARD_LARGE_BYTES;
+    if (stat.size > maxAllowed) {
+      return {
+        absPath: realPath,
+        relPath,
+        repoPath,
+        content: '',
+        sha256: '',
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        language,
+        isBinary: false,
+        isImage: false,
+        tooLarge: true,
+        largeFileMode: true,
+      };
+    }
+
+    const buf = await fs.promises.readFile(realPath);
+
+    let detectedEncoding: FileReadResult['detectedEncoding'] = 'utf-8';
+    let encodingWarning = false;
+    let content: string;
+
+    const isUtf16LeBom = buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe;
+    const isUtf16BeBom = buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff;
+    const isUtf8Bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+
+    if (isUtf16LeBom) {
+      detectedEncoding = 'utf-16le';
+      encodingWarning = true;
+      content = buf.subarray(2).toString('utf16le');
+    } else if (isUtf16BeBom) {
+      detectedEncoding = 'utf-16be';
+      encodingWarning = true;
+      const body = Buffer.from(buf.subarray(2));
+      for (let i = 0; i + 1 < body.length; i += 2) {
+        const tmp = body[i];
+        body[i] = body[i + 1];
+        body[i + 1] = tmp;
+      }
+      content = body.toString('utf16le');
+    } else {
+      if (isBinaryBuffer(buf)) {
+        return {
+          absPath: realPath,
+          relPath,
+          repoPath,
+          content: '',
+          sha256: '',
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          language,
+          isBinary: true,
+          isImage: false,
+          tooLarge: false,
+        };
+      }
+      if (isUtf8Bom) {
+        detectedEncoding = 'utf-8-bom';
+        content = buf.subarray(3).toString('utf8');
+      } else {
+        try {
+          content = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        } catch {
+          detectedEncoding = 'non-utf8';
+          encodingWarning = true;
+          content = buf.toString('utf8');
+        }
+      }
+    }
+
+    let readOnlyDisk = false;
+    try {
+      await fs.promises.access(realPath, fs.constants.W_OK);
+    } catch {
+      readOnlyDisk = true;
+    }
+
+    const superLongLine = hasSuperLongLine(content);
+    const largeFileMode = stat.size > SOFT_LARGE_BYTES || superLongLine;
+
+    if (superLongLine && !forceLoad) {
+      return {
+        absPath: realPath,
+        relPath,
+        repoPath,
+        content: '',
+        sha256: '',
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        language,
+        isBinary: false,
+        isImage: false,
+        tooLarge: true,
+        largeFileMode: true,
+        superLongLine: true,
+        detectedEncoding,
+        encodingWarning: encodingWarning || undefined,
+        readOnlyDisk: readOnlyDisk || undefined,
+      };
+    }
+
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const draft = this.state.getDraft(realPath);
+
+    return {
+      absPath: realPath,
+      relPath,
+      repoPath,
+      content,
+      sha256,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      language,
+      isBinary: false,
+      isImage: ext === '.svg',
+      imageDataUrl: ext === '.svg' ? `data:image/svg+xml;base64,${buf.toString('base64')}` : undefined,
+      tooLarge: false,
+      largeFileMode: largeFileMode || undefined,
+      superLongLine: superLongLine || undefined,
+      draft,
+      editorConfig: this.parseEditorConfig(realPath),
+      detectedEncoding,
+      encodingWarning: encodingWarning || undefined,
+      readOnlyDisk: readOnlyDisk || undefined,
+    };
+  }
+
   private assertNotProtected(realPath: string): void {
     if (typeof this.state?.isPathProtected === 'function' && this.state.isPathProtected(realPath)) {
       throw new Error(`路径已启用 Scope Lock 受保护，禁止修改: ${realPath}`);
@@ -1056,7 +1234,7 @@ export class FsEngine {
     return items;
   }
 
-  private npmDepsCache = new Map<string, { mtimeMs: number; items: NpmDepItem[] }>();
+  private npmDepsCache = new LruMap<string, { mtimeMs: number; items: NpmDepItem[] }>(64);
 
   /**
    * Npm Intellisense: locate nearest package.json and return installed package names (mtime-cached).
@@ -1744,6 +1922,116 @@ export class FsEngine {
         skippedFiles++;
       }
     }
+
+    return { updatedFiles, totalReplacements, skippedFiles };
+  }
+
+  /**
+   * Async batch replace with bounded 8-way concurrency and atomic .tmp + rename writes preserving file mode.
+   */
+  async replaceInFilesAsync(params: {
+    filePaths: string[];
+    query: string;
+    replacement: string;
+    regex?: boolean;
+    caseSensitive?: boolean;
+    wholeWord?: boolean;
+    preserveCase?: boolean;
+  }): Promise<{ updatedFiles: number; totalReplacements: number; skippedFiles: number }> {
+    if (!params.query || params.filePaths.length === 0) {
+      return { updatedFiles: 0, totalReplacements: 0, skippedFiles: 0 };
+    }
+    const baseRe = buildSearchRegExp({
+      query: params.query,
+      regex: params.regex,
+      caseSensitive: params.caseSensitive,
+      wholeWord: params.wholeWord,
+    });
+
+    const MAX_REPLACE_FILE_BYTES = 10 * 1024 * 1024;
+    const CONCURRENCY = 8;
+    const allowedRoots = this.getAllowedRoots();
+    let updatedFiles = 0;
+    let totalReplacements = 0;
+    let skippedFiles = 0;
+    let cursor = 0;
+
+    const processOne = async (fp: string): Promise<void> => {
+      let real: string;
+      try {
+        real = assertWithinAllowedRoots(fp, allowedRoots);
+      } catch {
+        skippedFiles++;
+        return;
+      }
+      if (typeof this.state?.isPathProtected === 'function' && this.state.isPathProtected(real)) {
+        skippedFiles++;
+        return;
+      }
+      let tmpPath: string | null = null;
+      try {
+        const st = await fs.promises.stat(real);
+        if (!st.isFile() || st.size > MAX_REPLACE_FILE_BYTES) {
+          skippedFiles++;
+          return;
+        }
+        const buf = await fs.promises.readFile(real);
+        if (isBinaryBuffer(buf) || buf.length > MAX_REPLACE_FILE_BYTES) {
+          skippedFiles++;
+          return;
+        }
+        const src = buf.toString('utf8');
+        let count = 0;
+        const re = new RegExp(baseRe.source, baseRe.flags);
+        const next = src.replace(re, (...args: unknown[]) => {
+          count++;
+          const matched = String(args[0] ?? '');
+          let rep = params.replacement;
+          if (params.regex) {
+            const lastArg = args[args.length - 1];
+            const hasGroupsObj = typeof lastArg === 'object' && lastArg !== null;
+            const groupsObj = hasGroupsObj ? (lastArg as Record<string, string>) : undefined;
+            const captures = args.slice(1, hasGroupsObj ? -3 : -2);
+            rep = rep.replace(/\$(\$|&|\d+|<([^>]+)>)/g, (_m, token: string, groupName?: string) => {
+              if (token === '$') return '$';
+              if (token === '&') return matched;
+              if (groupName && groupsObj) return groupsObj[groupName] ?? '';
+              const idx = Number(token);
+              if (Number.isInteger(idx) && idx >= 1 && idx <= captures.length) {
+                return String(captures[idx - 1] ?? '');
+              }
+              return _m;
+            });
+          }
+          return params.preserveCase ? applyPreserveCase(matched, rep) : rep;
+        });
+        if (count > 0 && next !== src) {
+          tmpPath = `${real}.agy-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const mode = st.mode & 0o777;
+          await fs.promises.writeFile(tmpPath, next, { encoding: 'utf8', mode });
+          await fs.promises.rename(tmpPath, real);
+          tmpPath = null;
+          this.state.clearDraft(real);
+          updatedFiles++;
+          totalReplacements += count;
+        }
+      } catch {
+        if (tmpPath) {
+          await fs.promises.unlink(tmpPath).catch(() => {});
+        }
+        skippedFiles++;
+      }
+    };
+
+    const workerCount = Math.min(CONCURRENCY, params.filePaths.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < params.filePaths.length) {
+          const idx = cursor++;
+          await processOne(params.filePaths[idx]);
+        }
+      }),
+    );
 
     return { updatedFiles, totalReplacements, skippedFiles };
   }

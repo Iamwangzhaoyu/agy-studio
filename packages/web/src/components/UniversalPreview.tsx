@@ -20,7 +20,7 @@ import {
   type XlsxSheetData,
   type ZipEntryInfo,
 } from '../utils/universalFilePreview';
-import { bridge } from '../api';
+import { bridge, buildSidecarFileRawUrl } from '../api';
 
 export interface ExternalFileData {
   id: string;
@@ -143,9 +143,17 @@ export function UniversalPreview({
     };
   }, [absPath, externalFile]);
 
-  // Create & revoke Blob objectURL when needed for PDF / Image / Audio / Video
+  // [S-10] In Sidecar mode with a project absPath, prefer same-origin token-protected /api/file-raw
+  // for PDF/audio/video to avoid blob: CSP blocks and enable HTTP Range 206 streaming.
+  const sameOriginRawUrl = useMemo(() => {
+    if (externalFile || !absPath) return null;
+    if (!['pdf', 'audio', 'video'].includes(category)) return null;
+    return buildSidecarFileRawUrl(absPath);
+  }, [absPath, externalFile, category]);
+
+  // Create & revoke Blob objectURL when needed for PDF / Image / Audio / Video (fallback when sameOriginRawUrl unavailable)
   useEffect(() => {
-    if (externalFile?.objectUrl) {
+    if (externalFile?.objectUrl || sameOriginRawUrl) {
       setLocalObjectUrl(null);
       return;
     }
@@ -161,7 +169,7 @@ export function UniversalPreview({
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [bytes, category, meta.mime, externalFile?.objectUrl]);
+  }, [bytes, category, meta.mime, externalFile?.objectUrl, sameOriginRawUrl]);
 
   // For images/SVG, prefer CSP-safe data: URL so strict Sidecar iframes that block blob: never break
   const safeImageDataUrl = useMemo(() => {
@@ -184,7 +192,7 @@ export function UniversalPreview({
   const effectiveUrl =
     category === 'image' || category === 'svg'
       ? safeImageDataUrl || externalFile?.objectUrl || localObjectUrl
-      : externalFile?.objectUrl || localObjectUrl;
+      : sameOriginRawUrl || externalFile?.objectUrl || localObjectUrl;
 
   // Compute SHA-256 asynchronously for binary/hex info
   useEffect(() => {

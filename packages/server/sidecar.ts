@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -6,6 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAgyStudioServer } from './index';
 import type { RegisteredToolHandler } from './register-tools';
+import { assertWithinAllowedRoots } from './security';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,6 +16,278 @@ export interface SidecarToolInvocationResponse {
   ok: boolean;
   result?: unknown;
   error?: string;
+}
+
+/**
+ * Generate a 32-byte random hex session token for Sidecar HTTP request authentication.
+ */
+export function createSidecarSessionToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+/**
+ * Constant-time token comparison to prevent timing side-channels.
+ */
+export function timingSafeTokenEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Validate Host header strictly points to local loopback (anti DNS-rebinding).
+ */
+export function isLoopbackHostHeader(hostHeader?: string): boolean {
+  if (!hostHeader) return false;
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw) return false;
+  let hostname = raw;
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return false;
+    hostname = raw.slice(0, closeIdx + 1);
+  } else {
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx !== -1) hostname = raw.slice(0, colonIdx);
+  }
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]';
+}
+
+/**
+ * Validate Origin header strictly points to a local loopback origin.
+ */
+export function isLoopbackOriginHeader(originHeader?: string): boolean {
+  if (!originHeader) return false;
+  try {
+    const parsed = new URL(originHeader.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+export interface SidecarRequestValidationInput {
+  method: string;
+  urlPath: string;
+  host?: string;
+  origin?: string;
+  tokenHeader?: string;
+  tokenQuery?: string;
+  contentType?: string;
+  requireJson?: boolean;
+}
+
+/**
+ * Pure security validator for Standalone Sidecar endpoints (/api/tool, /api/events/poll, /api/file-raw).
+ */
+export function validateSidecarRequest(
+  input: SidecarRequestValidationInput,
+  expectedToken: string,
+): { ok: true } | { ok: false; status: number; error: string } {
+  if (input.host !== undefined && !isLoopbackHostHeader(input.host)) {
+    return { ok: false, status: 403, error: 'Forbidden: non-loopback Host header' };
+  }
+  if (input.origin && !isLoopbackOriginHeader(input.origin)) {
+    return { ok: false, status: 403, error: 'Forbidden: cross-origin request rejected' };
+  }
+  const providedToken = (input.tokenHeader || input.tokenQuery || '').trim();
+  if (!timingSafeTokenEqual(providedToken, expectedToken)) {
+    return { ok: false, status: 403, error: 'Forbidden: missing or invalid sidecar session token' };
+  }
+  if (input.requireJson) {
+    const ct = (input.contentType || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      return { ok: false, status: 415, error: 'Unsupported Media Type: Content-Type application/json required' };
+    }
+  }
+  return { ok: true };
+}
+
+const RAW_FILE_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+  '.ogv': 'video/ogg',
+};
+
+export function resolveRawFileMime(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return RAW_FILE_MIME[ext] || 'application/octet-stream';
+}
+
+export interface RawFileServeResult {
+  status: number;
+  headers: Record<string, string>;
+  filePath?: string;
+  start?: number;
+  end?: number;
+  errorBody?: string;
+}
+
+const MAX_RANGE_CHUNK_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Validate and prepare metadata for same-origin GET /api/file-raw with HTTP Range 206 support.
+ */
+export async function serveRawFileRequest(params: {
+  rawPath: string;
+  token: string;
+  expectedToken: string;
+  allowedRoots: string[];
+  rangeHeader?: string;
+}): Promise<RawFileServeResult> {
+  if (!timingSafeTokenEqual(params.token, params.expectedToken)) {
+    return {
+      status: 403,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+      errorBody: JSON.stringify({ ok: false, error: 'Forbidden: invalid sidecar token' }),
+    };
+  }
+  const trimmedPath = String(params.rawPath || '').trim();
+  if (!trimmedPath) {
+    return {
+      status: 400,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+      errorBody: JSON.stringify({ ok: false, error: 'Missing path parameter' }),
+    };
+  }
+  let realPath: string;
+  try {
+    realPath = assertWithinAllowedRoots(trimmedPath, params.allowedRoots);
+  } catch (err) {
+    return {
+      status: 403,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+      errorBody: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Access denied' }),
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(realPath);
+  } catch {
+    return {
+      status: 404,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+      errorBody: JSON.stringify({ ok: false, error: 'File not found' }),
+    };
+  }
+  if (!stat.isFile()) {
+    return {
+      status: 404,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+      errorBody: JSON.stringify({ ok: false, error: 'Not a regular file' }),
+    };
+  }
+
+  const totalSize = stat.size;
+  const contentType = resolveRawFileMime(realPath);
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  };
+
+  const rawRange = (params.rangeHeader || '').trim();
+  if (rawRange && totalSize > 0) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+    if (!m) {
+      return {
+        status: 416,
+        headers: { ...baseHeaders, 'Content-Range': `bytes */${totalSize}` },
+        errorBody: 'Range Not Satisfiable',
+      };
+    }
+    let start: number;
+    let end: number;
+    if (m[1] === '' && m[2] !== '') {
+      const suffix = Number(m[2]);
+      if (!Number.isFinite(suffix) || suffix <= 0) {
+        return {
+          status: 416,
+          headers: { ...baseHeaders, 'Content-Range': `bytes */${totalSize}` },
+          errorBody: 'Range Not Satisfiable',
+        };
+      }
+      start = Math.max(0, totalSize - suffix);
+      end = totalSize - 1;
+    } else {
+      start = Number(m[1]);
+      end = m[2] === '' ? totalSize - 1 : Number(m[2]);
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= totalSize || end < start) {
+      return {
+        status: 416,
+        headers: { ...baseHeaders, 'Content-Range': `bytes */${totalSize}` },
+        errorBody: 'Range Not Satisfiable',
+      };
+    }
+    end = Math.min(end, totalSize - 1, start + MAX_RANGE_CHUNK_BYTES - 1);
+    const chunkLen = end - start + 1;
+    return {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Content-Length': String(chunkLen),
+      },
+      filePath: realPath,
+      start,
+      end,
+    };
+  }
+
+  return {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      'Content-Length': String(totalSize),
+    },
+    filePath: realPath,
+    start: 0,
+    end: totalSize > 0 ? totalSize - 1 : -1,
+  };
 }
 
 /**
@@ -43,13 +317,14 @@ export function injectPreviewInspectorScript(html: string, baseOrigin: string): 
   const script =
     `<script>(function(){` +
     `var on=false,ov=null,origin=${JSON.stringify(safeOrigin)};` +
+    `function isTrustedOrigin(o){if(!o)return false;if(o===window.location.origin)return true;return /^https?:\\/\\/(localhost|127\\.0\\.0\\.1|\\[::1\\])(:\\d+)?$/i.test(o);}` +
     `function mk(){if(ov)return ov;ov=document.createElement('div');` +
     `ov.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #0a84ff;background:rgba(10,132,255,0.12);border-radius:4px;display:none;box-sizing:border-box;';` +
     `document.documentElement.appendChild(ov);return ov;}` +
     `function sel(el){if(!el||!el.tagName)return'';var s=el.tagName.toLowerCase();` +
     `if(el.id)s+='#'+el.id;else if(el.className&&typeof el.className==='string'){` +
     `var cs=el.className.trim().split(/\\s+/).slice(0,2).filter(Boolean);if(cs.length)s+='.'+cs.join('.');}return s;}` +
-    `window.addEventListener('message',function(e){if(e.data&&e.data.type==='agy-inspect-toggle'){on=!!e.data.enabled;if(!on&&ov)ov.style.display='none';}});` +
+    `window.addEventListener('message',function(e){if(!isTrustedOrigin(e.origin))return;if(e.data&&e.data.type==='agy-inspect-toggle'){on=!!e.data.enabled;if(!on&&ov)ov.style.display='none';}});` +
     `document.addEventListener('mousemove',function(e){if(!on)return;var t=document.elementFromPoint(e.clientX,e.clientY);if(!t||t===ov)return;` +
     `var r=t.getBoundingClientRect(),b=mk();b.style.display='block';b.style.left=r.left+'px';b.style.top=r.top+'px';b.style.width=r.width+'px';b.style.height=r.height+'px';},true);` +
     `document.addEventListener('click',function(e){` +
@@ -88,6 +363,59 @@ export function escapeHtml(raw: string): string {
 }
 
 const MAX_PREVIEW_REDIRECTS = 3;
+const PREVIEW_FETCH_TIMEOUT_MS = 8_000;
+const MAX_PREVIEW_BODY_BYTES = 8 * 1024 * 1024;
+
+async function readResponseTextBounded(resp: Response, maxBytes: number): Promise<{ text: string; exceeded: boolean }> {
+  const contentLenRaw = resp.headers.get('content-length');
+  if (contentLenRaw) {
+    const declared = Number(contentLenRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return { text: '', exceeded: true };
+    }
+  }
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            return { text: '', exceeded: true };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+    const merged = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+    return { text: merged.toString('utf8'), exceeded: false };
+  }
+  const text = await resp.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { text: '', exceeded: true };
+  }
+  return { text, exceeded: false };
+}
 
 export async function fetchLoopbackPreviewHtml(
   rawTarget: string,
@@ -104,9 +432,14 @@ export async function fetchLoopbackPreviewHtml(
   try {
     let resp: Response | null = null;
     for (let hop = 0; hop <= MAX_PREVIEW_REDIRECTS; hop++) {
+      const timeoutSignal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(PREVIEW_FETCH_TIMEOUT_MS)
+          : undefined;
       resp = await fetchImpl(currentUrl.toString(), {
         headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
         redirect: 'manual',
+        ...(timeoutSignal ? { signal: timeoutSignal } : {}),
       });
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location');
@@ -149,7 +482,14 @@ export async function fetchLoopbackPreviewHtml(
       };
     }
     const ct = resp.headers.get('content-type') || 'text/html; charset=utf-8';
-    const text = await resp.text();
+    const { text, exceeded } = await readResponseTextBounded(resp, MAX_PREVIEW_BODY_BYTES);
+    if (exceeded) {
+      return {
+        status: 413,
+        contentType: 'text/html; charset=utf-8',
+        body: '<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>预览响应体积超过 8MB 上限，已中止加载</h3></body></html>',
+      };
+    }
     if (ct.toLowerCase().includes('text/html')) {
       return {
         status: resp.status,
@@ -221,12 +561,21 @@ export function expandCompressedSingleFileHtml(rawHtml: string): string {
 }
 
 /**
- * Inject Antigravity Sidecar preload script and mode flag right after <head>.
+ * Inject Antigravity Sidecar preload script, mode flag, and optional session token right after <head>.
  */
-export function renderSidecarHtml(rawHtml: string): string {
+export function renderSidecarHtml(rawHtml: string, sessionToken?: string): string {
   const expanded = expandCompressedSingleFileHtml(rawHtml);
-  const injection = '<script src="/preload.js"></script><script>window.__AGY_SIDECAR_MODE__=true;</script>';
-  if (expanded.includes('<script src="/preload.js"></script>')) return expanded;
+  const tokenSnippet = sessionToken ? `window.__AGY_SIDECAR_TOKEN__=${JSON.stringify(sessionToken)};` : '';
+  const injection = `<script src="/preload.js"></script><script>window.__AGY_SIDECAR_MODE__=true;${tokenSnippet}</script>`;
+  if (expanded.includes('<script src="/preload.js"></script>')) {
+    if (sessionToken && !expanded.includes('__AGY_SIDECAR_TOKEN__')) {
+      return expanded.replace(
+        'window.__AGY_SIDECAR_MODE__=true;',
+        `window.__AGY_SIDECAR_MODE__=true;${tokenSnippet}`,
+      );
+    }
+    return expanded;
+  }
   const headMatch = expanded.match(/<head[^>]*>/i);
   if (headMatch && typeof headMatch.index === 'number') {
     const insertAt = headMatch.index + headMatch[0].length;
@@ -364,6 +713,7 @@ export interface SidecarEventPollOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   activityDir?: string;
+  hub?: SidecarEventHub;
 }
 
 export interface SidecarEventPollResult {
@@ -404,15 +754,169 @@ function readGitStatSignature(roots: string[]): string {
   return parts.join('|');
 }
 
+interface SidecarEventWatcherLike {
+  addChangeListener?: (cb: (projectId: string, rev: number, paths: string[]) => void) => () => void;
+}
+
+interface SidecarHubSubscriber {
+  projectId: string;
+  projectRoots: string[];
+  activityDir?: string;
+  lastActivityMtime: number;
+  lastGitSig: string;
+  watcher?: SidecarEventWatcherLike;
+  onChange: (reason: 'fs' | 'git' | 'ai') => void;
+}
+
+/**
+ * [A-08] Process-level singleton event hub for /api/events/poll.
+ * Maintains at most ONE shared 250ms stat detector & watcher listener while subscribers > 0,
+ * and stops the timer immediately when subscribers drop to 0 (zero idle CPU).
+ */
+export class SidecarEventHub {
+  private readonly subscribers = new Set<SidecarHubSubscriber>();
+  private interval: NodeJS.Timeout | null = null;
+  private readonly watcherUnsubs = new Map<SidecarEventWatcherLike, { count: number; unsub: () => void }>();
+
+  get activeSubscriberCount(): number {
+    return this.subscribers.size;
+  }
+
+  get hasActiveTimer(): boolean {
+    return this.interval !== null;
+  }
+
+  subscribe(
+    watcher: SidecarEventWatcherLike | undefined,
+    params: {
+      projectId: string;
+      projectRoots: string[];
+      activityDir?: string;
+      onChange: (reason: 'fs' | 'git' | 'ai') => void;
+    },
+  ): () => void {
+    const sub: SidecarHubSubscriber = {
+      projectId: params.projectId,
+      projectRoots: params.projectRoots,
+      activityDir: params.activityDir,
+      lastActivityMtime: readLatestActivityMtime(params.activityDir),
+      lastGitSig: readGitStatSignature(params.projectRoots),
+      watcher,
+      onChange: params.onChange,
+    };
+
+    this.subscribers.add(sub);
+
+    if (watcher && typeof watcher.addChangeListener === 'function') {
+      const existing = this.watcherUnsubs.get(watcher);
+      if (existing) {
+        existing.count++;
+      } else {
+        const unsub = watcher.addChangeListener((changedProjectId) => {
+          this.notifyFsChange(watcher, changedProjectId);
+        });
+        this.watcherUnsubs.set(watcher, { count: 1, unsub });
+      }
+    }
+
+    this.ensureTimer();
+
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      this.subscribers.delete(sub);
+      if (watcher) {
+        const rec = this.watcherUnsubs.get(watcher);
+        if (rec) {
+          rec.count--;
+          if (rec.count <= 0) {
+            this.watcherUnsubs.delete(watcher);
+            try {
+              rec.unsub();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      if (this.subscribers.size === 0) {
+        this.stopTimer();
+      }
+    };
+  }
+
+  private notifyFsChange(watcher: SidecarEventWatcherLike, changedProjectId: string): void {
+    const snapshot = [...this.subscribers];
+    for (const sub of snapshot) {
+      if (sub.watcher !== watcher) continue;
+      if (!sub.projectId || changedProjectId === sub.projectId) {
+        sub.onChange('fs');
+      }
+    }
+  }
+
+  private ensureTimer(): void {
+    if (this.interval || this.subscribers.size === 0) return;
+    this.interval = setInterval(() => {
+      this.tick();
+    }, 250);
+    if (typeof this.interval.unref === 'function') this.interval.unref();
+  }
+
+  private stopTimer(): void {
+    if (this.interval) {
+      clearInterval(this.interval);
+      this.interval = null;
+    }
+  }
+
+  private tick(): void {
+    if (this.subscribers.size === 0) {
+      this.stopTimer();
+      return;
+    }
+    const activityCache = new Map<string, number>();
+    const gitCache = new Map<string, string>();
+    const snapshot = [...this.subscribers];
+
+    for (const sub of snapshot) {
+      const actKey = sub.activityDir || '__default__';
+      let nextAct = activityCache.get(actKey);
+      if (nextAct === undefined) {
+        nextAct = readLatestActivityMtime(sub.activityDir);
+        activityCache.set(actKey, nextAct);
+      }
+      if (nextAct !== sub.lastActivityMtime) {
+        sub.lastActivityMtime = nextAct;
+        sub.onChange('ai');
+        continue;
+      }
+      if (sub.projectRoots.length > 0) {
+        const gitKey = sub.projectRoots.join('\0');
+        let nextGit = gitCache.get(gitKey);
+        if (nextGit === undefined) {
+          nextGit = readGitStatSignature(sub.projectRoots);
+          gitCache.set(gitKey, nextGit);
+        }
+        if (nextGit !== sub.lastGitSig) {
+          sub.lastGitSig = nextGit;
+          sub.onChange('git');
+        }
+      }
+    }
+  }
+}
+
+export const defaultSidecarEventHub = new SidecarEventHub();
+
 /**
  * Long-poll real-time change detector for Sidecar mode (/api/events/poll).
- * Subscribes to FsWatcher + lightweight stat checks for agent-activity.jsonl and .git/{HEAD,index}.
+ * Delegates to shared SidecarEventHub so concurrent windows share a single 250ms detector.
  */
 export async function pollSidecarEvents(
   services: {
-    watcher: {
-      addChangeListener?: (cb: (projectId: string, rev: number, paths: string[]) => void) => () => void;
-    };
+    watcher: SidecarEventWatcherLike;
     state?: {
       getProject?: (id: string) => { roots?: string[] } | null | undefined;
     };
@@ -427,6 +931,7 @@ export async function pollSidecarEvents(
   const sinceRev = typeof opts.sinceRev === 'string' ? opts.sinceRev : '';
   const sinceAiTs = typeof opts.sinceAiTs === 'number' && Number.isFinite(opts.sinceAiTs) ? opts.sinceAiTs : 0;
   const timeoutMs = Math.max(100, Math.min(25_000, Number(opts.timeoutMs) || 25_000));
+  const hub = opts.hub ?? defaultSidecarEventHub;
 
   const fetchSnapshot = async (): Promise<{
     rev: string;
@@ -470,31 +975,24 @@ export async function pollSidecarEvents(
   const projectRoots = projectId
     ? ((services.state?.getProject?.(projectId) ?? services.projects?.getProject?.(projectId))?.roots ?? [])
     : [];
-  let lastGitSig = readGitStatSignature(projectRoots);
-  let lastActivityMtime = readLatestActivityMtime(opts.activityDir);
 
   return new Promise<SidecarEventPollResult>((resolve) => {
     let settled = false;
-    let unsubWatcher: (() => void) | null = null;
+    let unsubHub: (() => void) | null = null;
     let timer: NodeJS.Timeout | null = null;
-    let interval: NodeJS.Timeout | null = null;
 
     const cleanup = () => {
       if (timer) {
         clearTimeout(timer);
         timer = null;
       }
-      if (interval) {
-        clearInterval(interval);
-        interval = null;
-      }
-      if (unsubWatcher) {
+      if (unsubHub) {
         try {
-          unsubWatcher();
+          unsubHub();
         } catch {
           // ignore
         }
-        unsubWatcher = null;
+        unsubHub = null;
       }
       if (opts.signal) {
         opts.signal.removeEventListener('abort', onAbort);
@@ -530,31 +1028,12 @@ export async function pollSidecarEvents(
       opts.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    if (typeof services.watcher?.addChangeListener === 'function') {
-      unsubWatcher = services.watcher.addChangeListener((changedProjectId) => {
-        if (!projectId || changedProjectId === projectId) {
-          triggerChange('fs');
-        }
-      });
-    }
-
-    interval = setInterval(() => {
-      if (settled) return;
-      const nextActivityMtime = readLatestActivityMtime(opts.activityDir);
-      if (nextActivityMtime !== lastActivityMtime) {
-        lastActivityMtime = nextActivityMtime;
-        triggerChange('ai');
-        return;
-      }
-      if (projectRoots.length > 0) {
-        const nextGitSig = readGitStatSignature(projectRoots);
-        if (nextGitSig !== lastGitSig) {
-          lastGitSig = nextGitSig;
-          triggerChange('git');
-        }
-      }
-    }, 250);
-    if (typeof interval.unref === 'function') interval.unref();
+    unsubHub = hub.subscribe(services.watcher, {
+      projectId,
+      projectRoots,
+      activityDir: opts.activityDir,
+      onChange: triggerChange,
+    });
 
     timer = setTimeout(() => {
       finish({ changed: false, ...initial });
@@ -566,6 +1045,7 @@ export async function pollSidecarEvents(
 async function startSidecarEntry(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const htmlPath = resolveAppHtmlPath();
+  const sessionToken = createSidecarSessionToken();
   const { services, toolHandlers } = createAgyStudioServer({ dataDir, htmlPath });
 
   const cleanup = () => {
@@ -593,13 +1073,14 @@ async function startSidecarEntry(): Promise<void> {
         return cachedHtml.html;
       }
       const raw = fs.readFileSync(resolvedPath, 'utf8');
-      const html = renderSidecarHtml(raw);
+      const html = renderSidecarHtml(raw, sessionToken);
       cachedHtml = { path: resolvedPath, mtimeMs: st.mtimeMs, html };
       return html;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return renderSidecarHtml(
         `<!doctype html><html><head><meta charset="utf-8"><title>AGY Studio</title></head><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>AGY Studio HTML 未找到</h3><pre>${msg}</pre></body></html>`,
+        sessionToken,
       );
     }
   };
@@ -643,6 +1124,53 @@ async function startSidecarEntry(): Promise<void> {
         'GET',
       );
       app.api(
+        '/api/file-raw',
+        async (data) => {
+          const served = await serveRawFileRequest({
+            rawPath: String(data?.path || ''),
+            token: String(data?.token || ''),
+            expectedToken: sessionToken,
+            allowedRoots: services.fs.getAllowedRoots(),
+            rangeHeader: typeof data?.range === 'string' ? data.range : undefined,
+          });
+          if (served.errorBody !== undefined || !served.filePath) {
+            return sdk.Response
+              ? new sdk.Response(served.errorBody ?? '', {
+                  status: served.status,
+                  contentType: served.headers['Content-Type'],
+                  headers: served.headers,
+                })
+              : { ok: false, error: served.errorBody || 'Error' };
+          }
+          const start = served.start ?? 0;
+          const end = served.end ?? -1;
+          const len = end >= start ? end - start + 1 : 0;
+          const MAX_SIDECAR_SDK_RAW_BYTES = 32 * 1024 * 1024;
+          if (len > MAX_SIDECAR_SDK_RAW_BYTES) {
+            return sdk.Response
+              ? new sdk.Response('Payload Too Large', { status: 413, contentType: 'text/plain; charset=utf-8' })
+              : { ok: false, error: 'Payload Too Large' };
+          }
+          const buf = Buffer.alloc(len);
+          if (len > 0) {
+            const fh = await fs.promises.open(served.filePath, 'r');
+            try {
+              await fh.read(buf, 0, len, start);
+            } finally {
+              await fh.close();
+            }
+          }
+          return sdk.Response
+            ? new sdk.Response(buf, {
+                status: served.status,
+                contentType: served.headers['Content-Type'],
+                headers: served.headers,
+              })
+            : buf;
+        },
+        'GET',
+      );
+      app.api(
         '/api/preview-proxy',
         async (data) => {
           const out = await fetchLoopbackPreviewHtml(String(data?.target || ''));
@@ -680,7 +1208,60 @@ async function startSidecarEntry(): Promise<void> {
       });
       return;
     }
+    if (req.method === 'GET' && urlPath === '/api/file-raw') {
+      const hostCheck = req.headers.host;
+      if (hostCheck && !isLoopbackHostHeader(hostCheck)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden: non-loopback Host header' }));
+        return;
+      }
+      const token = String(req.headers['x-agy-token'] || parsedUrl.searchParams.get('token') || '');
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      void serveRawFileRequest({
+        rawPath: parsedUrl.searchParams.get('path') || '',
+        token,
+        expectedToken: sessionToken,
+        allowedRoots: services.fs.getAllowedRoots(),
+        rangeHeader,
+      }).then((served) => {
+        if (res.writableEnded) return;
+        res.writeHead(served.status, served.headers);
+        if (served.errorBody !== undefined || !served.filePath) {
+          res.end(served.errorBody ?? '');
+          return;
+        }
+        const start = served.start ?? 0;
+        const end = served.end ?? -1;
+        if (end < start) {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(served.filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.writableEnded) res.end();
+        });
+        stream.pipe(res);
+      });
+      return;
+    }
     if (req.method === 'GET' && urlPath === '/api/events/poll') {
+      const auth = validateSidecarRequest(
+        {
+          method: 'GET',
+          urlPath,
+          host: req.headers.host,
+          origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+          tokenHeader: typeof req.headers['x-agy-token'] === 'string' ? req.headers['x-agy-token'] : undefined,
+          tokenQuery: parsedUrl.searchParams.get('token') || undefined,
+          requireJson: false,
+        },
+        sessionToken,
+      );
+      if (!auth.ok) {
+        res.writeHead(auth.status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
       const ac = new AbortController();
       req.on('close', () => ac.abort());
       const sinceAiRaw = parsedUrl.searchParams.get('sinceAiTs');
@@ -706,6 +1287,23 @@ async function startSidecarEntry(): Promise<void> {
       return;
     }
     if (req.method === 'POST' && urlPath === '/api/tool') {
+      const auth = validateSidecarRequest(
+        {
+          method: 'POST',
+          urlPath,
+          host: req.headers.host,
+          origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
+          tokenHeader: typeof req.headers['x-agy-token'] === 'string' ? req.headers['x-agy-token'] : undefined,
+          contentType: typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
+          requireJson: true,
+        },
+        sessionToken,
+      );
+      if (!auth.ok) {
+        res.writeHead(auth.status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
       const MAX_BODY_BYTES = 16 * 1024 * 1024;
       const chunks: Buffer[] = [];
       let totalBytes = 0;

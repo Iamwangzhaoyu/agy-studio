@@ -55,7 +55,26 @@ declare global {
   interface Window {
     sidecar?: SidecarHostApi;
     __AGY_SIDECAR_MODE__?: boolean;
+    __AGY_SIDECAR_TOKEN__?: string;
   }
+}
+
+export function getSidecarToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  const tok = window.__AGY_SIDECAR_TOKEN__;
+  return typeof tok === 'string' && tok.length > 0 ? tok : null;
+}
+
+export function buildSidecarFileRawUrl(absPath: string): string | null {
+  if (!absPath || bridge.getMode() !== 'sidecar') return null;
+  if (typeof window !== 'undefined') {
+    const proto = window.location?.protocol || '';
+    // SafeContentFrame runs on blob: where relative /api/... URLs cannot resolve for <iframe>/<audio>/<video>
+    if (proto !== 'http:' && proto !== 'https:') return null;
+  }
+  const token = getSidecarToken();
+  if (!token) return null;
+  return `/api/file-raw?path=${encodeURIComponent(absPath)}&token=${encodeURIComponent(token)}`;
 }
 
 export interface HostCapabilitiesSummary {
@@ -541,10 +560,13 @@ export class AgyBridge {
           const fetchFn = window.sidecar?.fetch
             ? window.sidecar.fetch.bind(window.sidecar)
             : window.fetch.bind(window);
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          const sidecarToken = getSidecarToken();
+          if (sidecarToken) headers['X-Agy-Token'] = sidecarToken;
           const resp = await Promise.race([
             fetchFn('/api/tool', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers,
               body: JSON.stringify({ name, args }),
             }),
             new Promise<never>((_, reject) => {
@@ -1115,8 +1137,12 @@ export class AgyBridge {
           const fetchFn = window.sidecar?.fetch
             ? window.sidecar.fetch.bind(window.sidecar)
             : window.fetch.bind(window);
+          const pollHeaders: Record<string, string> = {};
+          const sidecarToken = getSidecarToken();
+          if (sidecarToken) pollHeaders['X-Agy-Token'] = sidecarToken;
           const resp = await fetchFn(`/api/events/poll?${qs.toString()}`, {
             method: 'GET',
+            headers: pollHeaders,
             signal: ac.signal,
           });
           if (stopped) break;
