@@ -286,7 +286,14 @@ export function ContextCartDrawer({
                     onChange={() => toggleItem(it.label)}
                   />
                   <div class="cart-item-info">
-                    <div class="cart-item-label" title={it.label}>{it.label}</div>
+                    {it.label.includes('/') ? (
+                      <div class="cart-item-label file-label-pair" title={it.label}>
+                        <span class="file-label-name">{it.label.slice(it.label.lastIndexOf('/') + 1)}</span>
+                        <span class="file-label-path">{it.label.slice(0, it.label.lastIndexOf('/'))}</span>
+                      </div>
+                    ) : (
+                      <div class="cart-item-label" title={it.label}>{it.label}</div>
+                    )}
                     <div class="cart-item-meta">
                       {lines} {zh ? '行' : 'lines'} · {formatTokenCount(tok)}
                       {checked && estTokens > 0 ? ` · ${itemPct}%` : ''}

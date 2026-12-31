@@ -16,7 +16,7 @@ interface Props {
   activeTab: BottomTab;
   onSelectTab: (tab: BottomTab) => void;
   diagnosticsByFile: Record<string, FileDiagnosticsGroup>;
-  onJumpToProblem: (absPath: string, line: number, col: number) => void;
+  onJumpToProblem: (absPath: string, line: number, col: number, opts?: { preview?: boolean }) => void;
   onToast: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }
 
@@ -83,7 +83,7 @@ export function ProblemsPanel({
   onToast,
 }: {
   diagnosticsByFile: Record<string, FileDiagnosticsGroup>;
-  onJumpToProblem: (absPath: string, line: number, col: number) => void;
+  onJumpToProblem: (absPath: string, line: number, col: number, opts?: { preview?: boolean }) => void;
   onSendToAI?: (prompt: string) => void;
   onToast?: (msg: string, type?: 'info' | 'success' | 'error') => void;
 }): JSX.Element {
@@ -179,7 +179,12 @@ export function ProblemsPanel({
           groups.map((g) => (
             <div key={g.absPath} class="problem-file-group">
               <div class="problem-file-header">
-                <span>{g.relPath}</span>
+                <span class="file-label-pair" style={{ flex: 1 }}>
+                  <span class="file-label-name">{g.relPath.split('/').pop() || g.relPath}</span>
+                  {g.relPath.includes('/') && (
+                    <span class="file-label-path">{g.relPath.slice(0, g.relPath.lastIndexOf('/'))}</span>
+                  )}
+                </span>
                 <span class="kbd" style={{ fontSize: '9.5px' }}>{g.diagnostics.length}</span>
                 <button
                   type="button"
@@ -201,7 +206,8 @@ export function ProblemsPanel({
                   <div
                     key={rowKey}
                     class="problem-row"
-                    onClick={() => onJumpToProblem(g.absPath, d.line, d.col || 1)}
+                    onClick={() => onJumpToProblem(g.absPath, d.line, d.col || 1, { preview: true })}
+                    onDblClick={() => onJumpToProblem(g.absPath, d.line, d.col || 1, { preview: false })}
                   >
                     <span class={`problem-sev ${d.severity}`}>
                       {d.severity === 'error' ? '✖' : <AlertTriangleIcon size={11} />}

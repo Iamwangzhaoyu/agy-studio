@@ -28,7 +28,7 @@ interface Props {
   modifiedFilePaths?: string[];
   folderScopePreset?: { includePath: string; nonce: number } | null;
   queryPreset?: { query: string; nonce: number } | null;
-  onOpenMatch: (ctx: GlobalSearchMatchContext) => void;
+  onOpenMatch: (ctx: GlobalSearchMatchContext, opts?: { preview?: boolean }) => void;
   onExportResults?: (query: string, matches: SearchMatch[]) => void;
   onClearHighlight?: () => void;
   onRequestConfirm: (req: ConfirmDialogRequest) => void;
@@ -237,7 +237,7 @@ export function SearchPanel({
     };
   }, [query, includePattern, excludePattern, projectId]);
 
-  const emitOpenMatch = (m: SearchMatch) => {
+  const emitOpenMatch = (m: SearchMatch, preview = true) => {
     setSelectedKey(matchKey(m));
     onOpenMatch({
       absPath: m.absPath,
@@ -250,7 +250,7 @@ export function SearchPanel({
       regex,
       repoPath: m.repoPath,
       repoColor: m.repoColor,
-    });
+    }, { preview });
   };
 
   const runSearch = async (overrides?: {
@@ -494,7 +494,7 @@ export function SearchPanel({
       emitOpenMatch(prev);
     } else if (e.key === 'Enter' && curIdx >= 0) {
       e.preventDefault();
-      emitOpenMatch(flatVisible[curIdx]);
+      emitOpenMatch(flatVisible[curIdx], false);
     }
   };
 
@@ -1041,8 +1041,13 @@ export function SearchPanel({
                   <ChevronIcon open={!isCollapsed} />
                   <span class="repo-dot" style={{ background: first.repoColor }} />
                   <FileIcon name={base} />
-                  <span class="tree-row-label" data-tip={`${first.repoName}/${first.relPath}`}>
-                    {base} <span class="tree-row-sub">{first.repoName}/{first.relPath}</span>
+                  <span class="tree-row-label file-label-pair" data-tip={`${first.repoName}/${first.relPath}`}>
+                    <span class="file-label-name">{base}</span>
+                    <span class="file-label-path">
+                      {first.relPath.includes('/')
+                        ? `${first.repoName}/${first.relPath.slice(0, first.relPath.lastIndexOf('/'))}`
+                        : first.repoName}
+                    </span>
                   </span>
                   <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
                     <span class="row-actions-inline">
@@ -1113,7 +1118,8 @@ export function SearchPanel({
                   }
                 }}
                 onDragEnd={() => setInternalDragActive(false)}
-                onClick={() => emitOpenMatch(m)}
+                onClick={() => emitOpenMatch(m, true)}
+                onDblClick={() => emitOpenMatch(m, false)}
               >
                 <span style={{ color: 'var(--text-muted)', minWidth: '30px', flexShrink: 0 }}>
                   {m.line}:

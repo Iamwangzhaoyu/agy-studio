@@ -706,8 +706,14 @@ export function MultiBufferDiff({
                   <div class="mb-card-title">
                     <ChevronIcon open={!isCollapsed} size={13} />
                     {f.repoColor && <span class="repo-dot" style={{ background: f.repoColor }} />}
-                    <span class="mb-card-fname">{f.fileName}</span>
-                    <span class="mb-card-rel">{f.relPath}</span>
+                    <span class="file-label-pair" style={{ flex: 1 }}>
+                      <span class="mb-card-fname file-label-name">{f.fileName}</span>
+                      {f.relPath.includes('/') && (
+                        <span class="mb-card-rel file-label-path">
+                          {f.relPath.slice(0, f.relPath.lastIndexOf('/'))}
+                        </span>
+                      )}
+                    </span>
                     {f.action === 'create' && <span class="mb-tag-new">NEW</span>}
                     {f.stagedOnly && <span class="mb-tag-staged">STAGED</span>}
                     {card?.diff?.diffSource === 'commit' && card.diff.resolvedCommitHash && (

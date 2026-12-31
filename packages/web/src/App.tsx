@@ -258,7 +258,7 @@ export function App(): JSX.Element {
   const navIdxRef = useRef(-1);
   const closedTabsRef = useRef<Record<string, OpenEditorTab[]>>({});
   const openAiFileRef = useRef<
-    (absPath: string, workspacePaths?: string[], preferDiff?: boolean, activityTs?: number) => Promise<void>
+    (absPath: string, workspacePaths?: string[], preferDiff?: boolean, activityTs?: number, preview?: boolean) => Promise<void>
   >(async () => {});
   const [activeCrossDrag, setActiveCrossDrag] = useState<CrossDragEntry[]>([]);
   const [chatDockOver, setChatDockOver] = useState(false);
@@ -1594,7 +1594,9 @@ export function App(): JSX.Element {
   const togglePinEditorTab = (projectId: string, pane: PaneId, key: string) => {
     updateProjectRuntime(projectId, (cur) => {
       const toggle = (list: OpenEditorTab[]) => {
-        const updated = list.map((x) => (x.key === key ? { ...x, pinned: !x.pinned } : x));
+        const updated = list.map((x) =>
+          x.key === key ? { ...x, pinned: !x.pinned, preview: !x.pinned ? false : x.preview } : x,
+        );
         return [...updated.filter((x) => x.pinned), ...updated.filter((x) => !x.pinned)];
       };
       return pane === 'secondary'
@@ -1808,6 +1810,7 @@ export function App(): JSX.Element {
     workspacePaths?: string[],
     preferDiff = false,
     activityTs?: number,
+    preview = true,
   ) => {
     try {
       const res = await bridge.callTool<{
@@ -1860,6 +1863,7 @@ export function App(): JSX.Element {
           diffMode,
           smartFallback: true,
           activityTs,
+          preview,
         });
       } else {
         openEditorTab(targetProjectId, {
@@ -1871,13 +1875,14 @@ export function App(): JSX.Element {
           repoPath: matchedRepo?.path,
           repoName: matchedRepo?.name,
           repoColor: matchedRepo?.color,
+          preview,
         });
       }
       if (res.addedProject) {
         void refreshProjectSnapshot(targetProjectId, true);
       }
     } catch {
-      handleOpenFile(absPath);
+      handleOpenFile(absPath, undefined, undefined, undefined, undefined, undefined, preview);
     }
   };
 
@@ -1889,9 +1894,10 @@ export function App(): JSX.Element {
         const exists = cur.splitTabs.some((x) => x.key === tab.key);
         return {
           ...cur,
+          tabs: cur.tabs.map((x) => (x.key === tab.key ? { ...x, preview: false } : x)),
           splitDirection: direction,
           focusedPane: 'secondary',
-          splitTabs: exists ? cur.splitTabs : [...cur.splitTabs, { ...tab }],
+          splitTabs: exists ? cur.splitTabs : [...cur.splitTabs, { ...tab, preview: false }],
           splitActiveTabKey: tab.key,
         };
       } else {
@@ -2231,6 +2237,7 @@ export function App(): JSX.Element {
     file: GitChangedFile,
     diffMode: 'working' | 'staged' | 'branch',
     compareRef?: string,
+    opts?: { preview?: boolean },
   ) => {
     if (!activeProject) return;
     const fileName = file.relPath.split('/').pop() || file.relPath;
@@ -2245,6 +2252,7 @@ export function App(): JSX.Element {
       repoColor: file.repoColor,
       diffMode,
       compareRef,
+      preview: opts?.preview,
     });
   };
 
@@ -3177,7 +3185,7 @@ export function App(): JSX.Element {
               }}
               onOpenFileAtLine={(abs, line) => {
                 const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
-                handleOpenFile(abs, matchedRepo?.path, matchedRepo?.color, line, 'primary');
+                handleOpenFile(abs, matchedRepo?.path, matchedRepo?.color, line, 'primary', undefined, true);
               }}
               onSendPrompt={handleAskAiPrompt}
               onToast={showToast}
@@ -3488,7 +3496,7 @@ export function App(): JSX.Element {
                     curDiffIdx >= 0 && allChanged.length > 1
                       ? (delta) => {
                           const next = allChanged[(curDiffIdx + delta + allChanged.length) % allChanged.length];
-                          if (next) handleOpenDiff(next.file, next.mode);
+                          if (next) handleOpenDiff(next.file, next.mode, undefined, { preview: true });
                         }
                       : undefined
                   }
@@ -3873,7 +3881,7 @@ export function App(): JSX.Element {
                     ])}
                     folderScopePreset={currentRuntime.folderScopePreset}
                     queryPreset={currentRuntime.queryPreset}
-                    onOpenMatch={(ctx: GlobalSearchMatchContext) => {
+                    onOpenMatch={(ctx: GlobalSearchMatchContext, opts?: { preview?: boolean }) => {
                       setSearchHighlight({
                         absPath: ctx.absPath,
                         spec: {
@@ -3886,7 +3894,7 @@ export function App(): JSX.Element {
                           activeLength: ctx.matchLength,
                         },
                       });
-                      handleOpenFile(ctx.absPath, ctx.repoPath, ctx.repoColor, ctx.line, undefined, undefined, undefined, ctx.column, true);
+                      handleOpenFile(ctx.absPath, ctx.repoPath, ctx.repoColor, ctx.line, undefined, undefined, opts?.preview ?? true, ctx.column, true);
                     }}
                     onExportResults={handleExportSearchResults}
                     onClearHighlight={() => setSearchHighlight(null)}
@@ -3916,7 +3924,7 @@ export function App(): JSX.Element {
                       const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(abs, r.repo.path))?.repo;
                       handleOpenFile(abs, matchedRepo?.path, matchedRepo?.color);
                     }}
-                    onOpenCommitDiff={(repoPath, commitHash, relPath, repoColor) => {
+                    onOpenCommitDiff={(repoPath, commitHash, relPath, repoColor, opts) => {
                       const absPath = `${repoPath.replace(/[\\/]+$/, '')}/${relPath}`;
                       const repoName = currentRuntime.snapshot?.repos.find((r) => r.repo.path === repoPath)?.repo.name;
                       openEditorTab(activeProject.id, {
@@ -3930,6 +3938,7 @@ export function App(): JSX.Element {
                         repoColor,
                         diffMode: 'branch',
                         commitHash,
+                        preview: opts?.preview,
                       });
                     }}
                     onOpenMultiBuffer={openMultiBufferTab}
@@ -4036,12 +4045,13 @@ export function App(): JSX.Element {
                         },
                       });
                     }}
-                    onOpenAiItem={(item, openSourceOnly) => {
+                    onOpenAiItem={(item, openSourceOnly, preview) => {
                       void openAiFileRef.current(
                         item.absPath,
                         item.workspacePaths,
                         !openSourceOnly && item.action !== 'read',
                         item.ts,
+                        preview ?? true,
                       );
                     }}
                     onStartNextUnreviewed={(unreviewedItems) => {
@@ -4342,9 +4352,9 @@ export function App(): JSX.Element {
                         }
                       }}
                       diagnosticsByFile={diagnosticsByFile}
-                      onJumpToProblem={(absPath, line, col) => {
+                      onJumpToProblem={(absPath, line, col, opts) => {
                         const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
-                        handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
+                        handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, opts?.preview ?? true, col);
                       }}
                       onToast={showToast}
                     />
@@ -4353,9 +4363,9 @@ export function App(): JSX.Element {
                     bottomTab === 'problems' ? (
                       <ProblemsPanel
                         diagnosticsByFile={diagnosticsByFile}
-                        onJumpToProblem={(absPath, line, col) => {
+                        onJumpToProblem={(absPath, line, col, opts) => {
                           const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
-                          handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
+                          handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, opts?.preview ?? true, col);
                         }}
                         onSendToAI={async (prompt) => {
                           const status = await bridge.sendMessageToAI(prompt, false);
@@ -4396,7 +4406,7 @@ export function App(): JSX.Element {
                   onOpenPreviewUrl={handleOpenWebPreview}
                   onOpenFile={(absPath, line, col) => {
                     const matchedRepo = currentRuntime.snapshot?.repos.find((r) => isPathInside(absPath, r.repo.path))?.repo;
-                    handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, false, col);
+                    handleOpenFile(absPath, matchedRepo?.path, matchedRepo?.color, line, undefined, undefined, true, col);
                   }}
                   onCommandFinished={() => {
                     if (activeProject) {

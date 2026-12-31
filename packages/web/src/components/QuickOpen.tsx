@@ -570,9 +570,9 @@ export function QuickOpen({
                 >
                   <span class="repo-dot" style={{ background: s.repoColor || '#6b7280' }} />
                   <span class="kbd" style={{ fontSize: '9px', minWidth: '48px', textAlign: 'center' }}>{s.kind}</span>
-                  <span class="tree-row-label">
-                    {renderHighlighted(s.name, indices)}
-                    <span class="tree-row-sub">{s.relPath}:{s.line}</span>
+                  <span class="tree-row-label file-label-pair">
+                    <span class="file-label-name">{renderHighlighted(s.name, indices)}</span>
+                    <span class="file-label-path">{s.relPath}:{s.line}</span>
                   </span>
                 </div>
               ))
@@ -621,9 +621,10 @@ export function QuickOpen({
                 {t(locale, 'noFilesFound')}
               </div>
             ) : (
-              filteredFiles.map(({ item, nameIndices, pathIndices }, idx) => {
+              filteredFiles.map(({ item, nameIndices }, idx) => {
                 const name = item.relPath.split('/').pop() || item.relPath;
-                const fullPath = `${item.repoName}/${item.relPath}`;
+                const dir = item.relPath.includes('/') ? item.relPath.slice(0, item.relPath.lastIndexOf('/')) : '';
+                const dirLabel = dir ? `${item.repoName}/${dir}` : item.repoName;
                 const isRecent = !fileFilter && mruRank.has(item.absPath);
                 return (
                   <div
@@ -634,11 +635,9 @@ export function QuickOpen({
                   >
                     <span class="repo-dot" style={{ background: item.repoColor }} />
                     <FileIcon name={name} />
-                    <span class="tree-row-label">
-                      {renderHighlighted(name, nameIndices)}
-                      <span class="tree-row-sub">
-                        {renderHighlighted(fullPath, pathIndices)}
-                      </span>
+                    <span class="tree-row-label file-label-pair">
+                      <span class="file-label-name">{renderHighlighted(name, nameIndices)}</span>
+                      <span class="file-label-path">{dirLabel}</span>
                     </span>
                     {isRecent && <span class="kbd" style={{ fontSize: '9px' }}>最近</span>}
                   </div>

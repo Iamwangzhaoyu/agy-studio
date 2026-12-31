@@ -2,19 +2,46 @@ import { useMemo, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { AgentActivityItem, Locale, ProjectSnapshot } from '@shared/types';
 import { setCrossWindowFileDrag } from '../utils/crossDrag';
+import {
+  buildAiFileTree,
+  collectAiTreeDirIds,
+  groupAiFilesByProject,
+  type AggregatedAiFile,
+  type AiGitSyncState,
+  type AiProjectGroup,
+  type AiTreeNode,
+  type GroupedAiFileItem,
+} from '../utils/aiActivityTree';
 import { CompactActionMenu, type CompactActionItem } from './CompactActionMenu';
 import { AGY_DRAG_MIME, setInternalDragActive } from './FileTree';
 import { filterLastTurnAiItems } from './MultiBufferDiff';
 import {
   CheckIcon,
+  ChevronIcon,
+  CollapseFoldersIcon,
   DiffIcon,
   ExternalIcon,
+  FileIcon,
+  FolderIcon,
+  ListIcon,
   PaperclipIcon,
   SparklesIcon,
+  TreeViewIcon,
   UndoIcon,
 } from './Icons';
 
-export type AiGitSyncState = 'uncommitted' | 'staged' | 'committed' | 'non-git';
+export type { AiGitSyncState };
+export { buildAiFileTree, groupAiFilesByProject };
+
+const AI_VIEW_MODE_KEY = 'agy-studio:ai-view-mode';
+
+function loadAiViewMode(): 'list' | 'tree' {
+  try {
+    return localStorage.getItem(AI_VIEW_MODE_KEY) === 'tree' ? 'tree' : 'list';
+  } catch {
+    return 'list';
+  }
+}
 
 interface Props {
   locale: Locale;
@@ -28,22 +55,11 @@ interface Props {
   onOpenMultiBuffer: (mode: 'last-turn' | 'all-ai' | 'working') => void;
   onRollbackTurn: (items: AgentActivityItem[]) => void;
   onRollbackSingleFile: (item: AgentActivityItem) => void;
-  onOpenAiItem: (item: AgentActivityItem, openSourceOnly?: boolean) => void;
+  onOpenAiItem: (item: AgentActivityItem, openSourceOnly?: boolean, preview?: boolean) => void;
   onStartNextUnreviewed: (unreviewedItems: AgentActivityItem[]) => void;
   onAttachPath?: (absPath: string, isDir: boolean, label: string) => void;
   onAskAiFile?: (item: AgentActivityItem) => void;
   onStartSessionHandoff?: () => void;
-}
-
-interface AggregatedAiFile {
-  item: AgentActivityItem;
-  fileName: string;
-  relDir: string;
-  badgeType: 'edit' | 'create' | 'read';
-  badgeLabel: string;
-  gitState: AiGitSyncState;
-  reviewed: boolean;
-  inCurrentProject: boolean;
 }
 
 function isPathInsideRoot(target: string, root: string): boolean {
@@ -116,6 +132,18 @@ export function AiActivityPanel({
   const zh = locale === 'zh-CN';
   const [filterMode, setFilterMode] = useState<'edited' | 'uncommitted' | 'all'>('edited');
   const [showOtherProjects, setShowOtherProjects] = useState(false);
+  const [viewMode, setViewMode] = useState<'list' | 'tree'>(() => loadAiViewMode());
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+
+  const switchViewMode = (next: 'list' | 'tree') => {
+    setViewMode(next);
+    try {
+      localStorage.setItem(AI_VIEW_MODE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const dedupeAggregate = (list: AgentActivityItem[]): AggregatedAiFile[] => {
     const map = new Map<string, AgentActivityItem>();
@@ -137,14 +165,14 @@ export function AiActivityPanel({
       .map((item) => {
         const fileName = item.absPath.split(/[\\/]/).pop() || item.absPath;
         const relDir = computeShortDir(item.absPath, projectRoots);
-        const badgeType: 'edit' | 'create' | 'read' =
-          item.action === 'create' ? 'create' : item.action === 'read' ? 'read' : 'edit';
+        const badgeType = item.action;
         const badgeLabel =
           badgeType === 'create'
-            ? zh ? '新' : 'A'
-            : badgeType === 'read'
-              ? zh ? '读' : 'R'
-              : zh ? '改' : 'M';
+            ? zh ? '新' : 'N'
+            : badgeType === 'edit'
+              ? zh ? '改' : 'M'
+              : zh ? '读' : 'R';
+        const gitState = resolveAiFileGitState(item.absPath, snapshot);
         const inCurrentProject =
           projectRoots.length === 0 || projectRoots.some((r) => isPathInsideRoot(item.absPath, r));
         return {
@@ -153,69 +181,91 @@ export function AiActivityPanel({
           relDir,
           badgeType,
           badgeLabel,
-          gitState: resolveAiFileGitState(item.absPath, snapshot),
+          gitState,
           reviewed: reviewedSet.has(item.absPath),
           inCurrentProject,
         };
       });
   };
 
-  const allAgg = useMemo(
-    () => dedupeAggregate(aiItems),
-    [aiItems, reviewedPaths, projectRoots, snapshot, zh],
-  );
-  const projectAgg = useMemo(
-    () => (showOtherProjects ? allAgg : allAgg.filter((x) => x.inCurrentProject)),
-    [allAgg, showOtherProjects],
-  );
-  const otherProjectCount = useMemo(
-    () => allAgg.filter((x) => !x.inCurrentProject).length,
-    [allAgg],
-  );
+  const allAgg = useMemo(() => dedupeAggregate(aiItems), [aiItems, snapshot, reviewedPaths, projectRoots, zh]);
+  const projectAgg = useMemo(() => allAgg.filter((x) => x.inCurrentProject), [allAgg]);
+  const otherProjectCount = allAgg.length - projectAgg.length;
 
-  const editedList = useMemo(
-    () => projectAgg.filter((x) => x.badgeType !== 'read'),
-    [projectAgg],
-  );
+  const baseAgg = showOtherProjects ? allAgg : projectAgg;
+  const editedList = useMemo(() => baseAgg.filter((x) => x.badgeType !== 'read'), [baseAgg]);
   const uncommittedList = useMemo(
     () => editedList.filter((x) => x.gitState === 'uncommitted' || x.gitState === 'staged'),
     [editedList],
   );
+  const visibleList = filterMode === 'edited' ? editedList : filterMode === 'uncommitted' ? uncommittedList : baseAgg;
 
-  const visibleList =
-    filterMode === 'edited'
-      ? editedList
-      : filterMode === 'uncommitted'
-        ? uncommittedList
-        : projectAgg;
+  const projectGroups = useMemo(
+    () => groupAiFilesByProject(visibleList, snapshot, projectRoots),
+    [visibleList, snapshot, projectRoots],
+  );
 
-  const lastTurnEdited = useMemo(() => {
-    const raw = filterLastTurnAiItems(aiItems);
-    const agg = dedupeAggregate(raw).filter((x) => x.inCurrentProject && x.badgeType !== 'read');
-    return agg;
-  }, [aiItems, reviewedPaths, projectRoots, snapshot, zh]);
+  const treesByGroupId = useMemo(() => {
+    if (viewMode !== 'tree') return new Map<string, AiTreeNode[]>();
+    const map = new Map<string, AiTreeNode[]>();
+    for (const g of projectGroups) {
+      map.set(g.id, buildAiFileTree(g.files, g.id));
+    }
+    return map;
+  }, [viewMode, projectGroups]);
 
+  const showGroupHeaders = projectGroups.length > 1 || showOtherProjects || projectGroups.some((g) => g.isExternal);
+  const canToggleCollapseAll = viewMode === 'tree' || projectGroups.length > 1;
+
+  const allDirIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const nodes of treesByGroupId.values()) {
+      ids.push(...collectAiTreeDirIds(nodes));
+    }
+    return ids;
+  }, [treesByGroupId]);
+
+  const anyCollapsed = useMemo(() => {
+    if (projectGroups.some((g) => collapsedGroups[g.id])) return true;
+    if (viewMode === 'tree' && allDirIds.some((id) => collapsedDirs[id])) return true;
+    return false;
+  }, [projectGroups, collapsedGroups, viewMode, allDirIds, collapsedDirs]);
+
+  const handleToggleCollapseAll = () => {
+    if (anyCollapsed) {
+      setCollapsedGroups({});
+      setCollapsedDirs({});
+    } else {
+      if (viewMode === 'tree' && allDirIds.length > 0) {
+        const nextDirs: Record<string, boolean> = {};
+        for (const id of allDirIds) nextDirs[id] = true;
+        setCollapsedDirs(nextDirs);
+      } else {
+        const nextGroups: Record<string, boolean> = {};
+        for (const g of projectGroups) nextGroups[g.id] = true;
+        setCollapsedGroups(nextGroups);
+      }
+    }
+  };
+
+  const reviewedCount = editedList.filter((x) => x.reviewed).length;
+  const unreviewedItems = editedList.filter((x) => !x.reviewed).map((x) => x.item);
+  const lastTurnEdited = useMemo(
+    () => filterLastTurnAiItems(projectAgg.map((x) => x.item)),
+    [projectAgg],
+  );
   const rollbackableItems = useMemo(
     () =>
-      (lastTurnEdited.length > 0 ? lastTurnEdited : editedList)
+      editedList
         .filter((x) => x.gitState === 'uncommitted' || x.gitState === 'non-git')
         .map((x) => x.item),
-    [lastTurnEdited, editedList],
-  );
-
-  const reviewedCount = useMemo(
-    () => editedList.filter((x) => x.reviewed).length,
-    [editedList],
-  );
-  const unreviewedItems = useMemo(
-    () => editedList.filter((x) => !x.reviewed).map((x) => x.item),
     [editedList],
   );
 
   const headerMoreItems: CompactActionItem[] = [
     {
-      id: 'waterfall',
-      label: zh ? '瀑布流总览 Diff' : 'MultiBuffer Diff',
+      id: 'multibuffer',
+      label: zh ? '瀑布流总览 AI 改动' : 'MultiBuffer Overview',
       icon: <DiffIcon size={12} />,
       onClick: () => onOpenMultiBuffer(lastTurnEdited.length > 0 ? 'last-turn' : 'all-ai'),
     },
@@ -262,6 +312,228 @@ export function AiActivityPanel({
       );
     }
     return null;
+  };
+
+  const renderFileRow = (entry: GroupedAiFileItem, depth: number, inTreeMode: boolean): JSX.Element => {
+    const canRollback =
+      entry.badgeType !== 'read' &&
+      (entry.gitState === 'uncommitted' || entry.gitState === 'non-git');
+    const compactItems: CompactActionItem[] = [
+      {
+        id: 'open-diff',
+        label:
+          entry.badgeType === 'read'
+            ? zh ? '打开文件' : 'Open File'
+            : entry.gitState === 'committed'
+              ? zh ? '查看提交 Diff' : 'View Commit Diff'
+              : zh ? '查看 Diff' : 'View Diff',
+        icon: <DiffIcon size={12} />,
+        onClick: () => onOpenAiItem(entry.item, entry.badgeType === 'read', true),
+      },
+      {
+        id: 'open-source',
+        label: zh ? '打开源码' : 'Open Source',
+        icon: <ExternalIcon size={12} />,
+        onClick: () => onOpenAiItem(entry.item, true, false),
+      },
+      ...(onAttachPath
+        ? [
+            {
+              id: 'attach',
+              label: zh ? '挂入 Antigravity 对话' : 'Attach to Chat',
+              icon: <PaperclipIcon size={12} />,
+              onClick: () => onAttachPath(entry.item.absPath, false, entry.fileName),
+            },
+          ]
+        : []),
+      ...(onAskAiFile && entry.badgeType !== 'read'
+        ? [
+            {
+              id: 'ask-ai',
+              label: zh ? '让 AI 解释/复核改动' : 'Ask AI about Change',
+              icon: <SparklesIcon size={12} />,
+              onClick: () => onAskAiFile(entry.item),
+            },
+          ]
+        : []),
+      ...(canRollback
+        ? [
+            {
+              id: 'rollback',
+              label: zh ? '回退此文件' : 'Revert This File',
+              icon: <UndoIcon size={12} />,
+              danger: true,
+              separatorBefore: true,
+              onClick: () => onRollbackSingleFile(entry.item),
+            },
+          ]
+        : []),
+    ];
+
+    const padLeft = inTreeMode ? Math.min(depth * 10, 72) + 8 : showGroupHeaders ? 14 : 8;
+    const displayDir = inTreeMode ? '' : entry.relDirInGroup;
+
+    return (
+      <div
+        key={entry.item.absPath}
+        class={`tree-row ai-file-row ${entry.reviewed ? 'reviewed' : ''}`}
+        style={{ paddingLeft: `${padLeft}px` }}
+        data-tip={`${entry.item.absPath}${entry.gitState === 'committed' ? (zh ? '\n已提交：点击自动对比该次提交前后差异' : '\nCommitted: opens commit diff') : ''}${zh ? '\n单击临时预览 · 双击常驻打开' : '\nClick to preview · Double-click to keep open'}`}
+        draggable
+        onDragStart={(e) => {
+          setInternalDragActive(true);
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = 'copyMove';
+            setCrossWindowFileDrag(
+              e.dataTransfer,
+              [{ absPath: entry.item.absPath, label: entry.fileName }],
+              {
+                mime: AGY_DRAG_MIME,
+                data: JSON.stringify({ source: 'tree', absPath: entry.item.absPath }),
+              },
+            );
+          }
+        }}
+        onDragEnd={() => setInternalDragActive(false)}
+        onClick={() => onOpenAiItem(entry.item, entry.badgeType === 'read', true)}
+        onDblClick={() => onOpenAiItem(entry.item, entry.badgeType === 'read', false)}
+      >
+        {entry.badgeType !== 'read' && onToggleReviewed ? (
+          <button
+            type="button"
+            class={`ai-review-check-btn ${entry.reviewed ? 'checked' : ''}`}
+            data-tip={entry.reviewed ? (zh ? '取消已阅标记' : 'Mark unreviewed') : (zh ? '标记已阅' : 'Mark reviewed')}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleReviewed(entry.item.absPath);
+            }}
+          >
+            {entry.reviewed ? <CheckIcon size={10} /> : <span class="ai-review-dot" />}
+          </button>
+        ) : (
+          <span class={`ai-action-badge ${entry.badgeType}`}>{entry.badgeLabel}</span>
+        )}
+        {inTreeMode && <FileIcon name={entry.fileName} />}
+        <span class="file-label-pair ai-file-meta">
+          <span class="file-label-name ai-file-name">{entry.fileName}</span>
+          {displayDir && <span class="file-label-path ai-file-dir">{displayDir}</span>}
+        </span>
+        <span class="ai-file-right">
+          {renderGitStatePill(entry.gitState, entry.badgeType)}
+          <span class="ai-file-time">{formatShortRelativeTime(entry.item.ts, zh)}</span>
+        </span>
+        <span class="tree-row-actions ai-file-hover-actions" onClick={(e) => e.stopPropagation()}>
+          <span class="row-actions-inline">
+            {onAttachPath && (
+              <button
+                type="button"
+                class="tab-icon-btn at-btn"
+                data-tip={zh ? '挂入 Antigravity 对话' : 'Attach to Chat'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAttachPath(entry.item.absPath, false, entry.fileName);
+                }}
+              >
+                <PaperclipIcon size={11} />
+              </button>
+            )}
+            <button
+              type="button"
+              class="tab-icon-btn"
+              data-tip={zh ? '打开源码' : 'Open Source'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenAiItem(entry.item, true, false);
+              }}
+            >
+              <ExternalIcon size={11} />
+            </button>
+            {canRollback && (
+              <button
+                type="button"
+                class="tab-icon-btn danger"
+                data-tip={zh ? '回退此文件' : 'Revert This File'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRollbackSingleFile(entry.item);
+                }}
+              >
+                <UndoIcon size={11} />
+              </button>
+            )}
+          </span>
+          <span class="row-actions-compact">
+            <CompactActionMenu items={compactItems} title={zh ? '更多操作' : 'More Actions'} />
+          </span>
+        </span>
+      </div>
+    );
+  };
+
+  const renderTreeNodes = (nodes: AiTreeNode[], depth: number): JSX.Element[] => {
+    const out: JSX.Element[] = [];
+    for (const node of nodes) {
+      if (node.isDir) {
+        const isCollapsed = !!collapsedDirs[node.id];
+        const padLeft = Math.min(depth * 10, 72) + 8;
+        out.push(
+          <div
+            key={node.id}
+            class="tree-row ai-tree-dir-row"
+            style={{ paddingLeft: `${padLeft}px` }}
+            data-tip={node.fullRelPath}
+            onClick={() => setCollapsedDirs((prev) => ({ ...prev, [node.id]: !prev[node.id] }))}
+          >
+            <ChevronIcon open={!isCollapsed} />
+            <FolderIcon open={!isCollapsed} />
+            <span class="file-label-pair">
+              <span class="file-label-name ai-tree-dir-name">{node.name}</span>
+            </span>
+          </div>,
+        );
+        if (!isCollapsed && node.children) {
+          out.push(...renderTreeNodes(node.children, depth + 1));
+        }
+      } else if (node.file) {
+        out.push(renderFileRow(node.file, depth, true));
+      }
+    }
+    return out;
+  };
+
+  const renderGroupSection = (group: AiProjectGroup): JSX.Element => {
+    const isCollapsed = !!collapsedGroups[group.id];
+    const countLabel =
+      filterMode === 'edited'
+        ? `${group.reviewedCount}/${group.files.length}`
+        : String(group.files.length);
+
+    return (
+      <div key={group.id} class={`ai-project-group ${group.isExternal ? 'external' : ''}`}>
+        {showGroupHeaders && (
+          <div
+            class="ai-project-group-header"
+            data-tip={group.rootPath || group.name}
+            onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.id]: !prev[group.id] }))}
+          >
+            <ChevronIcon open={!isCollapsed} />
+            {group.color && <span class="repo-dot" style={{ background: group.color }} />}
+            <span class="file-label-pair">
+              <span class="file-label-name ai-project-group-name">{group.name}</span>
+              {group.branch && <span class="file-label-path ai-project-group-branch">{group.branch}</span>}
+              {group.isExternal && (
+                <span class="file-label-path ai-project-group-ext">{zh ? '外部' : 'External'}</span>
+              )}
+            </span>
+            <span class="ai-project-group-count">{countLabel}</span>
+          </div>
+        )}
+        {!isCollapsed &&
+          (viewMode === 'tree'
+            ? renderTreeNodes(treesByGroupId.get(group.id) || [], showGroupHeaders ? 1 : 0)
+            : group.files.map((entry) => renderFileRow(entry, 0, false)))}
+      </div>
+    );
   };
 
   return (
@@ -315,29 +587,59 @@ export function AiActivityPanel({
         </div>
       </div>
 
-      {/* 3-segment clean filter bar */}
-      <div class="ai-panel-filter-bar tri">
-        <button
-          type="button"
-          class={`ai-filter-btn ${filterMode === 'edited' ? 'active' : ''}`}
-          onClick={() => setFilterMode('edited')}
-        >
-          {zh ? '已改动' : 'Edited'} ({editedList.length})
-        </button>
-        <button
-          type="button"
-          class={`ai-filter-btn ${filterMode === 'uncommitted' ? 'active' : ''}`}
-          onClick={() => setFilterMode('uncommitted')}
-        >
-          {zh ? '未提交' : 'Dirty'} ({uncommittedList.length})
-        </button>
-        <button
-          type="button"
-          class={`ai-filter-btn ${filterMode === 'all' ? 'active' : ''}`}
-          onClick={() => setFilterMode('all')}
-        >
-          {zh ? '足迹' : 'All'} ({projectAgg.length})
-        </button>
+      {/* 3-segment clean filter bar + view mode toggle */}
+      <div class="ai-panel-filter-row">
+        <div class="ai-panel-filter-bar tri">
+          <button
+            type="button"
+            class={`ai-filter-btn ${filterMode === 'edited' ? 'active' : ''}`}
+            onClick={() => setFilterMode('edited')}
+          >
+            {zh ? '已改动' : 'Edited'} ({editedList.length})
+          </button>
+          <button
+            type="button"
+            class={`ai-filter-btn ${filterMode === 'uncommitted' ? 'active' : ''}`}
+            onClick={() => setFilterMode('uncommitted')}
+          >
+            {zh ? '未提交' : 'Dirty'} ({uncommittedList.length})
+          </button>
+          <button
+            type="button"
+            class={`ai-filter-btn ${filterMode === 'all' ? 'active' : ''}`}
+            onClick={() => setFilterMode('all')}
+          >
+            {zh ? '足迹' : 'All'} ({projectAgg.length})
+          </button>
+        </div>
+        <div class="ai-view-controls">
+          <button
+            type="button"
+            class={`icon-btn ai-view-btn ${viewMode === 'list' ? 'active' : ''}`}
+            data-tip={zh ? '列表视图（按项目分组）' : 'List View (Grouped by Project)'}
+            onClick={() => switchViewMode('list')}
+          >
+            <ListIcon size={12} />
+          </button>
+          <button
+            type="button"
+            class={`icon-btn ai-view-btn ${viewMode === 'tree' ? 'active' : ''}`}
+            data-tip={zh ? '文件树视图（按项目分组 + 目录树）' : 'Tree View (Grouped by Project)'}
+            onClick={() => switchViewMode('tree')}
+          >
+            <TreeViewIcon size={12} />
+          </button>
+          {canToggleCollapseAll && (
+            <button
+              type="button"
+              class="icon-btn ai-view-btn"
+              data-tip={anyCollapsed ? (zh ? '展开全部分组/目录' : 'Expand All') : (zh ? '折叠全部分组/目录' : 'Collapse All')}
+              onClick={handleToggleCollapseAll}
+            >
+              <CollapseFoldersIcon size={12} />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Clean review bar */}
@@ -371,7 +673,7 @@ export function AiActivityPanel({
         </div>
       )}
 
-      {/* File list */}
+      {/* Grouped File list / tree */}
       <div class="sidebar-scroll ai-panel-list">
         {visibleList.length === 0 ? (
           <div class="ai-panel-empty">
@@ -392,155 +694,7 @@ export function AiActivityPanel({
             </div>
           </div>
         ) : (
-          visibleList.map((entry) => {
-            const canRollback =
-              entry.badgeType !== 'read' &&
-              (entry.gitState === 'uncommitted' || entry.gitState === 'non-git');
-            const compactItems: CompactActionItem[] = [
-              {
-                id: 'open-diff',
-                label:
-                  entry.badgeType === 'read'
-                    ? zh ? '打开文件' : 'Open File'
-                    : entry.gitState === 'committed'
-                      ? zh ? '查看提交 Diff' : 'View Commit Diff'
-                      : zh ? '查看 Diff' : 'View Diff',
-                icon: <DiffIcon size={12} />,
-                onClick: () => onOpenAiItem(entry.item, entry.badgeType === 'read'),
-              },
-              {
-                id: 'open-source',
-                label: zh ? '打开源码' : 'Open Source',
-                icon: <ExternalIcon size={12} />,
-                onClick: () => onOpenAiItem(entry.item, true),
-              },
-              ...(onAttachPath
-                ? [
-                    {
-                      id: 'attach',
-                      label: zh ? '挂入 Antigravity 对话' : 'Attach to Chat',
-                      icon: <PaperclipIcon size={12} />,
-                      onClick: () => onAttachPath(entry.item.absPath, false, entry.fileName),
-                    },
-                  ]
-                : []),
-              ...(onAskAiFile && entry.badgeType !== 'read'
-                ? [
-                    {
-                      id: 'ask-ai',
-                      label: zh ? '让 AI 解释/复核改动' : 'Ask AI about Change',
-                      icon: <SparklesIcon size={12} />,
-                      onClick: () => onAskAiFile(entry.item),
-                    },
-                  ]
-                : []),
-              ...(canRollback
-                ? [
-                    {
-                      id: 'rollback',
-                      label: zh ? '回退此文件' : 'Revert This File',
-                      icon: <UndoIcon size={12} />,
-                      danger: true,
-                      separatorBefore: true,
-                      onClick: () => onRollbackSingleFile(entry.item),
-                    },
-                  ]
-                : []),
-            ];
-
-            return (
-              <div
-                key={entry.item.absPath}
-                class={`tree-row ai-file-row ${entry.reviewed ? 'reviewed' : ''}`}
-                data-tip={`${entry.item.absPath}${entry.gitState === 'committed' ? (zh ? '\n已提交：点击自动对比该次提交前后差异' : '\nCommitted: opens commit diff') : ''}`}
-                draggable
-                onDragStart={(e) => {
-                  setInternalDragActive(true);
-                  if (e.dataTransfer) {
-                    e.dataTransfer.effectAllowed = 'copyMove';
-                    setCrossWindowFileDrag(
-                      e.dataTransfer,
-                      [{ absPath: entry.item.absPath, label: entry.fileName }],
-                      {
-                        mime: AGY_DRAG_MIME,
-                        data: JSON.stringify({ source: 'tree', absPath: entry.item.absPath }),
-                      },
-                    );
-                  }
-                }}
-                onDragEnd={() => setInternalDragActive(false)}
-                onClick={() => onOpenAiItem(entry.item, entry.badgeType === 'read')}
-              >
-                {entry.badgeType !== 'read' && onToggleReviewed ? (
-                  <button
-                    type="button"
-                    class={`ai-review-check-btn ${entry.reviewed ? 'checked' : ''}`}
-                    data-tip={entry.reviewed ? (zh ? '取消已阅标记' : 'Mark unreviewed') : (zh ? '标记已阅' : 'Mark reviewed')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleReviewed(entry.item.absPath);
-                    }}
-                  >
-                    {entry.reviewed ? <CheckIcon size={10} /> : <span class="ai-review-dot" />}
-                  </button>
-                ) : (
-                  <span class={`ai-action-badge ${entry.badgeType}`}>{entry.badgeLabel}</span>
-                )}
-                <span class="ai-file-meta">
-                  <span class="ai-file-name">{entry.fileName}</span>
-                  {entry.relDir && <span class="ai-file-dir">{entry.relDir}</span>}
-                </span>
-                <span class="ai-file-right">
-                  {renderGitStatePill(entry.gitState, entry.badgeType)}
-                  <span class="ai-file-time">{formatShortRelativeTime(entry.item.ts, zh)}</span>
-                </span>
-                <span class="tree-row-actions ai-file-hover-actions" onClick={(e) => e.stopPropagation()}>
-                  <span class="row-actions-inline">
-                    {onAttachPath && (
-                      <button
-                        type="button"
-                        class="tab-icon-btn at-btn"
-                        data-tip={zh ? '挂入 Antigravity 对话' : 'Attach to Chat'}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onAttachPath(entry.item.absPath, false, entry.fileName);
-                        }}
-                      >
-                        <PaperclipIcon size={11} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      class="tab-icon-btn"
-                      data-tip={zh ? '打开源码' : 'Open Source'}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenAiItem(entry.item, true);
-                      }}
-                    >
-                      <ExternalIcon size={11} />
-                    </button>
-                    {canRollback && (
-                      <button
-                        type="button"
-                        class="tab-icon-btn danger"
-                        data-tip={zh ? '回退此文件' : 'Revert This File'}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRollbackSingleFile(entry.item);
-                        }}
-                      >
-                        <UndoIcon size={11} />
-                      </button>
-                    )}
-                  </span>
-                  <span class="row-actions-compact">
-                    <CompactActionMenu items={compactItems} title={zh ? '更多操作' : 'More Actions'} />
-                  </span>
-                </span>
-              </div>
-            );
-          })
+          projectGroups.map(renderGroupSection)
         )}
 
         {otherProjectCount > 0 && (

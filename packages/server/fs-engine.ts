@@ -74,6 +74,8 @@ const IMAGE_MIME: Record<string, string> = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
 };
 
 export function isBinaryBuffer(buf: Buffer): boolean {

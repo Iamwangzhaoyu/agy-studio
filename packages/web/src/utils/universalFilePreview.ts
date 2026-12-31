@@ -71,6 +71,7 @@ export function detectFilePreviewCategory(fileName: string, mime?: string): File
 
 export function isUniversalBinaryExt(fileName: string): boolean {
   const cat = detectFilePreviewCategory(fileName);
+  // Images are handled by CodeEditor's CSP-safe data: URL image viewer (zoom/rotate/pan/checkerboard)
   return (
     cat === 'pdf' ||
     cat === 'audio' ||
@@ -80,9 +81,19 @@ export function isUniversalBinaryExt(fileName: string): boolean {
     cat === 'docx' ||
     cat === 'xlsx' ||
     cat === 'pptx' ||
-    cat === 'image' ||
     cat === 'binary'
   );
+}
+
+export function uint8ArrayToDataUrl(bytes: Uint8Array, mime: string): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...sub);
+  }
+  const safeMime = mime && mime.includes('/') ? mime : 'application/octet-stream';
+  return `data:${safeMime};base64,${btoa(binary)}`;
 }
 
 export function base64ToUint8Array(base64: string): Uint8Array {

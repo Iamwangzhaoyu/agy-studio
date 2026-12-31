@@ -807,7 +807,7 @@ export function FileTree({
 
     if (nodes.length === 0 && !creatingIn) {
       rows.push(
-        <div key={`__empty__:${parentDir}`} class="tree-empty-hint" style={{ paddingLeft: `${depth * 10 + 16}px` }}>
+        <div key={`__empty__:${parentDir}`} class="tree-empty-hint" style={{ paddingLeft: `${Math.min(depth * 10, 80) + 16}px` }}>
           (空目录)
         </div>,
       );
@@ -902,7 +902,7 @@ export function FileTree({
             else rowRefs.current.delete(node.absPath);
           }}
           class={`tree-row ${isSelected ? 'selected' : ''} ${isDrop ? 'drop-target' : ''}`}
-          style={{ paddingLeft: `${depth * 10 + 6}px` }}
+          style={{ paddingLeft: `${Math.min(depth * 10, 80) + 6}px` }}
           draggable
           onDragStart={(e) => {
             setInternalDragActive(true);

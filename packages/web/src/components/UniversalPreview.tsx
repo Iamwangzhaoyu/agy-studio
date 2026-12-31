@@ -13,6 +13,7 @@ import {
   parsePptxFromBytes,
   parseXlsxFromBytes,
   parseZipCentralDirectory,
+  uint8ArrayToDataUrl,
   type DocxParagraph,
   type FilePreviewCategory,
   type PptxSlideData,
@@ -77,6 +78,9 @@ export function UniversalPreview({
   const [fontFamilyName, setFontFamilyName] = useState<string | null>(null);
   const [fontSample, setFontSample] = useState('The quick brown fox jumps over the lazy dog. 0123456789 敏捷开发代码字体预览');
   const [imgZoom, setImgZoom] = useState(1);
+  const [imgRotate, setImgRotate] = useState(0);
+  const [imgChecker, setImgChecker] = useState(true);
+  const [imgLoadError, setImgLoadError] = useState<string | null>(null);
 
   const category = useMemo(
     () => externalFile?.category ?? detectFilePreviewCategory(meta.name, meta.mime),
@@ -158,7 +162,27 @@ export function UniversalPreview({
     };
   }, [bytes, category, meta.mime, externalFile?.objectUrl]);
 
-  const effectiveUrl = externalFile?.objectUrl || localObjectUrl;
+  // For images/SVG, prefer CSP-safe data: URL so strict Sidecar iframes that block blob: never break
+  const safeImageDataUrl = useMemo(() => {
+    if (!bytes || bytes.length === 0 || (category !== 'image' && category !== 'svg')) return null;
+    try {
+      const mime = meta.mime || (category === 'svg' ? 'image/svg+xml' : 'image/png');
+      return uint8ArrayToDataUrl(bytes, mime);
+    } catch {
+      return null;
+    }
+  }, [bytes, category, meta.mime]);
+
+  useEffect(() => {
+    setImgLoadError(null);
+    setImgRotate(0);
+    setImgZoom(1);
+  }, [absPath, externalFile]);
+
+  const effectiveUrl =
+    category === 'image' || category === 'svg'
+      ? safeImageDataUrl || externalFile?.objectUrl || localObjectUrl
+      : externalFile?.objectUrl || localObjectUrl;
 
   // Compute SHA-256 asynchronously for binary/hex info
   useEffect(() => {
@@ -354,14 +378,27 @@ export function UniversalPreview({
               <button class="btn btn-xs" onClick={() => setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}>−</button>
               <span class="muted small">{Math.round(imgZoom * 100)}%</span>
               <button class="btn btn-xs" onClick={() => setImgZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>+</button>
-              <button class="btn btn-xs" onClick={() => setImgZoom(1)}>100%</button>
+              <button class="btn btn-xs" onClick={() => { setImgZoom(1); setImgRotate(0); }}>100%</button>
+              <button class="btn btn-xs" onClick={() => setImgRotate((r) => (r + 90) % 360)}>90°</button>
+              <button class={`btn btn-xs ${imgChecker ? 'active' : ''}`} onClick={() => setImgChecker((v) => !v)}>背景网格</button>
             </div>
-            <div class="uprev-img-stage">
-              <img
-                src={effectiveUrl}
-                alt={meta.name}
-                style={{ transform: `scale(${imgZoom})`, transformOrigin: 'center center' }}
-              />
+            <div class={`uprev-img-stage ${imgChecker ? 'uprev-checker' : ''}`}>
+              {imgLoadError ? (
+                <div class="uprev-error">{imgLoadError}</div>
+              ) : (
+                <img
+                  src={effectiveUrl}
+                  alt={meta.name}
+                  onError={() => setImgLoadError(`无法解码图片：${meta.name} (${meta.mime || 'unknown'})`)}
+                  style={{
+                    maxWidth: '100%',
+                    maxHeight: '100%',
+                    objectFit: 'contain',
+                    transform: `scale(${imgZoom}) rotate(${imgRotate}deg)`,
+                    transformOrigin: 'center center',
+                  }}
+                />
+              )}
             </div>
           </div>
         ) : category === 'audio' && effectiveUrl ? (

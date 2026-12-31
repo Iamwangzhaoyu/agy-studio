@@ -54,10 +54,21 @@ interface Props {
   activeDiffAbsPath?: string;
   viewedPaths?: Set<string>;
   onChangeViewMode: (mode: ChangesViewMode) => void;
-  onOpenDiff: (file: GitChangedFile, diffMode: 'working' | 'staged' | 'branch', compareRef?: string) => void;
+  onOpenDiff: (
+    file: GitChangedFile,
+    diffMode: 'working' | 'staged' | 'branch',
+    compareRef?: string,
+    opts?: { preview?: boolean },
+  ) => void;
   onOpenSource?: (absPath: string, repoPath?: string, repoColor?: string) => void;
   onRevealInTree?: (absPath: string) => void;
-  onOpenCommitDiff?: (repoPath: string, commitHash: string, relPath: string, repoColor?: string) => void;
+  onOpenCommitDiff?: (
+    repoPath: string,
+    commitHash: string,
+    relPath: string,
+    repoColor?: string,
+    opts?: { preview?: boolean },
+  ) => void;
   onOpenMultiBuffer?: (mode: 'last-turn' | 'all-ai' | 'working') => void;
   onOpenWorktreeAsProject?: (dirPath: string) => void;
   onAttachPath: (absPath: string, isDir: boolean, label: string) => void;
@@ -934,13 +945,22 @@ export function SourceControl({
             f,
             section === 'staged' ? 'staged' : section === 'branch' ? 'branch' : 'working',
             section === 'branch' ? compareRef : undefined,
+            { preview: true },
+          )
+        }
+        onDblClick={() =>
+          onOpenDiff(
+            f,
+            section === 'staged' ? 'staged' : section === 'branch' ? 'branch' : 'working',
+            section === 'branch' ? compareRef : undefined,
+            { preview: false },
           )
         }
       >
         <FileIcon name={base} />
-        <span class="tree-row-label" data-tip={f.relPath}>
-          {base}
-          {viewMode !== 'tree' && dir && <span class="tree-row-sub">{dir}</span>}
+        <span class="tree-row-label file-label-pair" data-tip={f.relPath}>
+          <span class="file-label-name">{base}</span>
+          {viewMode !== 'tree' && dir && <span class="file-label-path">{dir}</span>}
         </span>
 
         <span class="tree-row-actions" onClick={(e) => e.stopPropagation()}>
@@ -1898,18 +1918,36 @@ export function SourceControl({
                                         </span>
                                       </div>
                                       {cFiles &&
-                                        cFiles.map((cf) => (
-                                          <div
-                                            key={`${c.hash}:${cf.relPath}`}
-                                            class="tree-row"
-                                            style={{ paddingLeft: '24px', fontSize: '11px' }}
-                                            onClick={() => onOpenCommitDiff?.(r.repo.path, c.hash, cf.relPath, r.repo.color)}
-                                          >
-                                            <FileIcon name={cf.relPath.split('/').pop() || cf.relPath} />
-                                            <span class="tree-row-label" data-tip={cf.relPath}>{cf.relPath}</span>
-                                            <span class={`git-badge ${cf.status}`}>{cf.status}</span>
-                                          </div>
-                                        ))}
+                                        cFiles.map((cf) => {
+                                          const cfBase = cf.relPath.split('/').pop() || cf.relPath;
+                                          const cfDir = cf.relPath.includes('/')
+                                            ? cf.relPath.slice(0, cf.relPath.lastIndexOf('/'))
+                                            : '';
+                                          return (
+                                            <div
+                                              key={`${c.hash}:${cf.relPath}`}
+                                              class="tree-row"
+                                              style={{ paddingLeft: '24px', fontSize: '11px' }}
+                                              onClick={() =>
+                                                onOpenCommitDiff?.(r.repo.path, c.hash, cf.relPath, r.repo.color, {
+                                                  preview: true,
+                                                })
+                                              }
+                                              onDblClick={() =>
+                                                onOpenCommitDiff?.(r.repo.path, c.hash, cf.relPath, r.repo.color, {
+                                                  preview: false,
+                                                })
+                                              }
+                                            >
+                                              <FileIcon name={cfBase} />
+                                              <span class="tree-row-label file-label-pair" data-tip={cf.relPath}>
+                                                <span class="file-label-name">{cfBase}</span>
+                                                {cfDir && <span class="file-label-path">{cfDir}</span>}
+                                              </span>
+                                              <span class={`git-badge ${cf.status}`}>{cf.status}</span>
+                                            </div>
+                                          );
+                                        })}
                                     </div>
                                   );
                                 });
@@ -2201,7 +2239,7 @@ export function SourceControl({
               onClick={() => {
                 const { file, section } = ctxMenu;
                 setCtxMenu(null);
-                onOpenDiff(file, section === 'staged' ? 'staged' : section === 'branch' ? 'branch' : 'working', section === 'branch' ? compareRef : undefined);
+                onOpenDiff(file, section === 'staged' ? 'staged' : section === 'branch' ? 'branch' : 'working', section === 'branch' ? compareRef : undefined, { preview: false });
               }}
             >
               打开 Diff 对比
