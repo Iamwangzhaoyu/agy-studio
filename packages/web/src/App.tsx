@@ -60,7 +60,6 @@ import {
   getActiveCrossDragEntries,
   isLeftEdgeDropOut,
   subscribeCrossDrag,
-  toFileUri,
   type CrossDragEntry,
 } from './utils/crossDrag';
 import { fmtShortcut, isMac } from './utils/platform';
@@ -2050,18 +2049,11 @@ export function App(): JSX.Element {
 
   const handleAttachPath = async (absPath: string, isDir: boolean, label: string) => {
     const cleanLabel = label || absPath.split(/[\\/]/).pop() || absPath;
+    const pillLabel = `${isDir ? '[目录] ' : ''}${cleanLabel}`;
     const text = isDir
       ? `Referenced Directory: ${absPath}\nPlease inspect files inside this directory as needed.`
       : `Referenced File: ${absPath}`;
-    const status = await bridge.attachContextPill(
-      `${isDir ? '[目录] ' : ''}${cleanLabel}`,
-      text,
-      {
-        uri: toFileUri(absPath),
-        pageTitle: cleanLabel,
-        selection: absPath,
-      },
-    );
+    const status = await bridge.attachContextPill(pillLabel, text);
     showToast(
       status === 'attached'
         ? `已挂入 Antigravity 对话：${cleanLabel}`
@@ -2078,18 +2070,11 @@ export function App(): JSX.Element {
       const name = entry.label || entry.absPath.split(/[\\/]/).pop() || entry.absPath;
       const lineRef =
         typeof entry.line === 'number' && entry.line > 0 ? `#L${Math.floor(entry.line)}` : '';
+      const pillLabel = `${entry.isDir ? '[目录] ' : ''}${name}${lineRef}`;
       const text = entry.isDir
         ? `Referenced Directory: ${entry.absPath}`
         : `Referenced File: ${entry.absPath}${lineRef}`;
-      const st = await bridge.attachContextPill(
-        `${entry.isDir ? '[目录] ' : ''}${name}${lineRef}`,
-        text,
-        {
-          uri: toFileUri(entry.absPath),
-          pageTitle: `${name}${lineRef}`,
-          selection: `${entry.absPath}${lineRef}`,
-        },
-      );
+      const st = await bridge.attachContextPill(pillLabel, text);
       if (st === 'attached') attachedCount++;
     }
     const firstName = valid[0].label || valid[0].absPath.split(/[\\/]/).pop() || valid[0].absPath;

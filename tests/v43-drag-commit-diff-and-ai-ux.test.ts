@@ -13,8 +13,10 @@ import {
   setCrossWindowFileDrag,
   subscribeCrossDrag,
 } from '../packages/web/src/utils/crossDrag.js';
+import { AgyBridge } from '../packages/web/src/api.js';
 import { resolveAiFileGitState } from '../packages/web/src/components/AiActivityPanel.js';
 import { filterLastTurnAiItems } from '../packages/web/src/components/MultiBufferDiff.js';
+import { inlineCommentsStore } from '../packages/web/src/utils/inlineComments.js';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const tmpDirs: string[] = [];
@@ -179,5 +181,147 @@ describe('v4.3 AI panel Git sync state, turn clustering & visual restraint check
     expect(cssSrc).toContain('.drag-to-chat-dock');
     expect(cssSrc).not.toContain('linear-gradient(180deg, #1b90ff 0%, #007aff 100%)');
     expect(cssSrc).not.toContain('linear-gradient(180deg, #30c858 0%, #248a3d 100%)');
+  });
+});
+
+describe('v4.3.1 Sidecar addArtifactComment URI contract & repeat-attach regression', () => {
+  type ArtifactCommentPayload = {
+    id: string;
+    uri: string;
+    comment: string;
+    selection?: string;
+    pageTitle?: string;
+  };
+
+  async function withMockSidecarWindow(
+    fn: (ctx: {
+      bridge: AgyBridge;
+      added: ArtifactCommentPayload[];
+      replaced: ArtifactCommentPayload[];
+      removed: string[];
+      callOrder: string[];
+    }) => Promise<void>,
+  ): Promise<void> {
+    const added: ArtifactCommentPayload[] = [];
+    const replaced: ArtifactCommentPayload[] = [];
+    const removed: string[] = [];
+    const callOrder: string[] = [];
+
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+    (globalThis as unknown as { window: unknown }).window = {
+      __AGY_SIDECAR_MODE__: true,
+      sidecar: {
+        ui: {
+          addArtifactComment: async (payload: ArtifactCommentPayload) => {
+            added.push(payload);
+            callOrder.push(`add:${payload.id}`);
+          },
+          replaceArtifactComment: async (payload: ArtifactCommentPayload) => {
+            replaced.push(payload);
+            callOrder.push(`replace:${payload.id}`);
+          },
+          removeArtifactComment: async (id: string) => {
+            removed.push(id);
+            callOrder.push(`remove:${id}`);
+          },
+        },
+      },
+    };
+
+    const testBridge = new AgyBridge();
+    (testBridge as unknown as { mode: string }).mode = 'sidecar';
+
+    try {
+      await fn({ bridge: testBridge, added, replaced, removed, callOrder });
+    } finally {
+      inlineCommentsStore.clear();
+      if (prevWindow === undefined) {
+        delete (globalThis as unknown as { window?: unknown }).window;
+      } else {
+        (globalThis as unknown as { window: unknown }).window = prevWindow;
+      }
+    }
+  }
+
+  it('forces agy-studio://context/ URI, AGY Studio pageTitle, and rejects file:// URI in attachContextPill', async () => {
+    await withMockSidecarWindow(async ({ bridge, added }) => {
+      const st1 = await bridge.attachContextPill('a.ts', 'Referenced File: /Users/dev/a.ts');
+      expect(st1).toBe('attached');
+      expect(added).toHaveLength(1);
+      expect(added[0].uri.startsWith('agy-studio://context/')).toBe(true);
+      expect(added[0].uri.startsWith('file://')).toBe(false);
+      expect(added[0].pageTitle).toBe('AGY Studio');
+      expect(added[0].selection).toBe('a.ts');
+      expect(added[0].comment).toContain('/Users/dev/a.ts');
+
+      const st2 = await bridge.attachContextPill('b.ts', 'Referenced File: /Users/dev/b.ts', {
+        uri: 'file:///Users/dev/b.ts',
+      });
+      expect(st2).toBe('attached');
+      expect(added).toHaveLength(2);
+      expect(added[1].uri.startsWith('agy-studio://context/')).toBe(true);
+      expect(added[1].uri.startsWith('file://')).toBe(false);
+      expect(added[1].pageTitle).toBe('AGY Studio');
+      expect(added[1].selection).toBe('b.ts');
+      expect(added[1].comment).toContain('/Users/dev/b.ts');
+    });
+  });
+
+  it('generates a fresh id and removes the previous id when attaching the same label twice', async () => {
+    await withMockSidecarWindow(async ({ bridge, added, removed, callOrder }) => {
+      await bridge.attachContextPill('App.tsx', 'Referenced File: /repo/App.tsx');
+      await bridge.attachContextPill('App.tsx', 'Referenced File: /repo/App.tsx');
+
+      expect(added).toHaveLength(2);
+      expect(added[1].id).not.toBe(added[0].id);
+      expect(removed).toEqual([added[0].id]);
+      expect(callOrder).toEqual([
+        `add:${added[0].id}`,
+        `remove:${added[0].id}`,
+        `add:${added[1].id}`,
+      ]);
+    });
+  });
+
+  it('uses agy-studio://comment/ URI and AGY Studio pageTitle for addInlineReviewComment and replaceInlineReviewComment', async () => {
+    await withMockSidecarWindow(async ({ bridge, added, replaced }) => {
+      const { comment, status } = await bridge.addInlineReviewComment({
+        absPath: '/repo/src/App.tsx',
+        relPath: 'src/App.tsx',
+        startLine: 10,
+        endLine: 20,
+        selectionText: 'const x = 1;',
+        comment: '请补充空值保护',
+      });
+      expect(status).toBe('attached');
+      expect(added).toHaveLength(1);
+      expect(added[0].uri.startsWith('agy-studio://comment/')).toBe(true);
+      expect(added[0].uri.startsWith('file://')).toBe(false);
+      expect(added[0].pageTitle).toBe('AGY Studio');
+      expect(added[0].selection).toBe('src/App.tsx#L10-20');
+      expect(added[0].comment).toContain('src/App.tsx#L10-20');
+      expect(added[0].comment).toContain('/repo/src/App.tsx');
+      expect(added[0].comment).toContain('请补充空值保护');
+
+      const repStatus = await bridge.replaceInlineReviewComment(comment.id, '改用 optional chaining');
+      expect(repStatus).toBe('attached');
+      expect(replaced).toHaveLength(1);
+      expect(replaced[0].uri.startsWith('agy-studio://comment/')).toBe(true);
+      expect(replaced[0].uri.startsWith('file://')).toBe(false);
+      expect(replaced[0].pageTitle).toBe('AGY Studio');
+      expect(replaced[0].selection).toBe('src/App.tsx#L10-20');
+      expect(replaced[0].comment).toContain('改用 optional chaining');
+    });
+  });
+
+  it('ensures App.tsx handleAttachPath and handleAttachEntriesToChat no longer pass toFileUri to attachContextPill', () => {
+    const appSrc = fs.readFileSync(path.join(ROOT_DIR, 'packages/web/src/App.tsx'), 'utf8');
+    const startIdx = appSrc.indexOf('const handleAttachPath =');
+    const endIdx = appSrc.indexOf('attachEntriesRef.current = handleAttachEntriesToChat;');
+    expect(startIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const block = appSrc.slice(startIdx, endIdx);
+    expect(block).toContain('bridge.attachContextPill(pillLabel, text)');
+    expect(block).not.toContain('toFileUri');
   });
 });

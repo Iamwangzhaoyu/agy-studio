@@ -3,7 +3,6 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import type { OpenToolResult } from '@shared/types';
-import { toFileUri } from './utils/crossDrag';
 import {
   createInlineCommentId,
   inlineCommentsStore,
@@ -181,7 +180,7 @@ export function isImeComposing(
   );
 }
 
-class AgyBridge {
+export class AgyBridge {
   private app: App | null = null;
   private mode: 'sidecar' | 'mcp' | 'none' = 'none';
   private connected = false;
@@ -630,12 +629,16 @@ class AgyBridge {
     const combined = this.contextPills.map((p) => p.text).join('\n\n');
     if (this.mode === 'sidecar' && window.sidecar?.ui?.addArtifactComment && latestPill) {
       try {
+        const safeUri =
+          latestPill.uri && latestPill.uri.startsWith('agy-studio://')
+            ? latestPill.uri
+            : `agy-studio://context/${encodeURIComponent(latestPill.id)}`;
         await window.sidecar.ui.addArtifactComment({
           id: latestPill.id,
-          uri: latestPill.uri || `agy-studio://context/${encodeURIComponent(latestPill.id)}`,
+          uri: safeUri,
           comment: latestPill.text,
           selection: latestPill.selection || latestPill.label,
-          pageTitle: latestPill.pageTitle || latestPill.label || 'AGY Studio',
+          pageTitle: latestPill.pageTitle || 'AGY Studio',
         });
         return 'attached';
       } catch {
@@ -666,19 +669,26 @@ class AgyBridge {
     opts?: { uri?: string; pageTitle?: string; selection?: string },
   ): Promise<'attached' | 'copied'> {
     const idx = this.contextPills.findIndex((p) => p.label === label);
-    let item: {
+    const nextId = `agy_pill_${++this.pillSeq}_${Date.now()}`;
+    const item: {
       id: string;
       label: string;
       text: string;
       uri?: string;
       pageTitle?: string;
       selection?: string;
-    };
+    } = { id: nextId, label, text, ...opts };
     if (idx >= 0) {
-      item = { ...this.contextPills[idx], label, text, ...opts };
+      const prev = this.contextPills[idx];
+      if (this.mode === 'sidecar' && window.sidecar?.ui?.removeArtifactComment) {
+        try {
+          await window.sidecar.ui.removeArtifactComment(prev.id);
+        } catch {
+          // ignore
+        }
+      }
       this.contextPills[idx] = item;
     } else {
-      item = { id: `agy_pill_${++this.pillSeq}_${Date.now()}`, label, text, ...opts };
       this.contextPills.push(item);
     }
     if (this.contextPills.length > 12) this.contextPills.shift();
@@ -816,7 +826,7 @@ class AgyBridge {
     id?: string;
   }): Promise<{ comment: InlineReviewComment; status: 'attached' | 'copied' }> {
     const id = input.id || createInlineCommentId();
-    const uri = toFileUri(input.absPath);
+    const uri = `agy-studio://comment/${encodeURIComponent(id)}`;
     const lineRange =
       input.endLine > input.startLine ? `L${input.startLine}-${input.endLine}` : `L${input.startLine}`;
     const selectionLabel = `${input.relPath}#${lineRange}`;
@@ -838,9 +848,9 @@ class AgyBridge {
         await window.sidecar.ui.addArtifactComment({
           id,
           uri,
-          comment: trimmedComment,
+          comment: `${selectionLabel} (${input.absPath})\n${trimmedComment}`,
           selection: selectionLabel,
-          pageTitle: `AGY Studio · ${input.relPath}`,
+          pageTitle: 'AGY Studio',
         });
         return { comment: record, status: 'attached' };
       } catch {
@@ -863,12 +873,13 @@ class AgyBridge {
     const trimmed = newComment.trim();
     const updated = inlineCommentsStore.update(id, { text: trimmed });
     if (!updated) return 'copied';
-    const uri = toFileUri(updated.absPath);
+    const uri = `agy-studio://comment/${encodeURIComponent(updated.id)}`;
     const lineRange =
       updated.endLine > updated.startLine
         ? `L${updated.startLine}-${updated.endLine}`
         : `L${updated.startLine}`;
-    const selectionLabel = `${updated.relPath}#${lineRange}`;
+    const selectionLabel = `${updated.relPath || updated.absPath}#${lineRange}`;
+    const formattedComment = `${selectionLabel} (${updated.absPath})\n${trimmed}`;
 
     if (this.mode === 'sidecar' && window.sidecar?.ui) {
       try {
@@ -876,9 +887,9 @@ class AgyBridge {
           await window.sidecar.ui.replaceArtifactComment({
             id: updated.id,
             uri,
-            comment: trimmed,
+            comment: formattedComment,
             selection: selectionLabel,
-            pageTitle: `AGY Studio · ${updated.relPath}`,
+            pageTitle: 'AGY Studio',
           });
           return 'attached';
         }
@@ -887,9 +898,9 @@ class AgyBridge {
           await window.sidecar.ui.addArtifactComment({
             id: updated.id,
             uri,
-            comment: trimmed,
+            comment: formattedComment,
             selection: selectionLabel,
-            pageTitle: `AGY Studio · ${updated.relPath}`,
+            pageTitle: 'AGY Studio',
           });
           return 'attached';
         }
