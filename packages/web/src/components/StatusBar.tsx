@@ -2,7 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import type { JSX } from 'preact';
 import type { AgentActivityItem, ProjectScriptItem, RepoInfo } from '@shared/types';
 import { fmtShortcut } from '../utils/platform';
-import { estimateTokens, formatTokenCount } from '../utils/tokenEstimate';
+import { CONTEXT_WINDOW_TOKENS, computeTokenBudget, estimateTokens, formatBudgetLabel, formatTokenCount } from '../utils/tokenEstimate';
 import { ChevronIcon, GitBranchIcon, ListIcon, SparklesIcon, XIcon } from './Icons';
 
 export interface EditorCursorState {
@@ -208,23 +208,40 @@ export function StatusBar({
             <span>{warningCount}</span>
           </span>
         )}
-        <span
-          class={`status-btn status-cart-btn ${contextPills.length > 0 ? 'active-pill' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            setMetaOpen(false);
-            if (onOpenContextCart) onOpenContextCart();
-            else setPillsOpen((v) => !v);
-          }}
-          data-tip="打开智能上下文装配篮（打包代码片段 + Diff + Problems + 终端报错发给 Antigravity）"
-        >
-          <ListIcon size={11} />
-          <span>
-            {contextPills.length > 0
-              ? `${contextPills.length} 上下文 · ${formatTokenCount(contextPills.reduce((s, p) => s + estimateTokens(p.text), 0))}`
-              : '上下文篮'}
-          </span>
-        </span>
+        {(() => {
+          const cartTokens = contextPills.reduce((s, p) => s + estimateTokens(p.text), 0);
+          const budget = computeTokenBudget(cartTokens, CONTEXT_WINDOW_TOKENS);
+          const tip = contextPills.length > 0
+            ? `上下文篮：${formatBudgetLabel(cartTokens, CONTEXT_WINDOW_TOKENS, true)}（占比 ${budget.pct.toFixed(1)}%）· 点击打开装配篮`
+            : '打开智能上下文装配篮（打包代码片段 + Diff + Problems + 终端报错发给 Antigravity）';
+          return (
+            <span
+              class={`status-btn status-cart-btn ${contextPills.length > 0 ? 'active-pill' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setMetaOpen(false);
+                if (onOpenContextCart) onOpenContextCart();
+                else setPillsOpen((v) => !v);
+              }}
+              data-tip={tip}
+            >
+              <ListIcon size={11} />
+              <span>
+                {contextPills.length > 0
+                  ? `${contextPills.length} 上下文 · ${formatTokenCount(cartTokens)}`
+                  : '上下文篮'}
+              </span>
+              {contextPills.length > 0 && (
+                <span class="status-cart-budget-track" aria-hidden="true">
+                  <span
+                    class={`status-cart-budget-fill ${budget.warning ? 'warn' : ''}`}
+                    style={{ width: `${Math.min(100, Math.max(budget.pct, 4))}%` }}
+                  />
+                </span>
+              )}
+            </span>
+          );
+        })()}
         {onToggleFocusSync && (
           <button
             type="button"

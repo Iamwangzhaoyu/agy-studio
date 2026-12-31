@@ -54,6 +54,8 @@ interface Props {
   isViewed?: boolean;
   viewedCount?: number;
   onToggleViewed?: () => void;
+  zenReview?: boolean;
+  onToggleZenReview?: () => void;
   onAskAi?: (prompt: string) => void;
   isDark: boolean;
   settings: EditorFeatureSettings;
@@ -275,6 +277,8 @@ export function DiffEditor({
   isViewed = false,
   viewedCount,
   onToggleViewed,
+  zenReview = false,
+  onToggleZenReview,
   onAskAi,
   isDark,
   settings,
@@ -1484,6 +1488,32 @@ export function DiffEditor({
               </button>
             </>
           )}
+          {onToggleZenReview && (
+            <button
+              type="button"
+              class={`icon-btn zen-review-toggle-btn ${zenReview ? 'active' : ''}`}
+              data-tip={zenReview ? '退出专注审阅 (⌘⇧Z)' : '专注审阅：收起侧栏与终端 (⌘⇧Z)'}
+              onClick={onToggleZenReview}
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                {zenReview ? (
+                  <>
+                    <path d="M6 2.5v3.5H2.5" />
+                    <path d="M10 2.5v3.5h3.5" />
+                    <path d="M6 13.5V10H2.5" />
+                    <path d="M10 13.5V10h3.5" />
+                  </>
+                ) : (
+                  <>
+                    <path d="M2.5 6V2.5H6" />
+                    <path d="M13.5 6V2.5H10" />
+                    <path d="M2.5 10v3.5H6" />
+                    <path d="M13.5 10v3.5H10" />
+                  </>
+                )}
+              </svg>
+            </button>
+          )}
           <button
             class={`icon-btn ${moreMenuPos ? 'active' : ''}`}
             data-tip="更多 Diff 选项（折叠未改行 / 忽略空白 / 新对话 Review / 打开源文件）"
@@ -1959,6 +1989,20 @@ export function DiffEditor({
               <CommentBubbleIcon size={12} />
               <span>添加行内评审批注 (⌘⇧M)</span>
             </button>
+            {onToggleZenReview && (
+              <button
+                class="context-menu-item"
+                onClick={() => {
+                  setMoreMenuPos(null);
+                  onToggleZenReview();
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10" />
+                </svg>
+                <span>{zenReview ? '退出专注审阅 (⌘⇧Z)' : '专注审阅 (⌘⇧Z)'}</span>
+              </button>
+            )}
             <div class="context-menu-sep" />
             {mode === 'working' ? (
               <>

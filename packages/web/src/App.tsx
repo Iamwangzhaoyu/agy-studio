@@ -29,7 +29,9 @@ import {
 } from './components/BottomPanelTabs';
 import { CodeEditor } from './components/CodeEditor';
 import { ConfirmDialog, type ConfirmDialogRequest } from './components/ConfirmDialog';
-import { ContextCartDrawer } from './components/ContextCartDrawer';
+import { ContextCartDrawer, detectCartItemFilePath } from './components/ContextCartDrawer';
+import { formatBatchReviewPrompt, inlineCommentsStore, type InlineReviewComment } from './utils/inlineComments';
+import { extractCompactSignaturesFromSource } from './utils/tokenEstimate';
 import { DiffEditor } from './components/DiffEditor';
 import { EditorTabs, type OpenEditorTab } from './components/EditorTabs';
 import { EmptyWorkspaceDashboard } from './components/EmptyWorkspaceDashboard';
@@ -204,7 +206,10 @@ export function App(): JSX.Element {
   const [quickOpenPrefix, setQuickOpenPrefix] = useState('');
   const [aiItems, setAiItems] = useState<import('@shared/types').AgentActivityItem[]>([]);
   const [followAi, setFollowAi] = useState(false);
-  const [contextPills, setContextPills] = useState<Array<{ label: string; text: string }>>([]);
+  const [contextPills, setContextPills] = useState<Array<{ label: string; text: string; mode?: 'full' | 'signatures'; absPath?: string }>>([]);
+  const [pendingReviewComments, setPendingReviewComments] = useState<InlineReviewComment[]>(() => inlineCommentsStore.getPending());
+  const [zenReview, setZenReview] = useState(false);
+  const zenPrevLayoutRef = useRef<{ sidebarCollapsed: boolean; terminalOpen: boolean } | null>(null);
   const [contextCartOpen, setContextCartOpen] = useState(false);
   const [terminalLatestError, setTerminalLatestError] = useState<{ label: string; text: string } | null>(null);
   const [focusSyncEnabled, setFocusSyncEnabled] = useState(true);
@@ -2447,6 +2452,47 @@ export function App(): JSX.Element {
 
   // v5.0 Context Cart bidirectional sync from Sidecar host removals / bridge mutations
   useEffect(() => bridge.onContextPillsChange((pills) => setContextPills(pills)), []);
+  useEffect(() => inlineCommentsStore.subscribe(() => setPendingReviewComments(inlineCommentsStore.getPending())), []);
+
+  const toggleZenReview = () => {
+    setZenReview((prev) => {
+      const next = !prev;
+      if (next) {
+        zenPrevLayoutRef.current = { sidebarCollapsed, terminalOpen };
+        setSidebarCollapsed(true);
+        setTerminalOpen(false);
+      } else {
+        const saved = zenPrevLayoutRef.current;
+        if (saved) {
+          setSidebarCollapsed(saved.sidebarCollapsed);
+          setTerminalOpen(saved.terminalOpen);
+        }
+        zenPrevLayoutRef.current = null;
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const onZenKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey) return;
+      if (e.key.toLowerCase() !== 'z') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable ||
+          Boolean(target.closest('.cm-editor, .xterm')))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      toggleZenReview();
+    };
+    window.addEventListener('keydown', onZenKey);
+    return () => window.removeEventListener('keydown', onZenKey);
+  }, [sidebarCollapsed, terminalOpen]);
 
   // v4.0 Active Focus Sync (400ms debounced sync to shared active-focus.json for get_agy_studio_context)
   useEffect(() => {
@@ -3155,6 +3201,8 @@ export function App(): JSX.Element {
               aiItems={aiItems}
               initialMode={activeTab.multiBufferMode || 'working'}
               viewedPaths={viewedPaths}
+              zenReview={zenReview}
+              onToggleZenReview={toggleZenReview}
               onToggleViewed={(absPath) =>
                 setViewedPaths((prev) => {
                   const next = new Set(prev);
@@ -3459,6 +3507,8 @@ export function App(): JSX.Element {
                   isViewed={viewedPaths.has(activeTab.absPath)}
                   viewedCount={viewedPaths.size}
                   onToggleViewed={() => toggleViewedPath(activeTab.absPath)}
+                  zenReview={zenReview}
+                  onToggleZenReview={toggleZenReview}
                   onAskAi={(prompt) => void handleAskAiPrompt(prompt)}
                   onRequestConfirm={setConfirmRequest}
                   onToast={showToast}
@@ -4185,6 +4235,20 @@ export function App(): JSX.Element {
                     }
                     lspErrors={aiLspErrors}
                     redoToken={lastTurnRedoToken}
+                    pendingReviewCount={pendingReviewComments.length}
+                    onSubmitBatchReview={async () => {
+                      const pending = inlineCommentsStore.getPending();
+                      if (pending.length === 0) return;
+                      const prompt = formatBatchReviewPrompt(pending, persisted.protectedPaths ?? []);
+                      if (!prompt) return;
+                      try {
+                        await bridge.sendMessageToAI(prompt, false);
+                        inlineCommentsStore.markSubmitted(pending.map((c) => c.id));
+                        showToast(`已打包发送 ${pending.length} 条审阅批注给当前对话`, 'success');
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : String(err), 'error');
+                      }
+                    }}
                     onAcceptAll={() => {
                       setViewedPaths((prev) => {
                         const next = new Set(prev);
@@ -5112,8 +5176,52 @@ export function App(): JSX.Element {
           void bridge.clearContextPills();
           setContextPills([]);
         }}
-        onSendCombined={async (prompt) => {
-          await handleAskAiPrompt(prompt);
+        onToggleItemMode={async (item, mode) => {
+          const raw = bridge.getContextPillRaw(item.label);
+          const fullText = raw?.fullText || item.text;
+          if (mode === 'full') {
+            await bridge.updateContextPillContent(item.label, {
+              text: fullText,
+              mode: 'full',
+            });
+            setContextPills(bridge.getContextPills());
+            return;
+          }
+          let sigText = raw?.signatureText;
+          if (!sigText) {
+            const absPath = raw?.absPath || detectCartItemFilePath(item);
+            if (absPath) {
+              try {
+                const res = await bridge.callTool<{ summary?: string }>('agy_extract_type_context', { absPath });
+                if (res?.summary && res.summary.trim().length > 0) {
+                  sigText = res.summary.trim();
+                }
+              } catch {
+                // fallback to local compact signature extractor
+              }
+            }
+            if (!sigText) {
+              sigText = extractCompactSignaturesFromSource(fullText);
+            }
+          }
+          await bridge.updateContextPillContent(item.label, {
+            text: sigText,
+            mode: 'signatures',
+            signatureText: sigText,
+          });
+          setContextPills(bridge.getContextPills());
+        }}
+        onSendCombined={async (prompt, clearAfterSend) => {
+          try {
+            await bridge.sendMessageToAI(prompt, false);
+            if (clearAfterSend) {
+              await bridge.clearContextPills();
+              setContextPills([]);
+            }
+            showToast(`已携带 ${contextPills.length} 项上下文发送给当前对话`, 'success');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err), 'error');
+          }
         }}
         onClose={() => setContextCartOpen(false)}
       />

@@ -3,12 +3,33 @@ import { createPortal } from 'preact/compat';
 import type { JSX } from 'preact';
 import type { Locale } from '@shared/types';
 import { isImeComposing } from '../api';
-import { estimateTokens, formatTokenCount } from '../utils/tokenEstimate';
+import {
+  CONTEXT_WINDOW_TOKENS,
+  computeTokenBudget,
+  estimateTokens,
+  formatBudgetLabel,
+  formatTokenCount,
+} from '../utils/tokenEstimate';
 import { SparklesIcon, XIcon } from './Icons';
 
 export interface ContextCartItem {
   label: string;
   text: string;
+  mode?: 'full' | 'signatures';
+  absPath?: string;
+}
+
+const CODE_FILE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|py|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php)$/i;
+
+export function detectCartItemFilePath(item: ContextCartItem): string | null {
+  if (item.absPath && CODE_FILE_EXT_RE.test(item.absPath)) return item.absPath;
+  const refMatch = item.text.match(/Referenced File:\s*([^\r\n]+)/);
+  if (refMatch && CODE_FILE_EXT_RE.test(refMatch[1].trim())) return refMatch[1].trim();
+  const parenMatch = item.text.match(/\((\/[^\s()]+)\)/);
+  if (parenMatch && CODE_FILE_EXT_RE.test(parenMatch[1].trim())) return parenMatch[1].trim();
+  const labelMatch = item.label.match(/^(?:File:\s*)?([^\s()]+)$/);
+  if (labelMatch && CODE_FILE_EXT_RE.test(labelMatch[1].trim())) return labelMatch[1].trim();
+  return null;
 }
 
 interface Props {
@@ -25,9 +46,10 @@ interface Props {
   onExtractTypes?: () => Promise<void>;
   onBuildCrossRepoLink?: () => Promise<void>;
   onStartSessionHandoff?: () => Promise<void>;
+  onToggleItemMode?: (item: ContextCartItem, targetMode: 'full' | 'signatures') => Promise<void>;
   onRemoveItem: (label: string) => void;
   onClearAll: () => void;
-  onSendCombined: (prompt: string) => Promise<void>;
+  onSendCombined: (prompt: string, clearAfterSend: boolean) => Promise<void>;
   onClose: () => void;
 }
 
@@ -76,6 +98,7 @@ export function ContextCartDrawer({
   onExtractTypes,
   onBuildCrossRepoLink,
   onStartSessionHandoff,
+  onToggleItemMode,
   onRemoveItem,
   onClearAll,
   onSendCombined,
@@ -85,6 +108,8 @@ export function ContextCartDrawer({
   const [disabledSet, setDisabledSet] = useState<Set<string>>(new Set());
   const [intentId, setIntentId] = useState<string>('fix');
   const [customNote, setCustomNote] = useState('');
+  const [clearAfterSend, setClearAfterSend] = useState(true);
+  const [switchingLabel, setSwitchingLabel] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
 
   useEffect(() => {
@@ -104,6 +129,7 @@ export function ContextCartDrawer({
 
   const activeItems = items.filter((it) => !disabledSet.has(it.label));
   const estTokens = activeItems.reduce((sum, it) => sum + estimateTokens(it.text), 0);
+  const budget = computeTokenBudget(estTokens, CONTEXT_WINDOW_TOKENS);
 
   const toggleItem = (label: string) => {
     setDisabledSet((prev) => {
@@ -112,6 +138,17 @@ export function ContextCartDrawer({
       else next.add(label);
       return next;
     });
+  };
+
+  const handleSwitchMode = async (item: ContextCartItem, targetMode: 'full' | 'signatures') => {
+    if (!onToggleItemMode || switchingLabel === item.label) return;
+    if ((item.mode ?? 'full') === targetMode) return;
+    setSwitchingLabel(item.label);
+    try {
+      await onToggleItemMode(item, targetMode);
+    } finally {
+      setSwitchingLabel(null);
+    }
   };
 
   const handleSend = async () => {
@@ -124,9 +161,11 @@ export function ContextCartDrawer({
         : tpl
           ? (zh ? tpl.prefixZh : tpl.prefixEn)
           : '';
-      const body = activeItems.map((it) => `### ${it.label}\n${it.text}`).join('\n\n---\n\n');
+      const body = activeItems
+        .map((it) => `### ${it.label}${it.mode === 'signatures' ? ' [仅类型签名]' : ''}\n${it.text}`)
+        .join('\n\n---\n\n');
       const combined = [head, body].filter(Boolean).join('\n\n');
-      await onSendCombined(combined);
+      await onSendCombined(combined, clearAfterSend);
       setCustomNote('');
       onClose();
     } finally {
@@ -145,6 +184,21 @@ export function ContextCartDrawer({
           <button type="button" class="icon-btn" onClick={onClose}>
             <XIcon size={13} />
           </button>
+        </div>
+
+        <div class="cart-budget-bar">
+          <div class="cart-budget-meta">
+            <span>{formatBudgetLabel(estTokens, CONTEXT_WINDOW_TOKENS, zh)}</span>
+            <span class={budget.warning ? 'cart-budget-pct warn' : 'cart-budget-pct'}>
+              {budget.pct.toFixed(1)}%
+            </span>
+          </div>
+          <div class="cart-budget-track">
+            <div
+              class={`cart-budget-fill ${budget.warning ? 'warn' : ''}`}
+              style={{ width: `${Math.min(100, estTokens > 0 ? Math.max(budget.pct, 1.5) : 0)}%` }}
+            />
+          </div>
         </div>
 
         <div class="cart-quick-sources">
@@ -220,6 +274,10 @@ export function ContextCartDrawer({
               const checked = !disabledSet.has(it.label);
               const lines = it.text ? it.text.split('\n').length : 0;
               const tok = estimateTokens(it.text);
+              const itemPct = estTokens > 0 && checked ? Math.round((tok / estTokens) * 100) : 0;
+              const filePath = detectCartItemFilePath(it);
+              const mode = it.mode ?? 'full';
+              const busySwitch = switchingLabel === it.label;
               return (
                 <div key={it.label} class={`cart-item ${checked ? '' : 'muted'}`}>
                   <input
@@ -230,9 +288,30 @@ export function ContextCartDrawer({
                   <div class="cart-item-info">
                     <div class="cart-item-label" title={it.label}>{it.label}</div>
                     <div class="cart-item-meta">
-                      {lines} {zh ? '行' : 'lines'} · ~{tok} tok
+                      {lines} {zh ? '行' : 'lines'} · {formatTokenCount(tok)}
+                      {checked && estTokens > 0 ? ` · ${itemPct}%` : ''}
                     </div>
                   </div>
+                  {filePath && onToggleItemMode && (
+                    <div class="cart-mode-toggle" role="group" aria-label={zh ? '上下文压缩模式' : 'Context mode'}>
+                      <button
+                        type="button"
+                        class={`cart-mode-btn ${mode === 'full' ? 'active' : ''}`}
+                        disabled={busySwitch}
+                        onClick={() => void handleSwitchMode(it, 'full')}
+                      >
+                        {zh ? '全文' : 'Full'}
+                      </button>
+                      <button
+                        type="button"
+                        class={`cart-mode-btn ${mode === 'signatures' ? 'active' : ''}`}
+                        disabled={busySwitch}
+                        onClick={() => void handleSwitchMode(it, 'signatures')}
+                      >
+                        {busySwitch ? '...' : zh ? '仅签名' : 'Sigs'}
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     class="tab-icon-btn"
@@ -264,15 +343,25 @@ export function ContextCartDrawer({
             class="commit-textarea"
             rows={3}
             value={customNote}
-            placeholder={zh ? '可选：补充你的具体要求（留空则自动使用上方模板指令）...' : 'Optional custom prompt (defaults to selected template)...'}
+            placeholder={zh ? '选填指令（留空自动使用上方模板），直发当前 Antigravity 对话...' : 'Optional instruction (defaults to selected template)...'}
             onInput={(e) => setCustomNote((e.target as HTMLTextAreaElement).value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
           />
           <div class="cart-footer">
-            <span class="cart-token-est">
-              {zh
-                ? `已选 ${activeItems.length}/${items.length} 项 · ${formatTokenCount(estTokens)}`
-                : `${activeItems.length}/${items.length} selected · ${formatTokenCount(estTokens)}`}
-            </span>
+            <label class="cart-clear-opt">
+              <input
+                type="checkbox"
+                checked={clearAfterSend}
+                onChange={(e) => setClearAfterSend((e.target as HTMLInputElement).checked)}
+              />
+              <span>{zh ? '发后清空篮子' : 'Clear after send'}</span>
+            </label>
             <div style={{ display: 'flex', gap: '6px' }}>
               {items.length > 0 && (
                 <button type="button" class="btn-secondary" style={{ height: '28px' }} onClick={onClearAll}>
@@ -287,7 +376,19 @@ export function ContextCartDrawer({
                 onClick={() => void handleSend()}
               >
                 <SparklesIcon size={12} />
-                <span>{sending ? (zh ? '发送中...' : 'Sending...') : (zh ? '打包发送给 Antigravity' : 'Send to Antigravity')}</span>
+                <span>
+                  {sending
+                    ? zh
+                      ? '发送中...'
+                      : 'Sending...'
+                    : activeItems.length > 0
+                      ? zh
+                        ? `带以上 ${activeItems.length} 项发给当前对话`
+                        : `Send ${activeItems.length} item(s) to Chat`
+                      : zh
+                        ? '发给当前对话'
+                        : 'Send to Chat'}
+                </span>
               </button>
             </div>
           </div>

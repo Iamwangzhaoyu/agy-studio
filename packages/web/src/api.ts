@@ -616,17 +616,98 @@ export class AgyBridge {
     uri?: string;
     pageTitle?: string;
     selection?: string;
+    mode?: 'full' | 'signatures';
+    absPath?: string;
+    fullText?: string;
+    signatureText?: string;
   }> = [];
   private pillSeq = 0;
-  private contextPillListeners = new Set<(pills: Array<{ label: string; text: string }>) => void>();
+  private contextPillListeners = new Set<
+    (pills: Array<{ label: string; text: string; mode?: 'full' | 'signatures'; absPath?: string }>) => void
+  >();
 
-  getContextPills(): Array<{ label: string; text: string }> {
-    return this.contextPills.map(({ label, text }) => ({ label, text }));
+  getContextPills(): Array<{ label: string; text: string; mode?: 'full' | 'signatures'; absPath?: string }> {
+    return this.contextPills.map(({ label, text, mode, absPath }) => ({
+      label,
+      text,
+      ...(mode ? { mode } : {}),
+      ...(absPath ? { absPath } : {}),
+    }));
   }
 
-  onContextPillsChange(cb: (pills: Array<{ label: string; text: string }>) => void): () => void {
+  onContextPillsChange(
+    cb: (pills: Array<{ label: string; text: string; mode?: 'full' | 'signatures'; absPath?: string }>) => void,
+  ): () => void {
     this.contextPillListeners.add(cb);
     return () => { this.contextPillListeners.delete(cb); };
+  }
+
+  async updateContextPillContent(
+    label: string,
+    patch: {
+      text: string;
+      mode: 'full' | 'signatures';
+      absPath?: string;
+      fullText?: string;
+      signatureText?: string;
+    },
+  ): Promise<void> {
+    const idx = this.contextPills.findIndex((p) => p.label === label);
+    if (idx < 0) return;
+    const prev = this.contextPills[idx];
+    const updated = {
+      ...prev,
+      text: patch.text,
+      mode: patch.mode,
+      absPath: patch.absPath ?? prev.absPath,
+      fullText: patch.fullText ?? prev.fullText ?? (prev.mode !== 'signatures' ? prev.text : undefined),
+      signatureText: patch.signatureText ?? prev.signatureText,
+    };
+    this.contextPills[idx] = updated;
+    this.emitContextPills();
+    if (this.mode === 'sidecar' && window.sidecar?.ui?.replaceArtifactComment) {
+      try {
+        const safeUri =
+          updated.uri && updated.uri.startsWith('agy-studio://')
+            ? updated.uri
+            : `agy-studio://context/${encodeURIComponent(updated.id)}`;
+        await window.sidecar.ui.replaceArtifactComment({
+          id: updated.id,
+          uri: safeUri,
+          comment: updated.text,
+          selection: updated.selection || updated.label,
+          pageTitle: updated.pageTitle || 'AGY Studio',
+          sidecarViewLink: 'sidecar://agy-studio/studio/',
+        });
+        return;
+      } catch {
+        // ignore fallback
+      }
+    }
+    if (this.mode === 'mcp' && this.app && this.connected && this.capabilities.canUpdateContext) {
+      try {
+        await this.app.updateModelContext({
+          content: this.contextPills.map((p) => ({
+            type: 'text',
+            text: p.text,
+            _meta: { 'com.google.antigravity/ui': { label: p.label } },
+          })) as unknown as Array<{ type: 'text'; text: string }>,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  getContextPillRaw(label: string): { fullText?: string; signatureText?: string; absPath?: string; mode?: 'full' | 'signatures' } | null {
+    const found = this.contextPills.find((p) => p.label === label);
+    if (!found) return null;
+    return {
+      fullText: found.fullText ?? (found.mode !== 'signatures' ? found.text : undefined),
+      signatureText: found.signatureText,
+      absPath: found.absPath,
+      mode: found.mode,
+    };
   }
 
   private emitContextPills(): void {

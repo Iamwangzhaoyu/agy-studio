@@ -9,7 +9,7 @@ import type {
   Locale,
   ProjectSnapshot,
 } from '@shared/types';
-import { bridge } from '../api';
+import { bridge, isImeComposing } from '../api';
 import { ChevronIcon, RefreshIcon, SparklesIcon } from './Icons';
 
 export type MultiBufferMode = 'last-turn' | 'all-ai' | 'working';
@@ -74,6 +74,8 @@ interface Props {
   onToggleViewed: (absPath: string) => void;
   onOpenDiff: (repoPath: string, relPath: string, mode: 'working' | 'staged', commitHash?: string) => void;
   onOpenFile: (absPath: string, repoPath?: string) => void;
+  zenReview?: boolean;
+  onToggleZenReview?: () => void;
   onAskAi: (text: string) => void;
   onMutated: () => void;
   onToast: (
@@ -160,6 +162,8 @@ export function MultiBufferDiff({
   onToggleViewed,
   onOpenDiff,
   onOpenFile,
+  zenReview = false,
+  onToggleZenReview,
   onAskAi,
   onMutated,
   onToast,
@@ -171,6 +175,9 @@ export function MultiBufferDiff({
   const [acceptedHunks, setAcceptedHunks] = useState<Set<string>>(() => new Set());
   const [refreshTick, setRefreshTick] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
+  const [hunkCommentText, setHunkCommentText] = useState('');
+  const [submittingComment, setSubmittingComment] = useState(false);
 
   useEffect(() => {
     setMode(initialMode);
@@ -647,6 +654,20 @@ export function MultiBufferDiff({
               回滚{mode === 'last-turn' ? '本轮' : '全部'} AI 改动
             </button>
           )}
+          {onToggleZenReview && (
+            <button
+              type="button"
+              class={`btn-secondary mb-zen-btn ${zenReview ? 'active' : ''}`}
+              style={{ height: '23px', fontSize: '11px' }}
+              data-tip={zenReview ? '退出专注审阅模式并恢复侧边栏与终端 (⌘⇧Z)' : '专注审阅模式：临时收起侧边栏与终端最大化 Diff (⌘⇧Z)'}
+              onClick={onToggleZenReview}
+            >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
+                <path d="M2.5 6V3.5A1 1 0 0 1 3.5 2.5H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+              <span>{zenReview ? '退出专注' : '专注审阅'}</span>
+            </button>
+          )}
           <button
             class="icon-btn"
             data-tip="刷新瀑布流 Diff"
@@ -823,6 +844,26 @@ export function MultiBufferDiff({
                                 打开源码
                               </button>
                               <button
+                                type="button"
+                                class={`btn-secondary mb-hunk-comment-btn ${commentingHunkId === hunkId ? 'active' : ''}`}
+                                style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
+                                data-tip="对此变更块添加行内批注（汇总至待返工批注）"
+                                onClick={() => {
+                                  if (commentingHunkId === hunkId) {
+                                    setCommentingHunkId(null);
+                                    setHunkCommentText('');
+                                  } else {
+                                    setCommentingHunkId(hunkId);
+                                    setHunkCommentText('');
+                                  }
+                                }}
+                              >
+                                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
+                                  <path d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6.5L3 14.5v-2H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                                </svg>
+                                <span>批注</span>
+                              </button>
+                              <button
                                 class="btn-secondary"
                                 style={{ height: '20px', fontSize: '10.5px', padding: '0 6px' }}
                                 onClick={() =>
@@ -835,6 +876,93 @@ export function MultiBufferDiff({
                               </button>
                             </div>
                           </div>
+                          {commentingHunkId === hunkId && (
+                            <div class="mb-hunk-composer">
+                              <textarea
+                                class="mb-hunk-composer-input"
+                                rows={2}
+                                autoFocus
+                                value={hunkCommentText}
+                                placeholder="写下对此变更块的返工意见（⌘Enter 提交）..."
+                                onInput={(e) => setHunkCommentText((e.target as HTMLTextAreaElement).value)}
+                                onKeyDown={(e) => {
+                                  if (isImeComposing(e)) return;
+                                  if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    setCommentingHunkId(null);
+                                    setHunkCommentText('');
+                                    return;
+                                  }
+                                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                    e.preventDefault();
+                                    const trimmed = hunkCommentText.trim();
+                                    if (!trimmed || submittingComment) return;
+                                    setSubmittingComment(true);
+                                    const startLine = Math.max(1, h.newStart || 1);
+                                    const endLine = Math.max(startLine, startLine + Math.max(0, (h.newLines || 1) - 1));
+                                    void bridge
+                                      .addInlineReviewComment({
+                                        absPath: f.absPath,
+                                        relPath: f.relPath,
+                                        startLine,
+                                        endLine,
+                                        selectionText: h.lines.slice(0, 14).join('\n'),
+                                        comment: trimmed,
+                                      })
+                                      .then(() => {
+                                        setCommentingHunkId(null);
+                                        setHunkCommentText('');
+                                        onToast(`已添加批注到待返工列表 (${f.fileName}#L${startLine})`, 'success');
+                                      })
+                                      .finally(() => setSubmittingComment(false));
+                                  }
+                                }}
+                              />
+                              <div class="mb-hunk-composer-actions">
+                                <button
+                                  type="button"
+                                  class="btn-secondary"
+                                  style={{ height: '22px', fontSize: '11px' }}
+                                  onClick={() => {
+                                    setCommentingHunkId(null);
+                                    setHunkCommentText('');
+                                  }}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn-primary"
+                                  style={{ height: '22px', fontSize: '11px' }}
+                                  disabled={submittingComment || !hunkCommentText.trim()}
+                                  onClick={() => {
+                                    const trimmed = hunkCommentText.trim();
+                                    if (!trimmed || submittingComment) return;
+                                    setSubmittingComment(true);
+                                    const startLine = Math.max(1, h.newStart || 1);
+                                    const endLine = Math.max(startLine, startLine + Math.max(0, (h.newLines || 1) - 1));
+                                    void bridge
+                                      .addInlineReviewComment({
+                                        absPath: f.absPath,
+                                        relPath: f.relPath,
+                                        startLine,
+                                        endLine,
+                                        selectionText: h.lines.slice(0, 14).join('\n'),
+                                        comment: trimmed,
+                                      })
+                                      .then(() => {
+                                        setCommentingHunkId(null);
+                                        setHunkCommentText('');
+                                        onToast(`已添加批注到待返工列表 (${f.fileName}#L${startLine})`, 'success');
+                                      })
+                                      .finally(() => setSubmittingComment(false));
+                                  }}
+                                >
+                                  {submittingComment ? '提交中...' : '添加批注'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
                           <div class="mb-hunk-lines">{renderHunkRows(h)}</div>
                         </div>
                         );

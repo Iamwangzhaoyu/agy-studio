@@ -6,6 +6,7 @@ import type { FitAddon } from '@xterm/addon-fit';
 import type { Locale, TerminalPollResult } from '@shared/types';
 import { bridge, copyToClipboard, isImeComposing } from '../api';
 import { loadXtermRuntime } from '../utils/lazyXterm';
+import { extractTerminalDiagnosticBatch, formatTerminalDiagnosticBatchPrompt } from '../utils/errorStackParser';
 import { fmtShortcut } from '../utils/platform';
 import { AGY_DRAG_MIME } from './FileTree';
 import { AlertTriangleIcon, ExternalIcon, PaperclipIcon, PlusIcon, RefreshIcon, SidebarToggleIcon, SparklesIcon, SplitHIcon, TerminalIcon, TrashIcon, XIcon } from './Icons';
@@ -1295,9 +1296,13 @@ export function TerminalPanel({
             <button
               type="button"
               class="btn-secondary term-preview-pill"
-              data-tip={`在 AGY Studio 编辑区直接打开本地实时网页预览 (${detectedLocalUrl})`}
+              data-tip={`在 AGY Studio 编辑区打开本地预览 (${detectedLocalUrl}) · Sidecar 就绪时支持 Click-to-Code 定位`}
               onClick={() => onOpenPreviewUrl(detectedLocalUrl)}
             >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" />
+                <path d="M2.2 8h11.6M8 2a9.2 9.2 0 0 1 0 12M8 2a9.2 9.2 0 0 0 0 12" />
+              </svg>
               <span>预览 {detectedLocalUrl.replace(/^https?:\/\/(?:localhost|127\.0\.0\.1)/i, '')}</span>
             </button>
           )}
@@ -1320,18 +1325,28 @@ export function TerminalPanel({
 
       {altContent && <div class="terminal-alt-body" style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>{altContent}</div>}
       {!altContent && focusedPane && ((focusedPane.exitCode !== null && focusedPane.exitCode !== 0) || errorSessions[focusedPane.sessionId]) && (() => {
-        const tail = tailReadersRef.current.get(focusedPane.sessionId)?.(40) || '';
+        const tail = tailReadersRef.current.get(focusedPane.sessionId)?.(120) || '';
+        const diagBatch = extractTerminalDiagnosticBatch(tail, 20);
         const detected = extractTerminalErrorLocation(tail, focusedPane.cwd);
-        if (!detected) return null;
+        if (!detected && diagBatch.length === 0) return null;
+        const isBatch = diagBatch.length >= 2;
+        const resolveDiagAbsPath = (rawFile: string): string => {
+          if (rawFile.startsWith('/') || /^[A-Za-z]:[\\/]/.test(rawFile)) return rawFile;
+          return `${focusedPane.cwd.replace(/[\\/]+$/, '')}/${rawFile.replace(/^\.[\\/]/, '')}`;
+        };
+        const firstDiag = diagBatch[0];
+        const summaryText = isBatch
+          ? `${diagBatch.length} 处报错：${diagBatch.slice(0, 2).map((d) => `${d.file.split(/[\\/]/).pop()}:${d.line}`).join('、')}${diagBatch.length > 2 ? ` 等` : ''}`
+          : (detected?.summary || (firstDiag ? `${firstDiag.file}:${firstDiag.line} ${firstDiag.message}` : '终端报错'));
         return (
           <div class="term-error-sniffer">
             <span class="term-err-badge">
               <AlertTriangleIcon size={12} />
-              <span>检测到报错</span>
+              <span>{isBatch ? `发现 ${diagBatch.length} 处报错` : '检测到报错'}</span>
             </span>
-            <span class="term-err-summary" title={detected.summary}>{detected.summary}</span>
+            <span class="term-err-summary" title={summaryText}>{summaryText}</span>
             <div class="term-err-actions">
-              {detected.absPath && detected.line && onOpenFile && (
+              {detected?.absPath && detected.line && onOpenFile && (
                 <button
                   type="button"
                   class="term-err-jump-btn"
@@ -1345,9 +1360,14 @@ export function TerminalPanel({
                 class="term-err-mono-btn"
                 onClick={() => {
                   const fence = '```';
-                  const locLine = detected.absPath && detected.line ? `报错位置：${detected.absPath}:${detected.line}${detected.col ? `:${detected.col}` : ''}\n` : '';
-                  const payload = `${locLine}终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 报错日志：\n${fence}bash\n${detected.tail}\n${fence}`;
-                  onAttachText(`Terminal Error: ${detected.displayPath || focusedPane.title}`, payload);
+                  if (isBatch) {
+                    const payload = formatTerminalDiagnosticBatchPrompt(diagBatch, focusedPane.cwd, focusedPane.title);
+                    onAttachText(`Terminal Diagnostics (${diagBatch.length})`, payload);
+                  } else if (detected) {
+                    const locLine = detected.absPath && detected.line ? `报错位置：${detected.absPath}:${detected.line}${detected.col ? `:${detected.col}` : ''}\n` : '';
+                    const payload = `${locLine}终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 报错日志：\n${fence}bash\n${detected.tail}\n${fence}`;
+                    onAttachText(`Terminal Error: ${detected.displayPath || focusedPane.title}`, payload);
+                  }
                   handleErrorDetected(focusedPane.sessionId, false);
                 }}
               >
@@ -1361,8 +1381,40 @@ export function TerminalPanel({
                   onClick={() => {
                     void (async () => {
                       const fence = '```';
+                      if (isBatch) {
+                        const sourceSnippets: Array<{ file: string; line: number; code: string }> = [];
+                        const uniqueFiles = Array.from(new Set(diagBatch.map((d) => d.file))).slice(0, 4);
+                        for (const relOrAbs of uniqueFiles) {
+                          const targetDiag = diagBatch.find((d) => d.file === relOrAbs);
+                          if (!targetDiag) continue;
+                          const absPath = resolveDiagAbsPath(relOrAbs);
+                          try {
+                            const fileRes = await bridge.callTool<{ file?: { content?: string } }>('agy_fs_read_file', {
+                              absPath,
+                            });
+                            const content = fileRes.file?.content;
+                            if (typeof content === 'string' && content.length > 0) {
+                              const allLines = content.split(/\r?\n/);
+                              const start = Math.max(1, targetDiag.line - 12);
+                              const end = Math.min(allLines.length, targetDiag.line + 12);
+                              const code = allLines
+                                .slice(start - 1, end)
+                                .map((l, idx) => `${start + idx === targetDiag.line ? '>' : ' '} ${start + idx} | ${l}`)
+                                .join('\n');
+                              sourceSnippets.push({ file: relOrAbs, line: targetDiag.line, code });
+                            }
+                          } catch {
+                            // skip unreadable file
+                          }
+                        }
+                        const payload = formatTerminalDiagnosticBatchPrompt(diagBatch, focusedPane.cwd, focusedPane.title, sourceSnippets);
+                        onLatestErrorChange?.({ label: `Terminal Diagnostics (${diagBatch.length})`, text: payload });
+                        onAskAi(payload);
+                        handleErrorDetected(focusedPane.sessionId, false);
+                        return;
+                      }
                       let sourceBlock = '';
-                      if (detected.absPath && detected.line) {
+                      if (detected?.absPath && detected.line) {
                         try {
                           const fileRes = await bridge.callTool<{ file?: { content?: string } }>('agy_fs_read_file', {
                             absPath: detected.absPath,
@@ -1382,7 +1434,7 @@ export function TerminalPanel({
                           // fallback without source context
                         }
                       }
-                      const payload = `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 捕获到报错，请帮我定位根因并修复：\n${fence}bash\n${detected.tail}\n${fence}${sourceBlock}`;
+                      const payload = `终端 "${focusedPane.title}" (目录: ${focusedPane.cwd}) 捕获到报错，请帮我定位根因并修复：\n${fence}bash\n${detected?.tail || tail}\n${fence}${sourceBlock}`;
                       onLatestErrorChange?.({ label: `Terminal Error: ${focusedPane.title}`, text: payload });
                       onAskAi(payload);
                       handleErrorDetected(focusedPane.sessionId, false);
@@ -1390,7 +1442,7 @@ export function TerminalPanel({
                   }}
                 >
                   <SparklesIcon size={11} />
-                  <span>让 AI 修复</span>
+                  <span>{isBatch ? `发现 ${diagBatch.length} 处报错 · 打包修复` : '让 AI 修复'}</span>
                 </button>
               )}
               <button

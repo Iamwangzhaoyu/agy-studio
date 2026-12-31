@@ -30,6 +30,8 @@ interface Props {
   activeQueue?: ActiveReviewQueueInfo | null;
   lspErrors: AiLspCheckError[];
   redoToken: string | null;
+  pendingReviewCount?: number;
+  onSubmitBatchReview?: () => void;
   onAcceptAll: () => void;
   onUndoAll: () => void;
   onRedoLastUndo: () => void;
@@ -49,6 +51,8 @@ export function AiReviewCapsule({
   activeQueue,
   lspErrors,
   redoToken,
+  pendingReviewCount = 0,
+  onSubmitBatchReview,
   onAcceptAll,
   onUndoAll,
   onRedoLastUndo,
@@ -59,8 +63,9 @@ export function AiReviewCapsule({
   const hasQueue = Boolean(activeQueue && activeQueue.total > 0);
   const hasReviewWork = remainingFiles > 0;
   const hasErrors = lspErrors.length > 0;
+  const hasPendingComments = pendingReviewCount > 0;
 
-  if (!hasQueue && !hasReviewWork && !hasErrors && !redoToken) {
+  if (!hasQueue && !hasReviewWork && !hasErrors && !redoToken && !hasPendingComments) {
     return null;
   }
 
@@ -162,6 +167,31 @@ export function AiReviewCapsule({
             )}
           </>
         )
+      )}
+
+      {hasPendingComments && onSubmitBatchReview && (
+        <span class="ai-capsule-review-group">
+          <span class="ai-capsule-review-badge">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
+              <path
+                d="M2.5 3.5h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6.5L3 14.5v-2H2.5a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span>{zh ? `待返工批注 (${pendingReviewCount})` : `Pending (${pendingReviewCount})`}</span>
+          </span>
+          <button
+            type="button"
+            class="ai-capsule-btn primary"
+            data-tip={zh ? '按文件聚合所有待返工批注及受保护路径约束，一键发给当前对话返工' : 'Submit all pending review comments to AI'}
+            onClick={onSubmitBatchReview}
+          >
+            <SparklesIcon size={11} />
+            <span>{zh ? '打包发给 AI' : 'Submit Review'}</span>
+          </button>
+        </span>
       )}
 
       {hasErrors && (
