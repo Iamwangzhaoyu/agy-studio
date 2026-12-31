@@ -67,9 +67,23 @@ export function injectPreviewInspectorScript(html: string, baseOrigin: string): 
   return `${injection}${html}`;
 }
 
-async function fetchLoopbackPreviewHtml(rawTarget: string): Promise<{ status: number; contentType: string; body: string }> {
-  const parsed = validateLoopbackPreviewUrl(rawTarget);
-  if (!parsed) {
+export function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const MAX_PREVIEW_REDIRECTS = 3;
+
+export async function fetchLoopbackPreviewHtml(
+  rawTarget: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ status: number; contentType: string; body: string }> {
+  let currentUrl = validateLoopbackPreviewUrl(rawTarget);
+  if (!currentUrl) {
     return {
       status: 400,
       contentType: 'text/html; charset=utf-8',
@@ -77,25 +91,69 @@ async function fetchLoopbackPreviewHtml(rawTarget: string): Promise<{ status: nu
     };
   }
   try {
-    const resp = await fetch(parsed.toString(), {
-      headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
-    });
+    let resp: Response | null = null;
+    for (let hop = 0; hop <= MAX_PREVIEW_REDIRECTS; hop++) {
+      resp = await fetchImpl(currentUrl.toString(), {
+        headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+        redirect: 'manual',
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc) break;
+        if (hop === MAX_PREVIEW_REDIRECTS) {
+          return {
+            status: 403,
+            contentType: 'text/html; charset=utf-8',
+            body: '<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>预览重定向次数超过上限（最多 3 次）</h3></body></html>',
+          };
+        }
+        let resolvedLoc: string;
+        try {
+          resolvedLoc = new URL(loc, currentUrl).toString();
+        } catch {
+          return {
+            status: 403,
+            contentType: 'text/html; charset=utf-8',
+            body: '<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>已拦截非法预览重定向目标</h3></body></html>',
+          };
+        }
+        const nextUrl = validateLoopbackPreviewUrl(resolvedLoc);
+        if (!nextUrl) {
+          return {
+            status: 403,
+            contentType: 'text/html; charset=utf-8',
+            body: '<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>已拦截非本机（non-loopback）重定向目标</h3></body></html>',
+          };
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
+    }
+    if (!resp) {
+      return {
+        status: 502,
+        contentType: 'text/html; charset=utf-8',
+        body: '<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>无法获取本地预览响应</h3></body></html>',
+      };
+    }
     const ct = resp.headers.get('content-type') || 'text/html; charset=utf-8';
     const text = await resp.text();
     if (ct.toLowerCase().includes('text/html')) {
       return {
         status: resp.status,
         contentType: 'text/html; charset=utf-8',
-        body: injectPreviewInspectorScript(text, parsed.origin),
+        body: injectPreviewInspectorScript(text, currentUrl.origin),
       };
     }
     return { status: resp.status, contentType: ct, body: text };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = escapeHtml(err instanceof Error ? err.message : String(err));
+    const safeOrigin = escapeHtml(currentUrl.origin);
     return {
       status: 502,
       contentType: 'text/html; charset=utf-8',
-      body: `<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>无法连接本地开发服务器 (${parsed.origin})</h3><p style="color:#888">${msg}</p></body></html>`,
+      body: `<!doctype html><html><body style="background:#181818;color:#ccc;font-family:sans-serif;padding:24px;"><h3>无法连接本地开发服务器 (${safeOrigin})</h3><p style="color:#888">${msg}</p></body></html>`,
     };
   }
 }
@@ -439,8 +497,11 @@ export async function pollSidecarEvents(
       resolve(payload);
     };
 
+    let triggering = false;
+
     const triggerChange = (reason: 'fs' | 'git' | 'ai') => {
-      if (settled) return;
+      if (settled || triggering) return;
+      triggering = true;
       void fetchSnapshot()
         .then((snap) => {
           finish({ changed: true, ...snap, reason });
@@ -634,9 +695,33 @@ async function startSidecarEntry(): Promise<void> {
       return;
     }
     if (req.method === 'POST' && urlPath === '/api/tool') {
+      const MAX_BODY_BYTES = 16 * 1024 * 1024;
       const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      let totalBytes = 0;
+      let aborted = false;
+      req.on('error', () => {
+        aborted = true;
+        if (!res.writableEnded) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Request stream error' }));
+        }
+      });
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          aborted = true;
+          if (!res.writableEnded) {
+            res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: 'Payload Too Large (limit 16MB)' }));
+          }
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
       req.on('end', () => {
+        if (aborted) return;
         void (async () => {
           try {
             const rawBody = Buffer.concat(chunks).toString('utf8');
@@ -648,11 +733,15 @@ async function startSidecarEntry(): Promise<void> {
                 ? (parsed.args as Record<string, unknown>)
                 : {},
             );
-            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify(out));
+            if (!res.writableEnded) {
+              res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify(out));
+            }
           } catch (err) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+            if (!res.writableEnded) {
+              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+            }
           }
         })();
       });

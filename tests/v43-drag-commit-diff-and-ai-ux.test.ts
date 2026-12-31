@@ -161,7 +161,7 @@ describe('v4.3 AI panel Git sync state, turn clustering & visual restraint check
 
   it('uses a widened 90s turn window in post-tool-hook and respects explicit turnId grouping', () => {
     const hookSrc = fs.readFileSync(path.join(ROOT_DIR, 'scripts/post-tool-hook.mjs'), 'utf8');
-    expect(hookSrc).toContain('TURN_WINDOW_MS = 90_000');
+    expect(hookSrc).toContain('TURN_INACTIVITY_GAP_MS = 45_000');
 
     const now = Date.now();
     const items = [

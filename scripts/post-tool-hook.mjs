@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const MAX_JSONL_BYTES = 128 * 1024;
 const KEEP_RECENT_LINES = 200;
-const TURN_WINDOW_MS = 90_000;
+const TURN_INACTIVITY_GAP_MS = 45_000;
 
 function extractPaths(toolName, args, cwd) {
   const out = [];
@@ -38,7 +38,37 @@ function classifyAction(toolName) {
   return 'edit';
 }
 
-function resolveTurnId(payload, now) {
+function readLastValidActivity(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const st = fs.statSync(filePath);
+    if (st.size === 0) return null;
+    const readSize = Math.min(st.size, 8192);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, st.size - readSize);
+      const lines = buf.toString('utf8').split('\n').filter((l) => l.trim().length > 0);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const parsed = JSON.parse(lines[i]);
+          if (parsed && typeof parsed === 'object' && typeof parsed.ts === 'number') {
+            return parsed;
+          }
+        } catch {
+          // skip truncated/corrupt line
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // ignore read error
+  }
+  return null;
+}
+
+function resolveSessionKey(payload) {
   const explicit =
     payload.turnId ||
     payload.turn_id ||
@@ -46,10 +76,25 @@ function resolveTurnId(payload, now) {
     payload.session_id ||
     payload.conversationId ||
     payload.conversation_id;
-  if (typeof explicit === 'string' && explicit.trim()) {
-    return `${explicit.trim()}:${Math.floor(now / TURN_WINDOW_MS)}`;
+  return typeof explicit === 'string' && explicit.trim() ? explicit.trim() : '';
+}
+
+function resolveTurnId(payload, now, lastEntry) {
+  const sessionKey = resolveSessionKey(payload);
+  if (
+    lastEntry &&
+    typeof lastEntry.turnId === 'string' &&
+    lastEntry.turnId.trim() &&
+    typeof lastEntry.ts === 'number' &&
+    now - lastEntry.ts >= 0 &&
+    now - lastEntry.ts <= TURN_INACTIVITY_GAP_MS
+  ) {
+    const lastSession = typeof lastEntry.sessionKey === 'string' ? lastEntry.sessionKey : '';
+    if (sessionKey === lastSession) {
+      return lastEntry.turnId;
+    }
   }
-  return `turn-${Math.floor(now / TURN_WINDOW_MS)}`;
+  return sessionKey ? `${sessionKey}:${now}` : `turn-${now}`;
 }
 
 function maybeCompactJsonl(filePath) {
@@ -94,7 +139,9 @@ try {
 
       const action = classifyAction(toolName);
       const now = Date.now();
-      const turnId = resolveTurnId(payload, now);
+      const sessionKey = resolveSessionKey(payload);
+      const lastEntry = readLastValidActivity(jsonlFile);
+      const turnId = resolveTurnId(payload, now, lastEntry);
 
       const chunk =
         paths
@@ -103,6 +150,7 @@ try {
               absPath,
               action,
               ...(workspacePaths && workspacePaths.length > 0 ? { workspacePaths } : {}),
+              ...(sessionKey ? { sessionKey } : {}),
               ts: now,
               turnId,
             }),

@@ -3218,6 +3218,15 @@ export function registerAgyStudioCapabilities(
         viewKind: z.enum(['edit', 'diff', 'preview', 'empty']).optional(),
         diffRelPath: z.string().nullable().optional(),
         latestTerminalError: z.string().nullable().optional(),
+        attachedFiles: z
+          .array(
+            z.object({
+              label: z.string(),
+              absPath: z.string().optional(),
+              text: z.string(),
+            }),
+          )
+          .optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -3240,6 +3249,13 @@ export function registerAgyStudioCapabilities(
           viewKind: args.viewKind,
           diffRelPath: args.diffRelPath ?? null,
           latestTerminalError: args.latestTerminalError ? args.latestTerminalError.slice(0, 4000) : null,
+          attachedFiles: Array.isArray(args.attachedFiles)
+            ? args.attachedFiles.slice(0, 20).map((f) => ({
+                label: f.label.slice(0, 200),
+                ...(f.absPath ? { absPath: f.absPath } : {}),
+                text: f.text.slice(0, 4000),
+              }))
+            : undefined,
           updatedAt: Date.now(),
         });
         return okResult({ ok: true, focus: saved });
@@ -3266,6 +3282,7 @@ export function registerAgyStudioCapabilities(
         return okResult({
           ok: true,
           focus,
+          attachedFiles: focus?.attachedFiles ?? [],
           activeProject: activeProj ? { id: activeProj.id, name: activeProj.name, roots: activeProj.roots } : null,
           protectedPaths: st.protectedPaths ?? [],
         });
@@ -3360,19 +3377,40 @@ interface RedoFileBackup {
   absPath: string;
   existed: boolean;
   content?: string;
+  tempBackupPath?: string;
 }
 
 const turnRedoStore = new Map<string, { createdAt: number; files: RedoFileBackup[] }>();
 
+function cleanupRedoBackups(files: RedoFileBackup[]): void {
+  for (const f of files) {
+    if (f.tempBackupPath) {
+      try {
+        if (fs.existsSync(f.tempBackupPath)) fs.unlinkSync(f.tempBackupPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function pruneRedoStore(): void {
   const cutoff = Date.now() - 30 * 60 * 1000;
   for (const [k, v] of turnRedoStore.entries()) {
-    if (v.createdAt < cutoff) turnRedoStore.delete(k);
+    if (v.createdAt < cutoff) {
+      cleanupRedoBackups(v.files);
+      turnRedoStore.delete(k);
+    }
   }
   while (turnRedoStore.size > 20) {
     const oldest = turnRedoStore.keys().next().value;
-    if (oldest) turnRedoStore.delete(oldest);
-    else break;
+    if (oldest) {
+      const oldEntry = turnRedoStore.get(oldest);
+      if (oldEntry) cleanupRedoBackups(oldEntry.files);
+      turnRedoStore.delete(oldest);
+    } else {
+      break;
+    }
   }
 }
 
@@ -3397,7 +3435,16 @@ export async function redoAgentTurnFiles(
       continue;
     }
     try {
-      if (f.existed && typeof f.content === 'string') {
+      if (f.existed && f.tempBackupPath && fs.existsSync(f.tempBackupPath)) {
+        if (services.state.isPathProtected(realPath)) {
+          skipped.push({ absPath: realPath, reason: '路径受 Scope Lock 保护，已跳过重做' });
+          continue;
+        }
+        fs.mkdirSync(path.dirname(realPath), { recursive: true });
+        fs.copyFileSync(f.tempBackupPath, realPath);
+        services.state.clearDraft(realPath);
+        restored.push(realPath);
+      } else if (f.existed && typeof f.content === 'string') {
         fs.mkdirSync(path.dirname(realPath), { recursive: true });
         services.fs.writeFile({ absPath: realPath, content: f.content, force: true });
         services.state.clearDraft(realPath);
@@ -3409,6 +3456,7 @@ export async function redoAgentTurnFiles(
       skipped.push({ absPath: realPath, reason: err instanceof Error ? err.message : '重做恢复失败' });
     }
   }
+  cleanupRedoBackups(entry.files);
   turnRedoStore.delete(redoToken);
   return { ok: true, restored, skipped };
 }
@@ -3559,13 +3607,27 @@ export async function rollbackAgentTurnFiles(
 
   const backupIfText = (realPath: string) => {
     try {
-      if (!fs.existsSync(realPath) || !fs.statSync(realPath).isFile()) return;
-      const buf = fs.readFileSync(realPath);
-      if (!isBinaryBuffer(buf) && buf.length <= 512 * 1024) {
-        const text = buf.toString('utf8');
-        history.saveSnapshot(realPath, text);
-        redoBackups.push({ absPath: realPath, existed: true, content: text });
+      if (!fs.existsSync(realPath)) return;
+      const st = fs.statSync(realPath);
+      if (!st.isFile()) return;
+      if (st.size <= 512 * 1024) {
+        const buf = fs.readFileSync(realPath);
+        if (!isBinaryBuffer(buf)) {
+          const text = buf.toString('utf8');
+          history.saveSnapshot(realPath, text);
+          redoBackups.push({ absPath: realPath, existed: true, content: text });
+          return;
+        }
       }
+      // Large (>512KB) or binary file: copy to temp backup for lossless redo
+      const backupDir = path.join(os.tmpdir(), 'agy-studio-redo');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const tempBackupPath = path.join(
+        backupDir,
+        `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bak`,
+      );
+      fs.copyFileSync(realPath, tempBackupPath);
+      redoBackups.push({ absPath: realPath, existed: true, tempBackupPath });
     } catch {
       // non-fatal backup failure
     }
@@ -3584,6 +3646,11 @@ export async function rollbackAgentTurnFiles(
       continue;
     }
 
+    if (typeof state?.isPathProtected === 'function' && state.isPathProtected(realPath)) {
+      skipped.push({ absPath: realPath, reason: '路径受 Scope Lock 保护，已跳过回滚' });
+      continue;
+    }
+
     const matchedRepo = repoRealList.find(
       (r) => realPath === r.real || realPath.startsWith(r.real + path.sep),
     );
@@ -3596,9 +3663,19 @@ export async function rollbackAgentTurnFiles(
       });
       if (trackedRes.code === 0) {
         backupIfText(realPath);
-        const coRes = await queue.enqueue(matchedRepo.real, () =>
-          execGit({ cwd: matchedRepo.real, args: ['checkout', '--', relPath] }),
-        );
+        const coRes = await queue.enqueue(matchedRepo.real, async () => {
+          const stagedCheck = await execGit({
+            cwd: matchedRepo.real,
+            args: ['diff', '--cached', '--name-only', '--', relPath],
+          });
+          if (stagedCheck.code === 0 && stagedCheck.stdout.trim()) {
+            const hasHead = (await execGit({ cwd: matchedRepo.real, args: ['rev-parse', '--verify', '--quiet', 'HEAD'] })).code === 0;
+            if (hasHead) {
+              await execGit({ cwd: matchedRepo.real, args: ['reset', 'HEAD', '--', relPath] });
+            }
+          }
+          return execGit({ cwd: matchedRepo.real, args: ['checkout', '--', relPath] });
+        });
         if (coRes.code === 0) {
           state.clearDraft(realPath);
           restored.push(realPath);

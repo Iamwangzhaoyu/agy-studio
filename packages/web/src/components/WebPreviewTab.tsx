@@ -84,6 +84,7 @@ export function WebPreviewTab({
   // Listen for Click-to-Code picked element from proxied iframe
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
+      if (ev.source !== iframeRef.current?.contentWindow) return;
       const data = ev.data as { type?: string; payload?: PickedDomElement } | null;
       if (!data || data.type !== 'agy-element-picked' || !data.payload) return;
       const el = data.payload;
@@ -194,6 +195,7 @@ export function WebPreviewTab({
     }
   };
 
+  const isSidecar = bridge.getMode() === 'sidecar';
   const iframeSrc = `${buildProxySrc(url)}${buildProxySrc(url).includes('?') ? '&' : '?'}_r=${reloadTick}`;
 
   return (
@@ -228,8 +230,18 @@ export function WebPreviewTab({
         <button
           type="button"
           class={`btn-secondary web-preview-chip ${inspectMode ? 'active' : ''}`}
-          data-tip={zh ? '点哪里改哪里：开启准星拾取页面元素并反查源码喂给 AI' : 'Click-to-Code element picker'}
+          disabled={!isSidecar}
+          data-tip={
+            !isSidecar
+              ? zh
+                ? '需在 Sidecar 模式下使用元素反查源码（当前 MCP 模式不支持代理注入）'
+                : 'Click-to-Code requires Sidecar mode'
+              : zh
+                ? '点哪里改哪里：开启准星拾取页面元素并反查源码喂给 AI'
+                : 'Click-to-Code element picker'
+          }
           onClick={() => {
+            if (!isSidecar) return;
             setAnnotateMode(false);
             setInspectMode((v) => {
               const next = !v;

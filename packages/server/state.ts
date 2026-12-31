@@ -344,6 +344,29 @@ export class StateStore {
     return { protectedPaths: [...cur], isProtected };
   }
 
+  isPathProtected(absPath: string): boolean {
+    const protectedList = this.getProtectedPaths();
+    if (protectedList.length === 0) return false;
+    let target: string;
+    try {
+      target = fs.realpathSync(absPath);
+    } catch {
+      target = path.resolve(absPath);
+    }
+    for (const raw of protectedList) {
+      let locked: string;
+      try {
+        locked = fs.realpathSync(raw);
+      } catch {
+        locked = path.resolve(raw);
+      }
+      if (target === locked || target.startsWith(locked + path.sep)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // --- Cross-Process Active Focus Sync (Sidecar <-> MCP Agent) ---
 
   private get focusFilePath(): string {

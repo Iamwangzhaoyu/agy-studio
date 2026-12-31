@@ -95,11 +95,26 @@ import {
 } from './InlineCommentPopovers';
 import { InlineEditPopover, type InlineEditAnchor } from './InlineEditPopover';
 
+const MAX_EDITOR_VIEW_STATES = 80;
 const editorViewStateMap = new Map<string, { scrollTop: number; scrollLeft: number; anchor: number; head: number }>();
+
+function setEditorViewState(
+  key: string,
+  val: { scrollTop: number; scrollLeft: number; anchor: number; head: number },
+): void {
+  if (editorViewStateMap.has(key)) editorViewStateMap.delete(key);
+  editorViewStateMap.set(key, val);
+  while (editorViewStateMap.size > MAX_EDITOR_VIEW_STATES) {
+    const oldestKey = editorViewStateMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    editorViewStateMap.delete(oldestKey);
+  }
+}
 const LSP_SUPPORTED_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'vue', 'python']);
 
 interface Props {
   locale: Locale;
+  paneId?: 'primary' | 'secondary';
   absPath: string;
   relPath: string;
   repoPath?: string;
@@ -149,6 +164,7 @@ interface Props {
 
 export function CodeEditor({
   locale,
+  paneId = 'primary',
   absPath,
   relPath,
   repoPath,
@@ -2437,7 +2453,8 @@ export function CodeEditor({
         effects: EditorView.scrollIntoView(targetPos, { y: 'center' }),
       });
     } else {
-      const savedState = editorViewStateMap.get(absPath);
+      const viewStateKey = `${paneId}:${absPath}`;
+      const savedState = editorViewStateMap.get(viewStateKey);
       if (savedState) {
         const maxPos = view.state.doc.length;
         view.dispatch({
@@ -2537,7 +2554,7 @@ export function CodeEditor({
 
     return () => {
       flushAutoSave();
-      editorViewStateMap.set(absPath, {
+      setEditorViewState(`${paneId}:${absPath}`, {
         scrollTop: view.scrollDOM.scrollTop,
         scrollLeft: view.scrollDOM.scrollLeft,
         anchor: view.state.selection.main.anchor,

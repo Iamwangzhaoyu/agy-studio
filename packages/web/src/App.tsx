@@ -2445,6 +2445,9 @@ export function App(): JSX.Element {
     );
   };
 
+  // v5.0 Context Cart bidirectional sync from Sidecar host removals / bridge mutations
+  useEffect(() => bridge.onContextPillsChange((pills) => setContextPills(pills)), []);
+
   // v4.0 Active Focus Sync (400ms debounced sync to shared active-focus.json for get_agy_studio_context)
   useEffect(() => {
     if (!connected || !focusSyncEnabled) return;
@@ -2457,6 +2460,11 @@ export function App(): JSX.Element {
             : focusedTab.kind === 'edit'
               ? 'edit'
               : 'preview';
+      const attachedFiles = contextPills.map((p) => {
+        const m = p.text.match(/Referenced (?:File|Directory):\s*(.+)/);
+        const absPath = m ? m[1].trim() : undefined;
+        return { label: p.label, ...(absPath ? { absPath } : {}), text: p.text };
+      });
       void bridge
         .callTool('agy_sync_active_focus', {
           projectId: activeProject?.id ?? null,
@@ -2471,6 +2479,7 @@ export function App(): JSX.Element {
           viewKind,
           diffRelPath: focusedTab?.kind === 'diff' ? focusedTab.relPath : null,
           latestTerminalError: terminalLatestError?.text ?? null,
+          attachedFiles,
         })
         .catch(() => {});
     }, 400);
@@ -2486,6 +2495,7 @@ export function App(): JSX.Element {
     activeSelection?.endLine,
     activeSelection?.text,
     terminalLatestError?.text,
+    contextPills,
   ]);
 
   // v4.0 Scope Lock watcher: alert immediately when AI modifies a protected file/dir
@@ -3275,6 +3285,7 @@ export function App(): JSX.Element {
           <ErrorBoundary name="代码编辑器">
             <CodeEditor
               key={`${pane}:${activeTab.key}`}
+              paneId={pane}
               locale={locale}
               absPath={activeTab.absPath}
               relPath={activeTab.relPath}

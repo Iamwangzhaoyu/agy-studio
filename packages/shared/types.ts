@@ -117,6 +117,7 @@ export interface ActiveFocusContext {
   diffRelPath?: string | null;
   latestTerminalError?: string | null;
   protectedPaths?: string[];
+  attachedFiles?: Array<{ label: string; absPath?: string; text: string }>;
   updatedAt: number;
 }
 

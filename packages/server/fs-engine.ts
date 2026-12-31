@@ -798,6 +798,12 @@ export class FsEngine {
     };
   }
 
+  private assertNotProtected(realPath: string): void {
+    if (typeof this.state?.isPathProtected === 'function' && this.state.isPathProtected(realPath)) {
+      throw new Error(`路径已启用 Scope Lock 受保护，禁止修改: ${realPath}`);
+    }
+  }
+
   writeFile(params: {
     absPath: string;
     content: string;
@@ -805,6 +811,7 @@ export class FsEngine {
     force?: boolean;
   }): FileWriteResult {
     const realPath = assertWithinAllowedRoots(params.absPath, this.getAllowedRoots());
+    this.assertNotProtected(realPath);
     let prevDiskText: string | null = null;
 
     if (fs.existsSync(realPath)) {
@@ -873,6 +880,7 @@ export class FsEngine {
 
   renameEntry(absPath: string, newName: string): { absPath: string } {
     const realOld = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    this.assertNotProtected(realOld);
     const cleanName = newName.trim();
     if (!cleanName || cleanName === '.' || cleanName === '..') {
       throw new Error('Invalid target name');
@@ -906,6 +914,7 @@ export class FsEngine {
 
   deleteEntry(absPath: string, options?: { permanent?: boolean; trashDir?: string }): { ok: boolean; trashedTo?: string } {
     const realTarget = assertWithinAllowedRoots(absPath, this.getAllowedRoots());
+    this.assertNotProtected(realTarget);
     for (const r of this.getAllowedRoots()) {
       let realRoot: string;
       try {
@@ -1685,6 +1694,10 @@ export class FsEngine {
       try {
         real = assertWithinAllowedRoots(fp, this.getAllowedRoots());
       } catch {
+        skippedFiles++;
+        continue;
+      }
+      if (typeof this.state?.isPathProtected === 'function' && this.state.isPathProtected(real)) {
         skippedFiles++;
         continue;
       }
@@ -2623,8 +2636,9 @@ export class FsEngine {
     query?: string;
     regex?: boolean;
     caseSensitive?: boolean;
-  }): { ok: boolean; updated: boolean; replacedLength?: number; error?: string } {
+  }): { ok: boolean; updated: boolean; replacedLength?: number; lineDelta?: number; error?: string } {
     const real = assertWithinAllowedRoots(params.absPath, this.getAllowedRoots());
+    this.assertNotProtected(real);
     const src = fs.readFileSync(real, 'utf8');
     const lines = src.split('\n');
     const idx = params.line - 1;
@@ -2644,12 +2658,13 @@ export class FsEngine {
       rawRep = matched.replace(re, params.replacement);
     }
     const rep = params.preserveCase ? applyPreserveCase(matched, rawRep) : rawRep;
+    const lineDelta = rep.split('\n').length - 1;
     lines[idx] = lineText.slice(0, start) + rep + lineText.slice(end) + (hasCr ? '\r' : '');
     const next = lines.join('\n');
-    if (next === src) return { ok: true, updated: false, replacedLength: rep.length };
+    if (next === src) return { ok: true, updated: false, replacedLength: rep.length, lineDelta: 0 };
     writeFileAtomic(real, next);
     this.state.clearDraft(real);
-    return { ok: true, updated: true, replacedLength: rep.length };
+    return { ok: true, updated: true, replacedLength: rep.length, lineDelta };
   }
 
   /**

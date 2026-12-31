@@ -18,6 +18,7 @@ export interface SidecarRealtimeEvent {
 }
 
 export interface SidecarHostApi {
+  conversationId?: string | null;
   fetch?: (input: string, init?: RequestInit) => Promise<Response>;
   getWorkspaceUris?: () => Promise<string[]>;
   onWorkspaceChange?: (cb: (uris: string[]) => void) => (() => void) | void;
@@ -33,6 +34,8 @@ export interface SidecarHostApi {
       comment: string;
       selection?: string;
       pageTitle?: string;
+      sidecarViewLink?: string;
+      fallbackConversationId?: string;
     }) => Promise<unknown>;
     replaceArtifactComment?: (opts: {
       id: string;
@@ -40,6 +43,7 @@ export interface SidecarHostApi {
       comment: string;
       selection?: string;
       pageTitle?: string;
+      sidecarViewLink?: string;
     }) => Promise<unknown>;
     removeArtifactComment?: (id: string) => Promise<unknown>;
     onArtifactCommentRemoved?: (cb: (id: string) => void) => (() => void) | void;
@@ -347,6 +351,7 @@ export class AgyBridge {
         sc?.ui?.onArtifactCommentRemoved?.((removedId) => {
           this.contextPills = this.contextPills.filter((p) => p.id !== removedId);
           inlineCommentsStore.removeById(removedId);
+          this.emitContextPills();
         });
       } catch {
         // ignore
@@ -613,9 +618,26 @@ export class AgyBridge {
     selection?: string;
   }> = [];
   private pillSeq = 0;
+  private contextPillListeners = new Set<(pills: Array<{ label: string; text: string }>) => void>();
 
   getContextPills(): Array<{ label: string; text: string }> {
     return this.contextPills.map(({ label, text }) => ({ label, text }));
+  }
+
+  onContextPillsChange(cb: (pills: Array<{ label: string; text: string }>) => void): () => void {
+    this.contextPillListeners.add(cb);
+    return () => { this.contextPillListeners.delete(cb); };
+  }
+
+  private emitContextPills(): void {
+    const snapshot = this.getContextPills();
+    for (const cb of this.contextPillListeners) {
+      try {
+        cb(snapshot);
+      } catch {
+        // ignore listener errors
+      }
+    }
   }
 
   private async syncContextPills(latestPill?: {
@@ -633,12 +655,15 @@ export class AgyBridge {
           latestPill.uri && latestPill.uri.startsWith('agy-studio://')
             ? latestPill.uri
             : `agy-studio://context/${encodeURIComponent(latestPill.id)}`;
+        const fallbackConvId = window.sidecar?.conversationId || undefined;
         await window.sidecar.ui.addArtifactComment({
           id: latestPill.id,
           uri: safeUri,
           comment: latestPill.text,
           selection: latestPill.selection || latestPill.label,
           pageTitle: latestPill.pageTitle || 'AGY Studio',
+          sidecarViewLink: 'sidecar://agy-studio/studio/',
+          ...(fallbackConvId ? { fallbackConversationId: fallbackConvId } : {}),
         });
         return 'attached';
       } catch {
@@ -692,12 +717,14 @@ export class AgyBridge {
       this.contextPills.push(item);
     }
     if (this.contextPills.length > 12) this.contextPills.shift();
+    this.emitContextPills();
     return this.syncContextPills(item);
   }
 
   async removeContextPill(label: string): Promise<void> {
     const removed = this.contextPills.filter((p) => p.label === label);
     this.contextPills = this.contextPills.filter((p) => p.label !== label);
+    this.emitContextPills();
     if (this.mode === 'sidecar' && window.sidecar?.ui?.removeArtifactComment) {
       for (const item of removed) {
         try {
@@ -726,6 +753,7 @@ export class AgyBridge {
   async clearContextPills(): Promise<void> {
     const prev = this.contextPills.slice();
     this.contextPills = [];
+    this.emitContextPills();
     if (this.mode === 'sidecar' && window.sidecar?.ui?.removeArtifactComment) {
       for (const item of prev) {
         try {
@@ -845,12 +873,15 @@ export class AgyBridge {
 
     if (this.mode === 'sidecar' && window.sidecar?.ui?.addArtifactComment) {
       try {
+        const fallbackConvId = window.sidecar?.conversationId || undefined;
         await window.sidecar.ui.addArtifactComment({
           id,
           uri,
           comment: `${selectionLabel} (${input.absPath})\n${trimmedComment}`,
           selection: selectionLabel,
           pageTitle: 'AGY Studio',
+          sidecarViewLink: 'sidecar://agy-studio/studio/',
+          ...(fallbackConvId ? { fallbackConversationId: fallbackConvId } : {}),
         });
         return { comment: record, status: 'attached' };
       } catch {
@@ -890,10 +921,12 @@ export class AgyBridge {
             comment: formattedComment,
             selection: selectionLabel,
             pageTitle: 'AGY Studio',
+            sidecarViewLink: 'sidecar://agy-studio/studio/',
           });
           return 'attached';
         }
         if (window.sidecar.ui.removeArtifactComment && window.sidecar.ui.addArtifactComment) {
+          const fallbackConvId = window.sidecar?.conversationId || undefined;
           await window.sidecar.ui.removeArtifactComment(updated.id);
           await window.sidecar.ui.addArtifactComment({
             id: updated.id,
@@ -901,6 +934,8 @@ export class AgyBridge {
             comment: formattedComment,
             selection: selectionLabel,
             pageTitle: 'AGY Studio',
+            sidecarViewLink: 'sidecar://agy-studio/studio/',
+            ...(fallbackConvId ? { fallbackConversationId: fallbackConvId } : {}),
           });
           return 'attached';
         }

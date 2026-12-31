@@ -328,7 +328,7 @@ export function SearchPanel({
   const handleReplaceSingle = async (m: SearchMatch) => {
     try {
       const matchLen = Math.max(0, m.matchLength || m.matchText.length);
-      const res = await bridge.callTool<{ ok: boolean; replacedLength?: number; error?: string }>('agy_fs_replace_one', {
+      const res = await bridge.callTool<{ ok: boolean; replacedLength?: number; lineDelta?: number; error?: string }>('agy_fs_replace_one', {
         absPath: m.absPath,
         line: m.line,
         column: m.column,
@@ -341,8 +341,10 @@ export function SearchPanel({
       });
       if (!res.ok) throw new Error(res.error || '替换失败');
       const actualReplLen = typeof res.replacedLength === 'number' ? res.replacedLength : replaceText.length;
-      const delta = actualReplLen - matchLen;
+      const lineDelta = typeof res.lineDelta === 'number' ? res.lineDelta : 0;
+      const delta = lineDelta === 0 ? actualReplLen - matchLen : 0;
       const prefix = `${m.absPath}:${m.line}:`;
+      const filePrefix = `${m.absPath}:`;
       setDismissedMatches((prev) => {
         const next: Record<string, boolean> = {};
         for (const [k, v] of Object.entries(prev)) {
@@ -353,21 +355,38 @@ export function SearchPanel({
               continue;
             }
           }
+          if (lineDelta !== 0 && k.startsWith(filePrefix)) {
+            const rest = k.slice(filePrefix.length);
+            const sepIdx = rest.indexOf(':');
+            if (sepIdx > 0) {
+              const ln = Number(rest.slice(0, sepIdx));
+              const colPart = rest.slice(sepIdx + 1);
+              if (Number.isFinite(ln) && ln > m.line) {
+                next[`${filePrefix}${Math.max(1, ln + lineDelta)}:${colPart}`] = v;
+                continue;
+              }
+            }
+          }
           next[k] = v;
         }
         next[matchKey(m)] = true;
         return next;
       });
-      if (delta !== 0) {
+      if (delta !== 0 || lineDelta !== 0) {
         setResult((prev) => {
           if (!prev) return prev;
           return {
             ...prev,
-            matches: prev.matches.map((item) =>
-              item.absPath === m.absPath && item.line === m.line && item.column > m.column
-                ? { ...item, column: Math.max(1, item.column + delta) }
-                : item,
-            ),
+            matches: prev.matches.map((item) => {
+              if (item.absPath !== m.absPath) return item;
+              if (lineDelta !== 0 && item.line > m.line) {
+                return { ...item, line: Math.max(1, item.line + lineDelta) };
+              }
+              if (delta !== 0 && item.line === m.line && item.column > m.column) {
+                return { ...item, column: Math.max(1, item.column + delta) };
+              }
+              return item;
+            }),
           };
         });
       }

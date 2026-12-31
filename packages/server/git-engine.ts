@@ -502,7 +502,7 @@ export class GitEngine {
       try {
         const logRes = await execGit({
           cwd: realRepo,
-          args: ['log', '-n', '8', '--format=%H%x1f%ct%x1f%s', '--', gitRel],
+          args: ['log', '--follow', '-n', '8', '--format=%H%x1f%ct%x1f%s', '--', gitRel],
         });
         if (logRes.code === 0 && logRes.stdout.trim()) {
           const commits = logRes.stdout
@@ -1492,14 +1492,53 @@ export class GitEngine {
     }
     const parentCheck = await execGit({ cwd: realRepo, args: ['rev-parse', '--verify', '--quiet', `${commitHash}~1`] });
     const hasParent = parentCheck.code === 0;
-    const baseRef = hasParent ? `${commitHash.slice(0, 7)}~1` : 'empty';
+    let isMergeCommit = false;
+    if (hasParent) {
+      const parentsRes = await execGit({ cwd: realRepo, args: ['rev-list', '--parents', '-n', '1', commitHash] });
+      if (parentsRes.code === 0) {
+        const parts = parentsRes.stdout.trim().split(/\s+/).filter(Boolean);
+        isMergeCommit = parts.length > 2;
+      }
+    }
+    let oldRel = cleanRel;
+    if (hasParent) {
+      const renameRes = await execGit({
+        cwd: realRepo,
+        args: ['diff-tree', '--no-commit-id', '--name-status', '-r', '-M', '-m', '--first-parent', '-z', commitHash],
+      });
+      if (renameRes.code === 0 && renameRes.stdout) {
+        const tokens = renameRes.stdout.split('\0');
+        for (let i = 0; i < tokens.length; ) {
+          const status = tokens[i++];
+          if (!status) continue;
+          if (status.startsWith('R') || status.startsWith('C')) {
+            const fromPath = tokens[i++] || '';
+            const toPath = tokens[i++] || '';
+            if (toPath === cleanRel && fromPath) {
+              oldRel = fromPath;
+              break;
+            }
+          } else {
+            i++;
+          }
+        }
+      }
+    }
+    const baseRef = hasParent
+      ? `${commitHash.slice(0, 7)}~1${isMergeCommit ? ' (merge)' : ''}${oldRel !== cleanRel ? ` (${oldRel})` : ''}`
+      : 'empty';
     const baseObj = hasParent
-      ? await this.readGitObjectSafe(realRepo, `${commitHash}~1:${cleanRel}`)
+      ? await this.readGitObjectSafe(realRepo, `${commitHash}~1:${oldRel}`)
       : { content: '', isBinary: false, exists: false, tooLarge: false, largeFileMode: false, superLongLine: false };
     const modObj = await this.readGitObjectSafe(realRepo, `${commitHash}:${cleanRel}`);
-    const diffRes = hasParent
-      ? await execGit({ cwd: realRepo, args: ['diff', '--unified=3', '--no-color', `${commitHash}~1`, commitHash, '--', cleanRel] })
-      : await execGit({ cwd: realRepo, args: ['show', '--format=', '--unified=3', '--no-color', commitHash, '--', cleanRel] });
+    const diffArgs = hasParent
+      ? oldRel !== cleanRel
+        ? ['diff', '-M', '--unified=3', '--no-color', `${commitHash}~1`, commitHash, '--', oldRel, cleanRel]
+        : isMergeCommit
+          ? ['show', '-m', '--first-parent', '--format=', '--unified=3', '--no-color', commitHash, '--', cleanRel]
+          : ['diff', '--unified=3', '--no-color', `${commitHash}~1`, commitHash, '--', cleanRel]
+      : ['show', '--format=', '--unified=3', '--no-color', commitHash, '--', cleanRel];
+    const diffRes = await execGit({ cwd: realRepo, args: diffArgs });
     const hunks = parseUnifiedDiffHunks(diffRes.stdout || '');
     const sha256 = crypto.createHash('sha256').update(modObj.content).digest('hex');
     return {
